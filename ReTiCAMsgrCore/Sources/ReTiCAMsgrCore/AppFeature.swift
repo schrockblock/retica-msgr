@@ -985,12 +985,17 @@ public struct AppFeature {
     /// an authenticated link, i.e. the peer demonstrably holds the matching private key.
     public static let publicKeyRequestPath = "/publicKey"
 
-    /// APNs environment follows the build configuration, as Xcode's `aps-environment` does.
+    /// The APNs environment the signing grants (the embedded profile's `aps-environment`), which
+    /// is what APNs checks the token against. The build configuration only stands in when the
+    /// bundle carries no profile (App Store builds, the simulator): a Release build run from
+    /// Xcode is development-signed, so going by `#if DEBUG` alone registered a sandbox token as
+    /// production and APNs rejected it with BadDeviceToken.
     public static var defaultPushEnvironment: PushEnvironment {
+        if let granted = PushEnvironment.fromProvisioningProfile() { return granted }
         #if DEBUG
-        .sandbox
+        return .sandbox
         #else
-        .production
+        return .production
         #endif
     }
 
