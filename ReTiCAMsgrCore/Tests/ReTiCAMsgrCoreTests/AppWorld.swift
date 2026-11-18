@@ -56,6 +56,9 @@ private final class WorldSocket: Sendable {
     let refusedUntil = LockIsolated<TestClock<Duration>.Instant?>(nil)
     /// Dials the far end refused.
     let refusedDials = LockIsolated(0)
+    /// When this connection last came up (its owner came online, or a dial was taken), on the world
+    /// clock; nil before the first time.
+    let connectedAt = LockIsolated<TestClock<Duration>.Instant?>(nil)
     private let clock: TestClock<Duration>
 
     private struct Channel {
@@ -101,6 +104,7 @@ private final class WorldSocket: Sendable {
             channel.stream = stream
             channel.input = input
             down.setValue(false)
+            connectedAt.setValue(now)
             return stream
         }
     }
@@ -123,6 +127,10 @@ final class WorldPort {
     fileprivate var online = false
     /// Within reach of the hub. A phone out of range keeps its socket open but nothing moves.
     fileprivate var plugged = true
+    /// Frames this store writes to the hub that are lost on the way, next first (`loseNextFrames`).
+    fileprivate var framesToLose = 0
+    /// The frames lost that way, oldest first.
+    fileprivate(set) var lostFrames: [Data] = []
 
     fileprivate init(name: String, isHub: Bool, wiring: Wiring) {
         self.name = name
@@ -305,8 +313,21 @@ final class AppWorld {
     /// store opens it).
     fileprivate func connect(_ port: WorldPort) {
         port.online = true
-        for socket in port.wiring.sockets.values { socket.input.yield(.connected) }
+        for socket in port.wiring.sockets.values {
+            socket.connectedAt.setValue(clock.now)
+            socket.input.yield(.connected)
+        }
     }
+
+    /// The next `count` frames `phone` writes to the hub are lost on the way (a burst of radio
+    /// noise): the app believes it sent them, the hub never reads them. Frames written while the
+    /// phone is out of range or its socket is closed do not count. `framesLost(from:)` lists them.
+    func loseNextFrames(from phone: Phone, _ count: Int) {
+        phone.port.framesToLose = count
+    }
+
+    /// The frames `loseNextFrames` lost for `phone`, oldest first.
+    func framesLost(from phone: Phone) -> [Data] { phone.port.lostFrames }
 
     // MARK: Running
 
@@ -335,6 +356,11 @@ final class AppWorld {
                     sender.carried[socket.key, default: 0] += 1
                     moved = true
                     guard sender.reachable, !socket.down.value else { continue }
+                    if socket.role == .uplink, sender.framesToLose > 0 {
+                        sender.framesToLose -= 1
+                        sender.lostFrames.append(frame)
+                        continue
+                    }
                     recordPush(frame, writtenTo: socket)
                     let reached = destinations(of: socket, from: sender)
                     for destination in reached {
@@ -442,26 +468,60 @@ final class AppWorld {
         }
     }
 
-    /// Let virtual time pass, `step` seconds at a time, running the network after each step. Use a
-    /// large step where nothing has to arrive promptly: each step costs real time.
+    // MARK: Stepping virtual time
+    //
+    // The announce probe: 75 s after a client's hub socket connects (a launch, a relaunch, a
+    // foreground's redial), ReTiCA sends one path request for the client's own destination and
+    // re-announces if no echo comes back within 15 s; it repeats that after each repair, at most
+    // twice per connection. A virtual-time step of 15 s or more taken across a probe makes the
+    // echo land after its window, so the phone spends repair announces the scenario never meant
+    // (and a scenario can pass or fail on them). So for `probeWindow` seconds after any client's
+    // socket last came up, both `advance` functions cap their step at `probeSafeStep`; a larger
+    // step asked for applies only after that. Each step costs real time, so long quiet waits
+    // still want a large step: it takes effect once the window has passed.
+
+    /// Seconds after a hub socket comes up during which steps are capped.
+    nonisolated static let probeWindow = 240
+    /// The largest step taken inside the probe window.
+    nonisolated static let probeSafeStep = 5
+
+    /// `step`, capped at `probeSafeStep` while any client's hub socket came up less than
+    /// `probeWindow` seconds ago.
+    private func safeStep(_ step: Int) -> Int {
+        guard step > AppWorld.probeSafeStep else { return max(step, 1) }
+        let latest = ports.lazy.filter { !$0.isHub }
+            .flatMap { $0.wiring.sockets.values }
+            .compactMap { $0.connectedAt.value }
+            .max()
+        guard let latest, clock.now < latest.advanced(by: .seconds(AppWorld.probeWindow)) else { return step }
+        return AppWorld.probeSafeStep
+    }
+
+    /// Let virtual time pass, `step` seconds at a time (capped inside the probe window, see
+    /// "Stepping virtual time"), running the network after each step. Use a large step where
+    /// nothing has to arrive promptly: each step costs real time.
     func advance(seconds: Int, step: Int = 1) async {
         var left = seconds
         while left > 0 {
-            let now = min(step, left)
+            let now = min(safeStep(step), left)
             await clock.advance(by: .seconds(now))
             await settle()
             left -= now
         }
     }
 
-    /// Let up to `seconds` of virtual time pass, a second at a time, stopping as soon as `done`
-    /// holds. At each second the stores get a moment of real time for work they do off the main
-    /// actor and for database writes.
+    /// Let up to `seconds` of virtual time pass, `step` seconds at a time (capped inside the probe
+    /// window, see "Stepping virtual time"), stopping as soon as `done` holds. At each step the
+    /// stores get a moment of real time for work they do off the main actor and for database
+    /// writes. A step larger than 1 s suits a long wait whose bound is coarse anyway.
     @discardableResult
-    func advance(upTo seconds: Int, until done: () async throws -> Bool) async rethrows -> Bool {
+    func advance(upTo seconds: Int, step: Int = 1, until done: () async throws -> Bool) async rethrows -> Bool {
         if try await run(until: done, timeout: .milliseconds(50)) { return true }
-        for _ in 0..<seconds {
-            await clock.advance(by: .seconds(1))
+        var passed = 0
+        while passed < seconds {
+            let now = min(safeStep(step), seconds - passed)
+            await clock.advance(by: .seconds(now))
+            passed += now
             if try await run(until: done, timeout: .milliseconds(50)) { return true }
         }
         return false
@@ -1040,5 +1100,137 @@ final class Phone {
         try await database.read { db in
             try Message.where { $0.messageHash.eq(messageHash) }.fetchOne(db)?.status
         }
+    }
+
+    /// Every message row on this phone whose body is `text`, in any conversation or group.
+    func rows(withBody text: String) async throws -> [Message] {
+        try await database.read { db in
+            try Message.where { $0.body.eq(text) }.order(by: \.timestamp).fetchAll(db)
+        }
+    }
+
+    // MARK: Leaving a chat, Retry
+
+    /// The person goes back from the chat to the chat list: the chat leaves the screen and the
+    /// conversation closes, as `ChatView`'s disappearance and the list's navigation binding send.
+    func leaveChat() async {
+        await store.send(.chatDisappeared)
+        await store.send(.closeConversation)
+        await world.settle()
+    }
+
+    /// The person taps Retry under the failed row with this hash in the open chat (what
+    /// `ChatView`'s retry button sends). The row must be on screen: waits for the thread to show it.
+    func tapRetry(on messageHash: String) async {
+        await world.run(until: { self.store.state.threadMessages.contains { $0.messageHash == messageHash } })
+        guard let row = store.state.threadMessages.first(where: { $0.messageHash == messageHash }) else {
+            Issue.record("\(name)'s open chat does not show the row \(messageHash.prefix(8))")
+            return
+        }
+        await store.send(.retryTapped(row.id))
+        await world.settle()
+    }
+
+    // MARK: Groups
+
+    /// "New group": a name, and members picked from the Announces section (each must have been
+    /// heard, as the picker lists only `learnedPeers`) or typed in by address. Taps Create, which
+    /// opens the new group's chat. Returns the group's id (hex).
+    @discardableResult
+    func createGroup(named groupName: String, fromAnnounces heard: [Phone], byAddress typed: [Phone] = []) async -> String {
+        for member in heard {
+            #expect(store.state.node.client.learnedPeers[member.address] != nil,
+                    "\(member.name) is not in \(name)'s Announces, so the picker cannot offer them")
+        }
+        let members = (heard + typed).map(\.address.hexString)
+        await store.send(.createGroup(name: groupName, members: members))
+        guard store.state.openConversationKind == .group, let groupHex = store.state.openPeerHex else {
+            Issue.record("\(name)'s app did not open a new group")
+            return ""
+        }
+        await store.send(.chatAppeared)
+        let written = await world.run(until: { (try? await self.group(groupHex)) != nil })
+        #expect(written, "\(name)'s app stored no group \(groupName)")
+        return groupHex
+    }
+
+    /// Writes `text` into the open group chat and taps Send. Returns the post's row.
+    @discardableResult
+    func post(_ text: String) async throws -> Message? {
+        guard store.state.openConversationKind == .group, let groupHex = store.state.openPeerHex else {
+            Issue.record("\(name) is not in a group chat")
+            return nil
+        }
+        await store.send(.binding(.set(\.draft, text)))
+        await store.send(.sendTapped)
+        var stored: Message?
+        try await world.run(until: {
+            stored = try await self.groupRows(groupHex).last { $0.isOutgoing && $0.body == text }
+            return stored != nil
+        })
+        #expect(stored != nil, "\(name)'s app stored no post \"\(text)\"")
+        return stored
+    }
+
+    /// The group as this phone stores it, nil when it has never heard of it.
+    func group(_ groupHex: String) async throws -> ChatGroup? {
+        try await database.read { db in try ChatGroup.fetch(groupHex, db) }
+    }
+
+    /// The rows of a group's chat (posts and event lines), oldest first.
+    func groupRows(_ groupHex: String) async throws -> [Message] {
+        try await database.read { db in
+            try Message.where { $0.groupHex.eq(groupHex) }.order(by: \.timestamp).fetchAll(db)
+        }
+    }
+
+    /// The per-member copies of one outgoing group row, as the post's Info sheet lists them.
+    func groupDeliveries(of messageId: Message.ID) async throws -> [GroupDelivery] {
+        try await database.read { db in
+            try GroupDelivery.where { $0.messageId.eq(messageId) }.order(by: \.memberHex).fetchAll(db)
+        }
+    }
+}
+
+// MARK: - Message sizes
+
+/// Text messages whose LXMF message, packed as the app packs it (no title, no fields: the sender
+/// has no display name and no photo), is an exact number of bytes. The sizes sit on ReTiCA's
+/// boundaries: 399 is the largest a single opportunistic packet carries, 400…431 go as one packet
+/// over a link, 432 and up as a resource over a link.
+enum TextSize: Int, CaseIterable, CustomTestStringConvertible, Sendable {
+    case short = 128
+    case largestSinglePacket = 399
+    case smallestOverLink = 400
+    case largestLinkPacket = 431
+    case smallestResource = 432
+    case long = 2000
+
+    /// The packed size of the message, in bytes.
+    var packedSize: Int { rawValue }
+
+    var testDescription: String { "\(self) (\(rawValue) bytes)" }
+
+    /// A text from `sender` to `recipient` of this size. `tag` starts the text, so messages of one
+    /// size can be told apart.
+    @MainActor
+    func text(from sender: Phone, to recipient: Phone, tag: String = "") -> String {
+        TextSize.text(packingTo: packedSize, from: sender, to: recipient, tag: tag)
+    }
+
+    /// A text, starting with `tag`, whose message packed as the app packs it is `size` bytes. The
+    /// size does not depend on the time or on which two phones: the hashes, signature and
+    /// timestamp have fixed lengths.
+    @MainActor
+    static func text(packingTo size: Int, from sender: Phone, to recipient: Phone, tag: String = "") -> String {
+        func packed(_ text: String) -> Int {
+            LXMessage.create(source: sender.identity, destinationHash: recipient.address,
+                             timestamp: AppWorld.base.timeIntervalSince1970, title: Data(),
+                             content: Data(text.utf8)).packed.count
+        }
+        var text = tag
+        while packed(text) < size { text += "x" }
+        precondition(packed(text) == size, "no text starting \"\(tag)\" packs to \(size) bytes")
+        return text
     }
 }

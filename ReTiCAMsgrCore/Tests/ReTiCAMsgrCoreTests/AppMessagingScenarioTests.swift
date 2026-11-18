@@ -1,0 +1,389 @@
+import Testing
+import Foundation
+import ComposableArchitecture
+import ReTiCA
+import ReTiCANode
+import ReTiCAInterfaces
+@testable import ReTiCAMsgrCore
+
+// What a person sends and what the people they send it to see. Alice and Bob (and, for the group,
+// Carol) each have the app on their phone, all connected to one hub with a propagation node beside
+// it. Messages go at every size that changes how ReTiCA carries them, to someone online, to someone
+// whose phone is off, with and without the propagation node, and to a group.
+
+@MainActor
+@Suite(.serialized)
+struct AppMessagingScenarioTests {
+    /// Alice and Bob, both launched, with the world's hub and propagation node. `alicePropagation`:
+    /// whether Alice's app uses the node.
+    private func twoPhones(alicePropagation: Bool = true) async -> (AppWorld, Phone, Phone, NodeHost) {
+        let world = AppWorld()
+        let alice = world.phone("alice", usesPropagationNode: alicePropagation)
+        let bob = world.phone("bob")
+        let node = world.propagationNode()
+        let hub = world.hub()
+        await hub.start()
+        await node.start()
+        await alice.launch()
+        await bob.launch()
+        #expect(alice.store.state.displayName == "", "a display name would add a field and change the sizes")
+        return (world, alice, bob, node)
+    }
+
+    /// The size of the message, as packed, in the sender's row (`wireSize`).
+    private func wireSize(of hash: String, sentBy sender: Phone, to recipient: Phone) async throws -> Int? {
+        try await sender.rows(with: recipient).first { $0.messageHash == hash }?.wireSize
+    }
+
+    /// Copies of messages for `phone` the propagation node holds.
+    private func heldByNode(_ node: NodeHost, for phone: Phone) -> Int {
+        node.store.state.pn.store.entries(forDestination: phone.address).count
+    }
+
+    // MARK: Test 1
+
+    /// Alice writes Bob a message while both are online. It shows as delivered on her phone, Bob
+    /// sees it once, and the propagation node was never handed a copy.
+    @Test(arguments: TextSize.allCases)
+    func aMessageOfThisSizeIsDeliveredAndShownOnce(size: TextSize) async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob, node) = await twoPhones()
+            await alice.openChat(with: bob)
+            let text = size.text(from: alice, to: bob)
+            let hash = try await alice.send(text, to: bob)
+            #expect(try await wireSize(of: hash, sentBy: alice, to: bob) == size.packedSize)
+
+            try await world.advance(upTo: 120) { try await alice.status(of: hash) == MessageStatus.delivered }
+            #expect(try await alice.status(of: hash) == MessageStatus.delivered)
+            try await world.run(until: { try await !bob.rows(with: alice).isEmpty })
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body) == [text])
+            #expect(atBob.first?.status == MessageStatus.received)
+            #expect(heldByNode(node, for: bob) == 0, "the node holds a copy of a message Bob already has")
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await alice.status(of: hash) == MessageStatus.delivered)
+            #expect(try await alice.rows(with: bob).count == 1)
+            #expect(try await bob.rows(with: alice) == atBob)
+            #expect(heldByNode(node, for: bob) == 0)
+
+            await world.shutDown()
+        }
+    }
+
+    // MARK: Test 2
+
+    /// Bob's phone is off. Alice writes to him: her message is stored for pickup on the node. When
+    /// Bob turns his phone on, his app fetches it and he sees it once; Alice's message never shows
+    /// as not sent.
+    @Test(arguments: TextSize.allCases)
+    func aMessageToAPhoneThatIsOffIsStoredAndArrivesWhenItReturns(size: TextSize) async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob, node) = await twoPhones()
+            await alice.openChat(with: bob)
+            await bob.quit()
+
+            // Alice's app still holds a route to Bob, so Send is enabled.
+            let text = size.text(from: alice, to: bob)
+            let hash = try await alice.send(text, to: bob)
+            #expect(try await wireSize(of: hash, sentBy: alice, to: bob) == size.packedSize)
+            try await world.advance(upTo: 600, step: 10) { try await alice.status(of: hash) == MessageStatus.propagated }
+            #expect(try await alice.status(of: hash) == MessageStatus.propagated)
+            #expect(heldByNode(node, for: bob) == 1, "the node holds no copy for Bob")
+
+            await bob.relaunch()
+            try await world.advance(upTo: 120) {
+                try await !bob.rows(with: alice).isEmpty
+                    && bob.store.state.propagationSyncState == .complete
+            }
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body) == [text])
+            #expect(atBob.first?.arrivalMethod == ArrivalMethod.propagated)
+
+            // Alice's row settles: stored, or delivered should a proof still reach her.
+            try await world.advance(upTo: 120, step: 5) { try await alice.status(of: hash) == MessageStatus.delivered }
+            let settled = try await alice.status(of: hash)
+            #expect(settled == MessageStatus.propagated || settled == MessageStatus.delivered)
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await alice.status(of: hash) == settled)
+            #expect(try await alice.rows(with: bob).count == 1)
+            #expect(try await bob.rows(with: alice) == atBob)
+
+            await world.shutDown()
+        }
+    }
+
+    // MARK: Test 3
+
+    /// Alice and Bob talk: twenty messages, taking turns, of every size. Each shows as delivered on
+    /// the phone that sent it, and both phones show the whole conversation in the order it was
+    /// written.
+    @Test func aConversationOfTwentyMessagesArrivesCompleteAndInOrder() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob, _) = await twoPhones()
+            await alice.openChat(with: bob)
+            await bob.openChat(with: alice)
+
+            var written: [(text: String, hash: String, fromAlice: Bool)] = []
+            for index in 0..<20 {
+                let fromAlice = index % 2 == 0
+                let (sender, recipient) = fromAlice ? (alice, bob) : (bob, alice)
+                let size = TextSize.allCases[index % TextSize.allCases.count]
+                let text = size.text(from: sender, to: recipient, tag: "\(index + 1). ")
+                let hash = try await sender.send(text, to: recipient)
+                #expect(try await wireSize(of: hash, sentBy: sender, to: recipient) == size.packedSize)
+                try await world.advance(upTo: 120) { try await sender.status(of: hash) == MessageStatus.delivered }
+                #expect(try await sender.status(of: hash) == MessageStatus.delivered, "message \(index + 1), \(size)")
+                try await world.run(until: { try await recipient.rows(with: sender).contains { $0.body == text } })
+                written.append((text, hash, fromAlice))
+                // People do not type in the same millisecond: rows are ordered by their times.
+                await world.advance(seconds: 2)
+            }
+
+            let atAlice = try await alice.rows(with: bob)
+            let atBob = try await bob.rows(with: alice)
+            #expect(atAlice.map(\.body) == written.map(\.text))
+            #expect(atBob.map(\.body) == written.map(\.text))
+            #expect(atAlice.map(\.isOutgoing) == written.map(\.fromAlice))
+            #expect(atBob.map(\.isOutgoing) == written.map { !$0.fromAlice })
+            #expect(atAlice.filter(\.isOutgoing).allSatisfy { $0.status == MessageStatus.delivered })
+            #expect(atBob.filter(\.isOutgoing).allSatisfy { $0.status == MessageStatus.delivered })
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await alice.rows(with: bob) == atAlice)
+            #expect(try await bob.rows(with: alice) == atBob)
+
+            await world.shutDown()
+        }
+    }
+
+    // MARK: Tests 4 and 6
+
+    /// Alice, who has no propagation node, writes to Bob, whose phone is off, then goes back to her
+    /// chat list. Waits until her message is marked not sent. Returns its hash and text.
+    private func aFailedSendToAPhoneThatIsOff() async throws -> (AppWorld, Phone, Phone, hash: String, text: String) {
+        let (world, alice, bob, _) = await twoPhones(alicePropagation: false)
+        await alice.openChat(with: bob)
+        await bob.quit()
+        let text = "are you there"
+        let hash = try await alice.send(text, to: bob)
+        // On the chat screen the failure would show in the bubble; elsewhere it is a notification.
+        await alice.leaveChat()
+        try await world.advance(upTo: 900, step: 10) { try await alice.status(of: hash) == MessageStatus.failed }
+        #expect(try await alice.status(of: hash) == MessageStatus.failed)
+        return (world, alice, bob, hash, text)
+    }
+
+    /// The "Message not sent" notifications Alice's phone showed for her chat with `peer`.
+    private func sendFailedNotices(on phone: Phone, for peer: Phone) -> [LocalNotificationClient.Posted] {
+        phone.notifications.value.filter { $0.id == SendFailedNotification.id(peerHex: peer.address.hexString) }
+    }
+
+    /// Alice has no propagation node and Bob's phone is off. Her message ends as not sent, and her
+    /// phone tells her so once, since she was no longer looking at the chat.
+    @Test func aMessageSentWithNoPropagationNodeToAPhoneThatIsOffFails() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob, hash, _) = try await aFailedSendToAPhoneThatIsOff()
+            #expect(try await bob.rows(with: alice).isEmpty)
+            let notices = sendFailedNotices(on: alice, for: bob)
+            #expect(notices.count == 1)
+            #expect(notices.first?.title == SendFailedNotification.title)
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await alice.status(of: hash) == MessageStatus.failed)
+            #expect(try await alice.rows(with: bob).count == 1)
+            #expect(try await bob.rows(with: alice).isEmpty)
+            #expect(sendFailedNotices(on: alice, for: bob).count == 1)
+
+            await world.shutDown()
+        }
+    }
+
+    /// As above; then Bob turns his phone on, and Alice opens the chat and taps Retry on the
+    /// message. It goes again (under a new hash) and is delivered; each of them sees it once.
+    @Test func retryingAFailedMessageSendsItAgainUnderANewHashAndItArrives() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob, hash, text) = try await aFailedSendToAPhoneThatIsOff()
+            await bob.relaunch()
+            await alice.openChat(with: bob)
+            await alice.tapRetry(on: hash)
+
+            var retried: Message?
+            try await world.advance(upTo: 120) {
+                retried = try await alice.rows(with: bob).first { $0.body == text }
+                return retried?.status == MessageStatus.delivered
+            }
+            let atAlice = try await alice.rows(with: bob)
+            #expect(atAlice.map(\.body) == [text])
+            #expect(atAlice.first?.status == MessageStatus.delivered)
+            #expect(atAlice.first?.messageHash != hash, "the retry went under the failed send's hash")
+            try await world.run(until: { try await !bob.rows(with: alice).isEmpty })
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body) == [text])
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await alice.rows(with: bob) == atAlice)
+            #expect(try await bob.rows(with: alice) == atBob)
+
+            await world.shutDown()
+        }
+    }
+
+    // MARK: Test 5
+
+    /// Alice's message reaches Bob directly, but the receipt his phone sends back is lost, and then
+    /// his phone is switched off. Alice's app, having no receipt, hands the message to the node.
+    /// When Bob's phone is back on, his app fetches what the node holds for him: the same message.
+    /// He still sees it once.
+    @Test func aMessageThatArrivesDirectlyAndFromTheNodeIsShownOnce() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob, node) = await twoPhones()
+            await alice.openChat(with: bob)
+            let text = TextSize.short.text(from: alice, to: bob, tag: "once? ")
+
+            world.loseNextFrames(from: bob, 1)
+            let hash = try await alice.send(text, to: bob)
+            try await world.run(until: { try await !bob.rows(with: alice).isEmpty })
+            #expect(try await bob.rows(with: alice).map(\.body) == [text])
+            // The one frame lost is Bob's proof of the message packet that reached him.
+            let carried = world.dataPacketsCarried(to: bob).compactMap { Packet(raw: $0)?.truncatedHash }
+            var deframer = HDLCDeframer()
+            let lost = world.framesLost(from: bob).flatMap { deframer.ingest($0) }.compactMap { Packet(raw: $0) }
+            #expect(lost.count == 1)
+            #expect(lost.first?.packetType == .proof)
+            #expect(lost.first.map { carried.contains($0.destinationHash) } == true,
+                    "the lost frame is not Bob's proof of the message")
+            #expect(try await alice.status(of: hash) != MessageStatus.delivered)
+
+            await bob.quit()
+            try await world.advance(upTo: 600, step: 10) { try await alice.status(of: hash) == MessageStatus.propagated }
+            #expect(try await alice.status(of: hash) == MessageStatus.propagated)
+            #expect(heldByNode(node, for: bob) == 1, "the node holds no copy for Bob")
+
+            await bob.relaunch()
+            await world.advance(upTo: 120) { bob.store.state.propagationSyncState == .complete }
+            #expect(bob.store.state.propagationSyncState == .complete)
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body) == [text])
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await bob.rows(with: alice) == atBob)
+            #expect(try await alice.rows(with: bob).count == 1)
+
+            await world.shutDown()
+        }
+    }
+
+    // MARK: G2
+
+    /// How Carol was away when Alice posted.
+    enum Away: String, CaseIterable, Sendable {
+        /// Carol was in the group from the start, then her phone was switched off.
+        case offAfterJoining
+        /// Alice added Carol by her address; Carol's phone has not been online since.
+        case neverOnlineYet
+    }
+
+    /// Alice, Bob and Carol are in a group Alice made. Alice posts while Carol is away; Bob sees the
+    /// post at once. When Carol's phone comes on, she sees it once, in the group, and Alice's post
+    /// shows each member's copy as delivered or stored, none still waiting or sending.
+    @Test(arguments: Away.allCases)
+    func aGroupPostReachesAMemberWhoWasAwayExactlyOnce(away: Away) async throws {
+        try await withMainSerialExecutor {
+            let world = AppWorld()
+            let alice = world.phone("alice")
+            let bob = world.phone("bob")
+            let carol = world.phone("carol")
+            let node = world.propagationNode()
+            let hub = world.hub()
+            await hub.start()
+            await node.start()
+            await alice.launch()
+            await bob.launch()
+            if away == .offAfterJoining { await carol.launch() }
+
+            let heard: [Phone] = away == .offAfterJoining ? [bob, carol] : [bob]
+            let listed = await world.advance(upTo: 60) {
+                heard.allSatisfy { alice.store.state.node.client.learnedPeers[$0.address] != nil }
+            }
+            #expect(listed, "Alice's Announces never listed everyone she picks")
+            let groupHex = await alice.createGroup(named: "Dinner", fromAnnounces: heard,
+                                                   byAddress: away == .neverOnlineYet ? [carol] : [])
+            try await world.advance(upTo: 120) {
+                for member in heard {
+                    if try await member.group(groupHex) == nil { return false }
+                }
+                return true
+            }
+            for member in heard {
+                #expect(try await member.group(groupHex) != nil, "\(member.name) never got the group")
+            }
+            if away == .offAfterJoining {
+                // Carol keeps her phone on for a minute after the invitation, then switches it off.
+                await world.advance(seconds: 60, step: 5)
+                await carol.quit()
+            }
+
+            let text = "dinner at eight?"
+            let post = try #require(try await alice.post(text))
+            try await world.advance(upTo: 120) { try await !bob.rows(withBody: text).isEmpty }
+            let atBob = try await bob.rows(withBody: text)
+            #expect(atBob.count == 1)
+            #expect(atBob.first?.groupHex == groupHex)
+
+            let carolHex = carol.address.hexString
+            func carolsCopy() async throws -> GroupDelivery? {
+                try await alice.groupDeliveries(of: post.id).first { $0.memberHex == carolHex }
+            }
+            switch away {
+            case .offAfterJoining:
+                // Alice's app had Carol's path, so her copy went out and, unanswered, to the node.
+                try await world.advance(upTo: 600, step: 10) { try await carolsCopy()?.status == MessageStatus.propagated }
+                #expect(try await carolsCopy()?.status == MessageStatus.propagated)
+                #expect(heldByNode(node, for: carol) >= 1, "the node holds no copy for Carol")
+                await carol.relaunch()
+            case .neverOnlineYet:
+                // No path to Carol: her copy waits for one.
+                await world.advance(seconds: 60, step: 5)
+                #expect(try await carolsCopy()?.status == GroupDeliveryStatus.waiting)
+                await carol.launch()
+            }
+
+            try await world.advance(upTo: 180) { try await !carol.rows(withBody: text).isEmpty }
+            // Alice's copy for Carol settles: once Carol is back, a direct retry can still be
+            // proved after the node took the copy, so "stored" may become "delivered".
+            try await world.advance(upTo: 60, step: 5) { try await carolsCopy()?.status == MessageStatus.delivered }
+            let atCarol = try await carol.rows(withBody: text)
+            #expect(atCarol.count == 1)
+            switch away {
+            case .offAfterJoining:
+                #expect(atCarol.first?.groupHex == groupHex)
+            case .neverOnlineYet:
+                withKnownIssue("a post from a sender the member had never heard arrives unverified, so it is shown as a one-to-one message, not in the group, and stays there once verified") {
+                    #expect(atCarol.first?.groupHex == groupHex)
+                }
+            }
+
+            let copies = try await alice.groupDeliveries(of: post.id)
+            #expect(Set(copies.map(\.memberHex)) == [bob.address.hexString, carolHex])
+            #expect(copies.first { $0.memberHex == bob.address.hexString }?.status == MessageStatus.delivered)
+            let carolStatus = copies.first { $0.memberHex == carolHex }?.status
+            switch away {
+            case .offAfterJoining:
+                // Fetched from the node: no receipt comes back to Alice.
+                #expect(carolStatus == MessageStatus.propagated || carolStatus == MessageStatus.delivered)
+            case .neverOnlineYet:
+                #expect(carolStatus == MessageStatus.delivered)
+            }
+            #expect(!copies.contains { $0.status == GroupDeliveryStatus.waiting || $0.status == MessageStatus.sending })
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await bob.rows(withBody: text) == atBob)
+            #expect(try await carol.rows(withBody: text) == atCarol)
+            #expect(try await alice.groupDeliveries(of: post.id) == copies)
+
+            await world.shutDown()
+        }
+    }
+}

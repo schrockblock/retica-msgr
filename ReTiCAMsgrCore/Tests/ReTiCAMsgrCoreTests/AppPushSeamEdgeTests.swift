@@ -326,6 +326,9 @@ struct AppPushSeamEdgeTests {
             // node, or failed.
             let terminal = [MessageStatus.delivered, MessageStatus.propagated, MessageStatus.failed]
             try await world.advance(upTo: 300) { try await terminal.contains(alice.status(of: hello) ?? "") }
+            // A row stored for pickup is not settled yet: the direct copy keeps trying alongside
+            // the node's, and one of its tries can still reach Bob and be proved.
+            try await world.advance(upTo: 60, step: 5) { try await alice.status(of: hello) == MessageStatus.delivered }
             let aliceSees = try await alice.status(of: hello)
             #expect(terminal.contains(aliceSees ?? ""), "alice's row is still \(aliceSees ?? "nil")")
             let bobHas = try await bob.rows(with: alice)

@@ -249,7 +249,7 @@ struct AppWorldTests {
             await alice.openChat(with: bob)
             var sent: [(text: String, hash: String)] = []
             for size in [400, 431] {
-                let text = Self.text(packingTo: size, from: alice, to: bob)
+                let text = TextSize.text(packingTo: size, from: alice, to: bob)
                 let hash = try await alice.send(text, to: bob)
                 let row = try await alice.rows(with: bob).first { $0.messageHash == hash }
                 // `wireSize` is the message as the app packed it, before any stamp.
@@ -276,18 +276,5 @@ struct AppWorldTests {
 
             await world.shutDown()
         }
-    }
-
-    /// A text whose message, packed as the app packs it (no title, no fields), is `size` bytes.
-    private static func text(packingTo size: Int, from sender: Phone, to recipient: Phone) -> String {
-        func packed(_ text: String) -> Int {
-            LXMessage.create(source: sender.identity, destinationHash: recipient.address,
-                             timestamp: AppWorld.base.timeIntervalSince1970, title: Data(),
-                             content: Data(text.utf8)).packed.count
-        }
-        var text = ""
-        while packed(text) < size { text += "x" }
-        precondition(packed(text) == size, "no text packs to \(size) bytes")
-        return text
     }
 }
