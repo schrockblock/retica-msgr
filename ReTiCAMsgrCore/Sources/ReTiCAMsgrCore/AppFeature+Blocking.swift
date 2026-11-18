@@ -47,6 +47,9 @@ struct BlockingReducer: Reducer {
                     try await database.write { try BlockedPeer.delete(peerHex: hex, $0) }
                     store.save(mirror)
                     try await refreshBadge(database)
+                    // Blocking deleted nothing; what it held back (their unverified rows' re-check,
+                    // their posts waiting for a group) runs now.
+                    await send(._unblocked(hex))
                 }
 
             case let .blockedPeersLoaded(rows):

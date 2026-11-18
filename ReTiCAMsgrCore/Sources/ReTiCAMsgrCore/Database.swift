@@ -378,6 +378,19 @@ public enum AppDatabase {
                 t.column("blob", .blob).notNull()
             }
         }
+        m.registerMigration("createPendingGroupPosts") { db in
+            // Verified group posts waiting for their group (see PendingGroupPost). Additive: no
+            // existing row changes, and every post stored before this stays where it is. The id is
+            // TEXT, as `messages.id` is; the row goes with its message.
+            try db.create(table: "pendingGroupPosts") { t in
+                t.primaryKey("messageId", .text).notNull().references("messages", onDelete: .cascade)
+                t.column("groupHex", .text).notNull()
+                t.column("postHex", .text).notNull()
+                t.column("senderHex", .text).notNull()
+                t.column("receivedAt", .datetime).notNull()
+            }
+            try db.create(index: "pendingGroupPosts_groupHex", on: "pendingGroupPosts", columns: ["groupHex"])
+        }
         return m
     }
 

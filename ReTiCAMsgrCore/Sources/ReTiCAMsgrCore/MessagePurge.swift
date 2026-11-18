@@ -55,10 +55,33 @@ public enum MessagePurge {
     /// image cache. Seen hashes are never touched.
     static func removeMessages(_ database: any DatabaseWriter, attachmentStore: AttachmentStore,
                                ids: [UUID], hashes: [String]) async throws -> [UUID] {
-        let hashes = hashes.filter { !$0.isEmpty }
         let attachments = try await database.read { db in
             try Attachment.where { $0.messageId.in(ids) }.fetchAll(db)
         }
+        deleteFiles(of: attachments, attachmentStore: attachmentStore)
+        _ = try await database.write { try deleteRows(ids: ids, hashes: hashes, $0) }
+        return attachments.map(\.id)
+    }
+
+    /// The row half of `removeMessages`, for a caller that must delete rows inside its own write
+    /// (the re-check: a row it replaces must not outlive the transaction that replaced it). Deletes
+    /// the reactions and the rows (the attachment rows cascade) and returns the attachment rows, whose
+    /// files the caller removes with `deleteFiles` once the write has committed. In that order a
+    /// crash in between leaves files without rows (a leak a later purge cannot see), never a row
+    /// that should be gone.
+    static func deleteRows(ids: [UUID], hashes: [String], _ db: GRDB.Database) throws -> [Attachment] {
+        guard !ids.isEmpty else { return [] }
+        let hashes = hashes.filter { !$0.isEmpty }
+        let attachments = try Attachment.where { $0.messageId.in(ids) }.fetchAll(db)
+        if !hashes.isEmpty {
+            try Reaction.where { $0.messageHash.in(hashes) }.delete().execute(db)
+        }
+        try Message.where { $0.id.in(ids) }.delete().execute(db)
+        return attachments
+    }
+
+    /// The export copies and files of `attachments` (the file half of `removeMessages`).
+    static func deleteFiles(of attachments: [Attachment], attachmentStore: AttachmentStore) {
         for attachment in attachments {
             attachmentStore.deleteExports(for: attachment)
             guard attachment.hasBytes else { continue }
@@ -69,13 +92,6 @@ public enum MessagePurge {
                 log.error("purge: could not delete \(attachment.path, privacy: .private): \(String(describing: error), privacy: .public)")
             }
         }
-        try await database.write { db in
-            if !hashes.isEmpty {
-                try Reaction.where { $0.messageHash.in(hashes) }.delete().execute(db)
-            }
-            try Message.where { $0.id.in(ids) }.delete().execute(db)
-        }
-        return attachments.map(\.id)
     }
 
     /// The earliest `expiresAt` still ahead of `now`. Anything at or before `now` was just deleted

@@ -369,8 +369,10 @@ struct AppMessagingScenarioTests {
             #expect(atCarol.count == 1)
             // Verified by now: what follows is about where the post is filed, not its signature.
             #expect(atCarol.first?.validated == true)
-            // `.neverOnlineYet`: the invitation and the post came from a sender Carol's app had
-            // never heard, so both arrived unverified; once verified, both took effect.
+            // `.neverOnlineYet`: Carol's app had never heard Alice when her phone came on, so the
+            // invitation and the post may have arrived before Alice's path response, unverified;
+            // whichever way they came, both have taken effect by now. (That arrival-unverified
+            // path is pinned by `aNewGroupsFirstPostFromASenderNotYetHeard…`, which asserts it.)
             #expect(try await carol.group(groupHex) != nil, "Carol's app never got the group")
             #expect(atCarol.first?.groupHex == groupHex)
 
@@ -523,6 +525,178 @@ struct AppMessagingScenarioTests {
         }
     }
 
+    // MARK: A post that comes before its group
+
+    /// `member` opens the group's chat, accepts the invitation and waits until it is active.
+    private func accept(_ groupHex: String, on member: Phone, in world: AppWorld) async throws {
+        await member.store.send(.openGroupConversation(groupHex))
+        await member.store.send(.chatAppeared)
+        await world.run(until: { member.store.state.openGroup?.state == GroupState.invited })
+        await member.store.send(.acceptInvite)
+        let active = try await world.advance(upTo: 10) {
+            try await member.group(groupHex)?.state == GroupState.active
+                && member.store.state.openGroup?.state == GroupState.active
+        }
+        #expect(active, "\(member.name) could not accept the invitation")
+    }
+
+    /// The posts of `phone` waiting for their group.
+    private func waiting(on phone: Phone) async throws -> Int {
+        try await phone.database.read { try PendingGroupPost.fetchCount($0) }
+    }
+
+    /// Carol and Bob have the app on; Alice launches after them and her launch announce is lost,
+    /// so neither the hub nor they know her. Alice makes a group with both (typed in by address):
+    /// both get the invitation unverified. Carol switches her phone off before Alice's announce
+    /// probe repairs the lost announce; Bob stays and, once he hears Alice, accepts and posts.
+    /// Carol comes back: she hears Bob (his post makes her app ask for his path), not Alice. So
+    /// Bob, a member, is verified before the group's creator: his post is a verified one-to-one
+    /// message with no group to go to. When Alice later writes in the group, Carol's app asks for
+    /// her path too, verifies her invitation, and Bob's post moves into the group.
+    @Test func aMembersPostVerifiedBeforeTheCreatorEndsInTheGroupOnceTheCreatorIsVerified() async throws {
+        try await withMainSerialExecutor {
+            let world = AppWorld()
+            let alice = world.phone("alice", usesPropagationNode: false)
+            let bob = world.phone("bob", usesPropagationNode: false)
+            let carol = world.phone("carol", usesPropagationNode: false)
+            let hub = world.hub()
+            await hub.start()
+            await carol.launch()
+            await bob.launch()
+            world.loseNextAnnounce(from: alice)
+            await alice.launch()
+            let aliceConnectedAt = world.elapsed
+            #expect(!hub.knowsPath(to: alice))
+
+            let groupHex = await alice.createGroup(named: "Dinner", fromAnnounces: [], byAddress: [bob, carol])
+            try await world.advance(upTo: 30) {
+                let atCarol = try await carol.rows(with: alice)
+                let atBob = try await bob.rows(with: alice)
+                return !atCarol.isEmpty && !atBob.isEmpty
+            }
+            #expect(try await carol.rows(with: alice).allSatisfy { !$0.validated }, "Carol could check Alice")
+            #expect(world.elapsed - aliceConnectedAt < .seconds(75), "Alice's announce probe may already have run")
+            await carol.quit()
+
+            // Alice's probe re-announces; Bob hears it, verifies the invitation, accepts, posts.
+            let bobHasIt = try await world.advance(upTo: 180, step: 5) { try await bob.group(groupHex) != nil }
+            #expect(bobHasIt, "Bob never got the group")
+            try await accept(groupHex, on: bob, in: world)
+            // The hub's rebroadcasts of Alice's repair announce are over before Carol is back.
+            await world.advance(seconds: 60, step: 5)
+
+            await carol.relaunch()
+            await world.advance(seconds: 5)
+            let text = "bob here: I'll bring bread"
+            _ = try #require(try await bob.post(text))
+            try await world.advance(upTo: 60) { try await carol.rows(withBody: text).first?.validated == true }
+            let beforeAlice = try #require(try await carol.rows(withBody: text).first)
+            #expect(beforeAlice.validated)
+            #expect(beforeAlice.groupHex == nil, "Bob's post went into a group Carol's app does not know")
+            #expect(try await carol.group(groupHex) == nil)
+            #expect(carol.store.state.node.client.endpoint.learned[alice.address] == nil, "Carol heard Alice first")
+            #expect(try await waiting(on: carol) == 1)
+
+            // Alice writes in the group: Carol's app asks for her path and verifies her.
+            await alice.store.send(.openGroupConversation(groupHex))
+            await alice.store.send(.chatAppeared)
+            await world.advance(seconds: 2)
+            let aliceText = "alice here: eight it is"
+            _ = try #require(try await alice.post(aliceText))
+            let filed = try await world.advance(upTo: 60) {
+                let bobs = try await carol.rows(withBody: text).first?.groupHex
+                let alices = try await carol.rows(withBody: aliceText).first?.groupHex
+                return bobs == groupHex && alices == groupHex
+            }
+            #expect(filed, "Bob's post did not move into the group")
+            #expect(try await carol.group(groupHex) != nil)
+            #expect(try await carol.rows(withBody: text).count == 1)
+            #expect(try await waiting(on: carol) == 0)
+            #expect(try await carol.rows(with: bob).filter { $0.groupHex == nil }.isEmpty)
+
+            await world.advance(seconds: 30, step: 5)
+            #expect(try await carol.rows(withBody: text).first?.groupHex == groupHex)
+            await world.shutDown()
+        }
+    }
+
+    /// Carol knows Alice and Bob (she heard their announces), but her own launch announce was lost,
+    /// so nobody can reach her yet. Alice adds Carol to her group with Bob: the invitation waits
+    /// for a path to Carol. Alice switches her phone off. Bob posts; his copy for Carol waits too.
+    /// Carol's announce probe repairs her announce: Bob's copy goes out at once, verified on
+    /// arrival, before the invitation, which still sits on Alice's switched-off phone. The post has
+    /// no group to go to and waits. When Alice is back and opens the group, her app finds Carol's
+    /// path and sends the invitation: Carol has the group, and Bob's post moves into it. With a
+    /// quit and relaunch of Carol's app between the post and the invitation, the same.
+    @Test(arguments: UntilVerified.allCases)
+    func aVerifiedPostThatComesBeforeItsInvitationEndsInTheGroup(until: UntilVerified) async throws {
+        try await withMainSerialExecutor {
+            let world = AppWorld()
+            let alice = world.phone("alice", usesPropagationNode: false)
+            let bob = world.phone("bob", usesPropagationNode: false)
+            let carol = world.phone("carol", usesPropagationNode: false)
+            let hub = world.hub()
+            await hub.start()
+            world.loseNextAnnounce(from: carol)
+            await carol.launch()
+            let carolConnectedAt = world.elapsed
+            await alice.launch()
+            await bob.launch()
+            let heard = await world.advance(upTo: 30) {
+                carol.store.state.node.client.endpoint.learned[alice.address] != nil
+                    && carol.store.state.node.client.endpoint.learned[bob.address] != nil
+                    && alice.store.state.node.client.learnedPeers[bob.address] != nil
+            }
+            #expect(heard, "the launch announces were not heard")
+            #expect(!hub.knowsPath(to: carol))
+
+            let groupHex = await alice.createGroup(named: "Dinner", fromAnnounces: [bob])
+            try await world.advance(upTo: 30) { try await bob.group(groupHex) != nil }
+            try await accept(groupHex, on: bob, in: world)
+            let carolHex = carol.address.hexString
+            await alice.store.send(.addGroupMembers([carolHex]))
+            try await world.advance(upTo: 30) {
+                try await bob.database.read { try GroupMember.contains(groupHex, carolHex, $0) }
+            }
+            // Bob's thread reloads the roster that lists Carol before his post goes to her too.
+            await bob.store.send(.openGroupConversation(groupHex))
+            await world.run(until: { bob.store.state.openGroupMembers.contains { $0.memberHex == carolHex } })
+            await alice.quit()
+
+            let text = "bob here: I'll bring bread"
+            _ = try #require(try await bob.post(text))
+            #expect(world.elapsed - carolConnectedAt < .seconds(75), "Carol's announce probe may already have run")
+            let arrived = try await world.advance(upTo: 180, step: 5) { try await !carol.rows(withBody: text).isEmpty }
+            #expect(arrived, "Bob's post never reached Carol")
+            let before = try #require(try await carol.rows(withBody: text).first)
+            #expect(before.validated)
+            #expect(before.groupHex == nil)
+            #expect(try await carol.group(groupHex) == nil, "the invitation came first after all")
+            #expect(try await waiting(on: carol) == 1)
+
+            if until == .relaunched {
+                await carol.relaunch()
+                #expect(try await carol.rows(withBody: text).first?.groupHex == nil)
+                #expect(try await waiting(on: carol) == 1, "the waiting post did not survive the relaunch")
+            }
+
+            await alice.relaunch()
+            await alice.store.send(.openGroupConversation(groupHex))
+            await alice.store.send(.chatAppeared)
+            let filed = try await world.advance(upTo: 60) {
+                try await carol.rows(withBody: text).first?.groupHex == groupHex
+            }
+            #expect(filed, "Bob's post did not move into the group")
+            #expect(try await carol.group(groupHex)?.state == GroupState.invited)
+            #expect(try await carol.rows(withBody: text).count == 1)
+            #expect(try await waiting(on: carol) == 0)
+
+            await world.advance(seconds: 30, step: 5)
+            #expect(try await carol.rows(withBody: text).first?.groupHex == groupHex)
+            await world.shutDown()
+        }
+    }
+
     // MARK: A sender learned just before the app dies
 
     /// How Carol's app ended, seconds after it first heard Alice.
@@ -576,7 +750,10 @@ struct AppMessagingScenarioTests {
             // What the relaunch will start from.
             let saved = try await carol.savedIdentity(of: alice)
             switch ending {
-            case .diedWithoutBackgrounding: #expect(!saved, "Alice's identity was saved after all")
+            case .diedWithoutBackgrounding:
+                withKnownIssue("a sender's identity learned less than 30 s before the app dies without backgrounding is never saved (the learned-destination flush waits on a 30 s debounce or a backgrounding)") {
+                    #expect(saved)
+                }
             case .backgroundedThenKilled: #expect(saved, "backgrounding did not save Alice's identity")
             }
 

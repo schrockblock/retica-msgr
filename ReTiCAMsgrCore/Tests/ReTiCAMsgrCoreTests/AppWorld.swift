@@ -72,6 +72,11 @@ import ReTiCAMsgrPushService
 // unused-path linger on top of ReTiCA's relay, which has none — read in reference, not
 // reproduced against a real rnsd.
 //
+// Uplink faults (`AppWorld`, frames a phone writes to the hub): `loseNextFrames(from:_:)` (the
+// next N frames, whatever they hold) and `loseNextAnnounce(from:)` (the next frame holding an
+// announce of the phone's delivery destination); `framesLost(from:)` lists what either lost.
+// The phone's app believes it sent them.
+//
 // What this does NOT model:
 //  - The push hub's path keeping. The real push hub (rns-push, /Users/ell/development/python/
 //    rns-push/rns_push/) gives every REGISTERED destination a "standby" interface as soon as
