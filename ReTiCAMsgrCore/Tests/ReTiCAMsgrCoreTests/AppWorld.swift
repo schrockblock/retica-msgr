@@ -61,6 +61,12 @@ import ReTiCAMsgrPushService
 // the process about 20 s (`AppRuntime` `wakeHold`) and iOS throttles wakes, while here the sync
 // runs at once and the store is never suspended.
 //
+// Hub faults (`Hub`): `refuse` / `drop` (dials refused, a reset socket); `restart()` (a new
+// process, same identity, empty memory; see it for what a real rnsd restart does that it does
+// not); `deaf(to:forSeconds:)` (rnsd's deaf first minute); and the optional
+// `forgetsUnusedPaths(after:)`, which models reference RNS 1.6's unused-path linger on top of
+// ReTiCA's relay, which has none — read in reference, not reproduced against a real rnsd.
+//
 // What this does NOT model:
 //  - A "backgrounded" phone's store keeps running its timers on the shared clock; a suspended iOS
 //    app runs nothing.
@@ -80,8 +86,9 @@ private final class WorldSocket: Sendable {
     static let port: UInt16 = 4242
     let role: Role
     let host: String
-    /// What the store wrote, oldest first.
-    let out = LockIsolated<[Data]>([])
+    /// What the store wrote, oldest first, each with the instant of the world clock it was written
+    /// (a deaf hub judges a frame by when it was written, not when the world carried it).
+    let out = LockIsolated<[(frame: Data, writtenAt: TestClock<Duration>.Instant)]>([])
     /// Closed by its owner: nothing written to it arrives, nothing reaches it, until the next open.
     let down = LockIsolated(false)
     /// The far end refuses a dial made before this instant of the world clock (`Hub.refuse`).
@@ -154,6 +161,12 @@ private final class WorldSocket: Sendable {
         down.setValue(true)
     }
 
+    /// The store writes `frame`.
+    func write(_ frame: Data) {
+        let now = clock.now
+        out.withValue { $0.append((frame, now)) }
+    }
+
     /// The pool key the owning store dials it by (`TCPClientInterface.State.connectionKey`).
     var key: String { "\(host):\(WorldSocket.port)" }
 }
@@ -173,6 +186,11 @@ final class WorldPort {
     fileprivate var framesToLose = 0
     /// The frames lost that way, oldest first.
     fileprivate(set) var lostFrames: [Data] = []
+    /// The hub reads nothing this store writes to it during this span of the world clock
+    /// (`Hub.deaf`); judged by each frame's write time.
+    fileprivate var deafWindow: Range<TestClock<Duration>.Instant>?
+    /// How many frames were lost to the deaf hub.
+    fileprivate(set) var framesLostToDeafHub = 0
 
     fileprivate init(name: String, isHub: Bool, wiring: Wiring) {
         self.name = name
@@ -201,7 +219,7 @@ private struct Wiring: Sendable {
             }
             return TCPConnection(
                 open: { _, _ in socket.open() },
-                send: { frame in socket.out.withValue { $0.append(frame) } },
+                send: { frame in socket.write(frame) },
                 close: { socket.close() })
         })
         // Wall time follows the test clock, so timeouts, stamps of rows and expiries are virtual.
@@ -313,7 +331,16 @@ final class AppWorld {
     /// online. Make it after every phone and the propagation node; it gets one connection per client.
     func hub() -> Hub {
         precondition(hubs.isEmpty, "one hub per world")
-        let clients = ports.map(\.name)
+        let (store, port) = makeHubProcess()
+        let hub = Hub(identity: Identity(), store: store, port: port, world: self)
+        hubs.append(hub)
+        return hub
+    }
+
+    /// A hub process, not started: a fresh relaying `TransportEndpoint` store with an empty memory
+    /// and a fresh connection for every client.
+    private func makeHubProcess() -> (TestStoreOf<TransportEndpoint>, WorldPort) {
+        let clients = ports.filter { !$0.isHub }.map(\.name)
         let port = makePort(AppWorld.hubHost, sockets: clients.map { WorldSocket(role: .downlink($0), host: $0, clock: clock) },
                             isHub: true)
         let wiring = port.wiring
@@ -328,9 +355,39 @@ final class AppWorld {
             $0.uuid = .incrementing
         }
         store.exhaustivity = .off
-        let hub = Hub(identity: Identity(), store: store, port: port, world: self)
-        hubs.append(hub)
-        return hub
+        return (store, port)
+    }
+
+    /// See `Hub.restart()`.
+    fileprivate func restart(_ hub: Hub) async {
+        // The old process ends: its relay stops, and every connection to it goes with it.
+        await hub.store.send(.stop)
+        await settle()
+        hub.port.online = false
+        ports.removeAll { $0 === hub.port }
+        weak var released: TestStoreOf<TransportEndpoint>?
+        released = hub.store
+        // Every client's socket is reset under it; each redials on its own (the app 5 s later).
+        // A socket its owner had already closed (a backgrounded app) has nothing to reset.
+        for port in ports where !port.isHub && port.online {
+            if let uplink = port.uplink, !uplink.down.value { uplink.drop() }
+        }
+        let (store, port) = makeHubProcess()
+        hub.replaceProcess(store: store, port: port)
+        await Task.megaYield()
+        // Each TestStore restores the executor flag it found when it is released (B.8).
+        uncheckedUseMainSerialExecutor = true
+        #expect(released == nil, "the hub's old process is still alive after its restart")
+        await hub.start()
+    }
+
+    /// `instant` of the world clock as time since the world began.
+    fileprivate func sinceStart(_ instant: TestClock<Duration>.Instant) -> Duration { epoch.duration(to: instant) }
+
+    /// The world clock as wall time, as every store reads `\.date`.
+    var now: Date {
+        let d = epoch.duration(to: clock.now).components
+        return AppWorld.base.addingTimeInterval(Double(d.seconds) + Double(d.attoseconds) / 1e18)
     }
 
     /// A real `LXMFServiceNode` that turns node mode on when started, connected to the hub. Its stamp
@@ -402,14 +459,23 @@ final class AppWorld {
             for socket in sender.wiring.sockets.values.sorted(by: { $0.key < $1.key }) {
                 let frames = socket.out.value
                 while sender.carried[socket.key, default: 0] < frames.count {
-                    let frame = frames[sender.carried[socket.key, default: 0]]
+                    let (written, writtenAt) = frames[sender.carried[socket.key, default: 0]]
                     sender.carried[socket.key, default: 0] += 1
                     moved = true
                     guard sender.reachable, !socket.down.value else { continue }
                     if socket.role == .uplink, sender.framesToLose > 0 {
                         sender.framesToLose -= 1
-                        sender.lostFrames.append(frame)
+                        sender.lostFrames.append(written)
                         continue
+                    }
+                    if socket.role == .uplink, let deaf = sender.deafWindow, deaf.contains(writtenAt) {
+                        sender.framesLostToDeafHub += 1
+                        continue
+                    }
+                    var frame = written
+                    if sender.isHub, let hub = hubs.first {
+                        guard let kept = hub.pathTableFilter(frame, now: now) else { continue }
+                        frame = kept
                     }
                     recordPush(frame, writtenTo: socket)
                     let reached = destinations(of: socket, from: sender)
@@ -547,7 +613,7 @@ final class AppWorld {
     // MARK: Stepping virtual time
     //
     // The announce probe: 75 s after a client's hub socket connects (a launch, a relaunch, a
-    // foreground's redial), ReTiCA sends one path request for the client's own destination and
+    // foreground's redial, the redial after `Hub.restart()` resets it), ReTiCA sends one path request for the client's own destination and
     // re-announces if no echo comes back within 15 s; it repeats that after each repair, at most
     // twice per connection. A virtual-time step of 15 s or more taken across a probe makes the
     // echo land after its window, so the phone spends repair announces the scenario never meant
@@ -561,11 +627,13 @@ final class AppWorld {
     /// The largest step taken inside the probe window.
     nonisolated static let probeSafeStep = 5
 
-    /// `step`, capped at `probeSafeStep` while any client's hub socket came up less than
+    /// `step`, capped at `probeSafeStep` while any client's hub socket came up, or the hub's process
+    /// started (`Hub.start`, and so `Hub.restart()`, whose clients redial 5 s later: a step taken
+    /// from the restart instant would otherwise jump over that redial and its probe), less than
     /// `probeWindow` seconds ago.
     private func safeStep(_ step: Int) -> Int {
         guard step > AppWorld.probeSafeStep else { return max(step, 1) }
-        let latest = ports.lazy.filter { !$0.isHub }
+        let latest = ports.lazy
             .flatMap { $0.wiring.sockets.values }
             .compactMap { $0.connectedAt.value }
             .max()
@@ -624,15 +692,179 @@ final class AppWorld {
 @MainActor
 final class Hub {
     let identity: Identity
-    let store: TestStoreOf<TransportEndpoint>
-    let port: WorldPort
+    /// The running hub process. Replaced by `restart()`.
+    private(set) var store: TestStoreOf<TransportEndpoint>
+    /// The running process's connections. Replaced by `restart()`.
+    private(set) var port: WorldPort
     private unowned let world: AppWorld
+    /// How many times the hub's process was restarted.
+    private(set) var restarts = 0
 
     fileprivate init(identity: Identity, store: TestStoreOf<TransportEndpoint>, port: WorldPort, world: AppWorld) {
         self.identity = identity
         self.store = store
         self.port = port
         self.world = world
+    }
+
+    fileprivate func replaceProcess(store: TestStoreOf<TransportEndpoint>, port: WorldPort) {
+        self.store = store
+        self.port = port
+        restarts += 1
+        pathUse = [:]
+    }
+
+    // MARK: Faults
+
+    /// The hub's process ends and a new one starts at once with the SAME identity and an EMPTY
+    /// memory (no paths, no known destinations, no link or reverse table, no announce cache).
+    /// Every client's socket is reset under it (the app sees `.disconnected`), and each client
+    /// redials by its own reconnect (the app 5 s later, the propagation node likewise); the new
+    /// process takes every dial. Nobody is told to announce: what the hub learns again is what
+    /// the clients send it on their own.
+    ///
+    /// What a real rnsd restart does that this does not:
+    ///  - It takes time: while it is down, dials are refused (model that with `refuse`), and once
+    ///    it listens it drops everything until its transport identity has loaded, up to about a
+    ///    minute (model that with `deaf`).
+    ///  - It is not always empty. At a clean exit rnsd saves its path and tunnel tables and loads
+    ///    them at start (RNS 1.6 Transport.py:535-600, `persist_data` :4466). A path learned over a
+    ///    client's TCP connection is dropped at load (its interface is gone, :555-582), but a
+    ///    client that synthesizes its tunnel on reconnect, as ReTiCA does for a hub uplink
+    ///    (Transport.swift `tunnelSynthesisPayload`), gets the tunnel's saved paths restored
+    ///    (`handle_tunnel`, :3099-3155) — if the synthesis is not lost in the deaf minute. ReTiCA's
+    ///    relay, the model's hub, has no tunnel table, so the model is the worst case: nothing
+    ///    survives. A crash, or a hub that never exited cleanly, matches the model.
+    func restart() async {
+        await world.restart(self)
+    }
+
+    /// For `seconds` of world time from now, everything `phone` writes to the hub is lost while its
+    /// socket stays open and it believes it is connected: what rnsd does after accepting a
+    /// connection until its transport identity has loaded. What the hub writes to the phone still
+    /// arrives. A frame is judged by the instant the app WROTE it, not the instant the world carried
+    /// it. Modelled on ReTiCA's `MessagingWorld.hubIsDeaf(to:forSeconds:)`.
+    func deaf(to phone: Phone, forSeconds seconds: Int) {
+        let now = world.clock.now
+        phone.port.deafWindow = now..<now.advanced(by: .seconds(seconds))
+    }
+
+    /// Frames `phone` wrote that the deaf hub never read.
+    func framesNotHeard(from phone: Phone) -> Int { phone.port.framesLostToDeafHub }
+
+    /// Whether the hub's process holds a path to `phone`'s delivery destination (and has not
+    /// forgotten it under `forgetsUnusedPaths`).
+    func knowsPath(to phone: Phone) -> Bool { knowsPath(toDestination: phone.address) }
+
+    /// Whether the hub's process holds a path to `destination` (and has not forgotten it under
+    /// `forgetsUnusedPaths`).
+    func knowsPath(toDestination destination: Data) -> Bool {
+        store.state.learned[destination] != nil && !forgotten(destination, now: world.now)
+    }
+
+    // MARK: A hub that forgets paths nobody uses (optional)
+    //
+    // MODELS reference RNS 1.6 Transport.py `UNUSED_PATH_LINGER`; READ, NOT REPRODUCED against a
+    // real rnsd. The world's hub is ReTiCA's relay, which keeps a path for `Transport.pathExpiry`
+    // (a week) whether or not anything uses it, and has no unused-path linger. The reference rule,
+    // as read (`rns-latest`, Transport.py): a transport-enabled hub's table cull (:1145) removes a
+    // path whose "used" mark is still 0 once `UNUSED_PATH_LINGER` (1 h 45 min, :228, :451-454) has
+    // passed since the path's timestamp. A path stored from an announce starts unused (:2494) with
+    // the announce's time (:2726); a later announce adopted for it moves the timestamp and KEEPS
+    // the mark (:2510). The mark is set when the hub sends a packet along the path: a packet in
+    // transport for the destination (:2387), a packet of a link to it (:2440), its own outbound
+    // (:1618), or a link proof that proves the destination live (`mark_path_responsive`, :3632).
+    // Answering a path request from the cached announce does not set it. Once removed, the hub
+    // knows no path: it drops what it would have routed there and ignores path requests for it
+    // (:3962-3963); the next announce stores a fresh, unused path. (Slow interfaces linger ten
+    // times longer, :1132; a TCP link is not one.)
+    //
+    // Here, on top of the real relay: the world tracks each destination in the hub's path table.
+    // A path counts as USED once the hub writes a DATA or LINKREQUEST packet addressed to that
+    // destination (i.e. routed something there; link packets need a link request first, which
+    // counts). A path still unused `linger` after the time the hub stored its last announce
+    // (`LearnedDestination.learnedAt`) is FORGOTTEN: from then on the world drops every DATA or
+    // LINKREQUEST packet the hub writes for that destination and every path response (an announce
+    // with context `pathResponse`) it writes for it, which is what a hub without the path would
+    // not have sent. A newer announce the hub stores revives it as a fresh, unused path.
+    // Not modelled: the cull's 5 s period (forgetting is exact here); the pool-size cull of unused
+    // paths (`PATH_POOL_UNUSED_TARGET`, :1150); `mark_path_responsive`'s other effect (it also
+    // moves the path's timestamp and expiry).
+
+    /// How long a path nobody has routed along is kept; nil keeps every path (ReTiCA's relay).
+    private(set) var unusedPathLinger: TimeInterval?
+    private struct PathUse {
+        /// When the hub stored the path's latest announce.
+        var storedAt: Date
+        var used: Bool
+        /// When the hub forgot it, nil while it holds it.
+        var forgottenAt: Date?
+    }
+    private var pathUse: [Data: PathUse] = [:]
+
+    /// The hub forgets a path nobody has routed anything along `seconds` after it stored the
+    /// path's announce (see "A hub that forgets paths nobody uses" above: models reference RNS 1.6
+    /// `UNUSED_PATH_LINGER`, 6 300 s, read, not reproduced).
+    func forgetsUnusedPaths(after seconds: TimeInterval) {
+        unusedPathLinger = seconds
+    }
+
+    /// Brings `pathUse` up to date with the hub's path table at `now` and says whether the path to
+    /// `destination` is forgotten.
+    private func forgotten(_ destination: Data, now: Date) -> Bool {
+        guard let linger = unusedPathLinger else { return false }
+        guard let entry = store.state.learned[destination] else {
+            // Expired from the relay itself: a later announce stores a fresh path.
+            pathUse[destination] = nil
+            return false
+        }
+        var use = pathUse[destination] ?? PathUse(storedAt: entry.learnedAt, used: false)
+        while true {
+            if let forgottenAt = use.forgottenAt {
+                // A newer announce stored after the hub forgot the path: a fresh, unused one.
+                guard entry.learnedAt > forgottenAt else { break }
+                use = PathUse(storedAt: entry.learnedAt, used: false)
+                continue
+            }
+            // The cull removes it once `linger` has passed since its announce, unless a newer
+            // announce moved that time first.
+            let cull = use.storedAt.addingTimeInterval(linger)
+            if !use.used, now > cull || entry.learnedAt > cull {
+                use.forgottenAt = cull
+                continue
+            }
+            use.storedAt = max(use.storedAt, entry.learnedAt)
+            break
+        }
+        pathUse[destination] = use
+        return use.forgottenAt != nil
+    }
+
+    /// What of a frame the hub's process wrote leaves it, under `forgetsUnusedPaths`: nil when
+    /// nothing does. Records the paths the frame routed along.
+    fileprivate func pathTableFilter(_ frame: Data, now: Date) -> Data? {
+        guard unusedPathLinger != nil else { return frame }
+        var deframer = HDLCDeframer()
+        let packets = deframer.ingest(frame)
+        var kept: [Data] = []
+        for raw in packets {
+            guard let packet = Packet(raw: raw), store.state.learned[packet.destinationHash] != nil else {
+                kept.append(raw)
+                continue
+            }
+            let routed = packet.packetType == .data || packet.packetType == .linkRequest
+            let pathResponse = packet.packetType == .announce && packet.context == .pathResponse
+            guard routed || pathResponse else {
+                kept.append(raw)
+                continue
+            }
+            if forgotten(packet.destinationHash, now: now) { continue }
+            if routed { pathUse[packet.destinationHash]?.used = true }
+            kept.append(raw)
+        }
+        if kept.count == packets.count { return frame }
+        if kept.isEmpty { return nil }
+        return kept.reduce(into: Data()) { $0.append(HDLC.frame($1)) }
     }
 
     /// The hub's process starts, its connection to every client is up, and it relays.
@@ -997,6 +1229,10 @@ final class Phone {
     /// refused) and not yet dialed again.
     var hubSocketIsClosed: Bool { port.uplink?.down.value ?? true }
 
+    /// When the app's connection to the hub last came up (its launch, or a redial the hub took),
+    /// as time since the world began; nil before the first time.
+    var lastHubConnect: Duration? { port.uplink?.connectedAt.value.map { world.sinceStart($0) } }
+
     // MARK: The hub's "propagated" push
 
     /// What kind of device the app runs on, as far as a "propagated" push is concerned.
@@ -1332,6 +1568,17 @@ final class Phone {
             try DownloadedTransientIdRow.all.fetchAll(db).map(\.transientIdHex)
         }
     }
+}
+
+// A failed expectation that names a hub or a phone prints its name, not every store it holds.
+extension Hub: CustomTestStringConvertible, CustomReflectable {
+    nonisolated var testDescription: String { "the hub" }
+    nonisolated var customMirror: Mirror { Mirror(self, children: []) }
+}
+
+extension Phone: CustomTestStringConvertible, CustomReflectable {
+    nonisolated var testDescription: String { "\(name)'s phone" }
+    nonisolated var customMirror: Mirror { Mirror(self, children: []) }
 }
 
 // MARK: - Message sizes
