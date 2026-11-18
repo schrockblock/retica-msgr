@@ -29,6 +29,28 @@ import ReTiCAMsgrPushService
 // Tests drive the actions the app's views send (open a chat, type, tap Send) and read what the
 // person sees: rows of the `messages` table.
 //
+// The hub's "propagated" push (modelled). The real push hub watches its propagation node's
+// message store and, for every message stored for a registered destination, sends an alert push
+// marked `"kind": "propagated"` with no packets (and `content-available`, `mutable-content`),
+// whether or not the phone is connected (pods' rns-push `store_watch.py`, `interface.py:396-399`,
+// `dispatcher.py` `build_propagated_payload` / `_push_propagated`). Here: after every pass of the
+// network, the world compares the transient ids the propagation node holds for each phone made
+// with `pushRegistered` (`pn.store.entries(forDestination:)`) with those it has already seen, and
+// for each new one hands the phone the push (`Phone.receivePropagatedPush`), outside any reducer.
+// What the phone's app does with it mirrors `AppDelegate`:
+//  - iOS, app active (`isForeground`): `willPresent` drains the inbox (`.push(.drainInbox)`) and,
+//    the push being propagated, `AppRuntime.propagatedPush()` sends `.propagatedPush`, which
+//    syncs; the `content-available` wake (`didReceiveRemoteNotification`) also sends `.pushWake`.
+//  - iOS, app backgrounded: the banner shows; the `content-available` wake sends `.pushWake`
+//    (redial what is down, drain). iOS's throttling of background wakes is not modelled.
+//  - Mac (`Platform.mac`, an app that is running but not frontmost, as in the menu bar):
+//    `didReceiveRemoteNotification` sends `.pushWake` only, which does not sync while the
+//    interface is up. A frontmost Mac app behaves like an active iPhone; not modelled separately.
+//  - App not running (`quit()`): the banner shows, nothing runs (the extension has no packets).
+// Not modelled: the watcher's 3 s poll and APNs latency (the push is immediate), the dispatcher's
+// rate limit and batching, and the registration handshake (no phone ever registers with the
+// world's hub; `pushRegistered` stands for "registered").
+//
 // What this does NOT model:
 //  - A "backgrounded" phone's store keeps running its timers on the shared clock; a suspended iOS
 //    app runs nothing.
@@ -259,12 +281,19 @@ final class AppWorld {
     /// world's propagation node (through `\.defaultPropagationHex`, the production path); false, it
     /// has none. `ratchets`: the app keeps its own ratchet ring in its Keychain, as the iOS app does;
     /// false, the ring cannot be read and ratchets stay off for the run.
-    func phone(_ name: String, usesPropagationNode: Bool = true, ratchets: Bool = true) -> Phone {
+    /// `platform`: an iPhone, or a Mac app running but not frontmost (it differs only in what a
+    /// "propagated" push makes it do; see the top of this file). `pushRegistered`: the hub sends
+    /// this phone "propagated" pushes, as it does for every phone registered with it (the default,
+    /// as in production); false, it sends none.
+    func phone(_ name: String, usesPropagationNode: Bool = true, ratchets: Bool = true,
+               platform: Phone.Platform = .iOS, pushRegistered: Bool = true) -> Phone {
         precondition(hubs.isEmpty, "make every phone before the hub: the hub gets a connection per client")
         let port = makePort(name, sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost, clock: clock)])
         let phone = Phone(name: name, port: port, wiring: port.wiring,
                           propagationHex: usesPropagationNode ? propagationNodeAddress.hexString : nil,
                           ratchets: ratchets, world: self)
+        phone.platform = platform
+        phone.pushRegistered = pushRegistered
         phones.append(phone)
         return phone
     }
@@ -442,6 +471,30 @@ final class AppWorld {
         hubs.first?.port.wiring.sockets["\(phone.name):\(WorldSocket.port)"]
     }
 
+    /// Transient ids the propagation node held for each phone (by name) when the world last looked.
+    private var storedSeen: [String: Set<Data>] = [:]
+    /// The hub's store watcher sends a "propagated" push for this push-registered phone: set false
+    /// to switch the hub's watcher off for the whole world.
+    var propagatedPushesEnabled = true
+
+    /// The hub's store watcher (see the top of this file): for each message newly stored on the
+    /// propagation node for a push-registered phone, that phone gets a "propagated" push. Returns
+    /// whether any push went out.
+    private func pushStoredArrivals() async -> Bool {
+        guard propagatedPushesEnabled, let node = nodeHosts.first else { return false }
+        var pushed = false
+        for phone in phones where phone.pushRegistered {
+            let held = Set(node.store.state.pn.store.entries(forDestination: phone.address).map(\.transientId))
+            let arrived = held.subtracting(storedSeen[phone.name] ?? [])
+            storedSeen[phone.name, default: []].formUnion(held)
+            for _ in arrived {
+                pushed = true
+                await phone.receivePropagatedPush()
+            }
+        }
+        return pushed
+    }
+
     /// Let every store take what it was sent; a `.off` TestStore keeps received actions until skipped.
     private func drain() async {
         for phone in phones { await phone.running?.skipReceivedActions(strict: false) }
@@ -454,9 +507,10 @@ final class AppWorld {
         var idle = 0
         while idle < 4 {
             await Task.megaYield()
-            let moved = await carry()
+            let carried = await carry()
             await drain()
-            if moved {
+            let pushed = await pushStoredArrivals()
+            if carried || pushed {
                 idle = 0
             } else {
                 idle += 1
@@ -930,6 +984,37 @@ final class Phone {
     /// The app's connection to the hub is closed (the app closed it, it dropped, or a dial was
     /// refused) and not yet dialed again.
     var hubSocketIsClosed: Bool { port.uplink?.down.value ?? true }
+
+    /// Frames the app has written to its connection to the hub so far, carried or not.
+    var framesWritten: Int { port.uplink?.out.value.count ?? 0 }
+
+    // MARK: The hub's "propagated" push
+
+    /// What kind of device the app runs on, as far as a "propagated" push is concerned.
+    enum Platform: String, Sendable, CustomTestStringConvertible {
+        case iOS
+        /// The Mac app, running but not frontmost (in the menu bar, or behind another window).
+        case mac
+        var testDescription: String { rawValue }
+    }
+
+    /// Set by `AppWorld.phone`.
+    fileprivate(set) var platform: Platform = .iOS
+    /// Whether the hub sends this phone "propagated" pushes. Set by `AppWorld.phone`.
+    fileprivate(set) var pushRegistered = true
+    /// "Propagated" pushes the hub has sent this phone, whether or not its app was running.
+    private(set) var propagatedPushesReceived = 0
+
+    /// A "propagated" push reaches the phone (see the top of this file for what each case mirrors).
+    fileprivate func receivePropagatedPush() async {
+        propagatedPushesReceived += 1
+        guard let store = running else { return }
+        if platform == .iOS, store.state.isForeground {
+            await store.send(.push(.drainInbox))
+            await store.send(.propagatedPush)
+        }
+        await store.send(.pushWake)
+    }
 
     // MARK: The notification extension
 

@@ -15,11 +15,13 @@ import ReTiCAMsgrPushService
 @MainActor
 @Suite(.serialized)
 struct AppPushSeamEdgeTests {
-    /// Alice and Bob, both launched, Alice in her chat with Bob.
-    private func twoPhones() async -> (AppWorld, Phone, Phone) {
+    /// Alice and Bob, both launched, Alice in her chat with Bob. `bobGetsPropagatedPushes`: the hub
+    /// sends Bob "propagated" pushes (see AppWorld); false where a scenario needs Bob's app to
+    /// fetch from the node only when he opens it.
+    private func twoPhones(bobGetsPropagatedPushes: Bool = true) async -> (AppWorld, Phone, Phone) {
         let world = AppWorld()
         let alice = world.phone("alice")
-        let bob = world.phone("bob")
+        let bob = world.phone("bob", pushRegistered: bobGetsPropagatedPushes)
         let node = world.propagationNode()
         let hub = world.hub()
         await hub.start()
@@ -391,10 +393,14 @@ struct AppPushSeamEdgeTests {
     /// in one packet: her phone tries to open a link, and what the hub pushes is the link request,
     /// not the message. Her phone hands the message to the propagation node instead. When Bob
     /// opens the app it fetches it from the node: one message, and for a photo one picture.
+    ///
+    /// The hub sends Bob no "propagated" push here: with one, iOS would wake his backgrounded app,
+    /// which redials and so fetches the message before he opens it, and the check that the pushed
+    /// link request made no row could no longer tell the two apart.
     @Test(arguments: LongPayload.allCases)
     func aLongMessageOrPhotoToABackgroundedPhoneArrivesOnceFromTheNode(payload: LongPayload) async throws {
         try await withMainSerialExecutor {
-            let (world, alice, bob) = await twoPhones()
+            let (world, alice, bob) = await twoPhones(bobGetsPropagatedPushes: false)
             await bob.background()
             let text: String
             switch payload {

@@ -92,7 +92,9 @@ struct AppLifecycleScenarioTests {
     enum Grant: String, CaseIterable, Sendable {
         /// No background task at all (iOS returns an invalid task id).
         case noTask
-        /// A task whose time is already up.
+        /// A task whose time is already up. In this harness the send in hand still finishes in the
+        /// same instant (the simulated network takes no time), so this case does NOT exercise the
+        /// expiry path; `aSendStillInFlightWhenBackgroundTimeRunsOutIsHeldAndFinishesOnReturn` does.
         case zeroSeconds
     }
 
@@ -354,14 +356,19 @@ struct AppLifecycleScenarioTests {
 
     // MARK: Test 7
 
-    /// Alice's phone loses touch with the hub for a minute (out of range: the connection stays
-    /// open, nothing gets through). She writes Bob a short and a long message meanwhile. When she
-    /// is back in range both are delivered, and Bob sees each once. Today they end stored on the
-    /// node instead, and Bob, online all along, sees them only when he next opens his app; he then
-    /// sees each once.
+    /// Alice's phone loses signal for a minute without the app noticing: the connection stays
+    /// "open", nothing gets through (`loseSocket()`). She writes Bob a short and a long message
+    /// meanwhile. Each direct attempt goes unheard, so each message is handed to the propagation
+    /// node once she is back and ends "stored": never "failed", never stuck "sending". Bob, an
+    /// online iPhone registered with the hub, is told by the hub's push and fetches both, once
+    /// each. Nothing is lost.
     ///
-    /// No store is backgrounded until Bob opens his app at the end, for an instant.
-    @Test func aSendWhileTheSocketIsDownGoesOutWhenItReturns() async throws {
+    /// This matches reference LXMF: attempts count whether or not an interface can carry them
+    /// (5 × 10 s), and an app cannot notice an outage its socket does not report. (A real phone's
+    /// TCP user timeout reports one after about 25 s: see the next scenario.)
+    ///
+    /// No store is backgrounded.
+    @Test func aSendDuringASilentOutageEndsStoredAndReachesTheRecipientOnce() async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob, _) = await twoPhones()
             await alice.openChat(with: bob)
@@ -374,28 +381,18 @@ struct AppLifecycleScenarioTests {
             await world.advance(seconds: 58, step: 5)
             alice.restoreSocket()
 
-            try await world.advance(upTo: 300, step: 5) { try await bothDelivered(shortHash, longHash, on: alice) }
-            let shortStatus = try await alice.status(of: shortHash)
-            let longStatus = try await alice.status(of: longHash)
-            withKnownIssue("a send made while out of range spends its direct attempts unheard and ends stored on the node, not delivered, though Bob is online") {
-                #expect(shortStatus == MessageStatus.delivered)
+            try await world.advance(upTo: 300, step: 5) {
+                let a = try await alice.status(of: shortHash)
+                let b = try await alice.status(of: longHash)
+                return a == MessageStatus.propagated && b == MessageStatus.propagated
             }
-            withKnownIssue("a send made while out of range spends its direct attempts unheard and ends stored on the node, not delivered, though Bob is online") {
-                #expect(longStatus == MessageStatus.delivered)
-            }
-            try await world.run(until: { try await bob.rows(with: alice).count == 2 }, timeout: .seconds(2))
-            let beforeBobOpensTheApp = try await bob.rows(with: alice)
-            withKnownIssue("Bob, online throughout, does not get messages that went to the node until his app next syncs") {
-                #expect(beforeBobOpensTheApp.map(\.body).sorted() == [short, long].sorted())
-            }
-
-            // Not lost: when Bob next opens his app, it fetches what the node holds, once each.
-            try await assertBobHasEachOnceAfterHeOpensTheApp(bob, from: alice, bodies: [short, long], world: world)
+            #expect(try await alice.status(of: shortHash) == MessageStatus.propagated)
+            #expect(try await alice.status(of: longHash) == MessageStatus.propagated)
+            try await world.advance(upTo: 120) { try await bob.rows(with: alice).count == 2 }
             let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body).sorted() == [short, long].sorted())
             let atAlice = try await alice.rows(with: bob)
             #expect(atAlice.count == 2)
-            #expect(atAlice.allSatisfy { $0.status == MessageStatus.delivered || $0.status == MessageStatus.propagated },
-                    "Alice's rows ended \(atAlice.map(\.status))")
 
             await world.advance(seconds: 90, step: 10)
             #expect(try await alice.rows(with: bob) == atAlice)
@@ -405,39 +402,70 @@ struct AppLifecycleScenarioTests {
         }
     }
 
-    /// Bob puts his phone away and opens it again (the app redials and syncs from the node); he
-    /// then has exactly one row for each of `bodies` from `sender`, and nothing else.
-    private func assertBobHasEachOnceAfterHeOpensTheApp(_ bob: Phone, from sender: Phone, bodies: [String],
-                                                       world: AppWorld) async throws {
-        await bob.background()
-        await bob.foreground()
-        try await world.advance(upTo: 120) {
-            let count = try await bob.rows(with: sender).count
-            return count == bodies.count && bob.store.state.propagationSyncState == .complete
+    /// Alice's phone loses signal silently for a minute, as above, but she writes only one short
+    /// message. It should end "stored", as reference LXMF would leave it: there, the node copy is
+    /// tried only once the five direct attempts (about 50 s) are spent, and its own five attempts
+    /// outlast the outage. Here the node copy starts at the third direct attempt (about 20 s) and
+    /// goes as packets over the link to the node opened at launch, which the silent outage does
+    /// not close; both copies run out together, about 55 s in, and the message ends "failed".
+    /// Outside that: it is not left "sending", and nothing reaches Bob.
+    ///
+    /// No store is backgrounded.
+    @Test func aShortMessageSentDuringASilentMinuteOutageIsStoredNotFailed() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob, _) = await twoPhones()
+            await alice.openChat(with: bob)
+            alice.loseSocket()
+            let text = TextSize.short.text(from: alice, to: bob, tag: "alone ")
+            let hash = try await alice.send(text, to: bob)
+            await world.advance(seconds: 60, step: 5)
+            alice.restoreSocket()
+
+            try await world.advance(upTo: 300, step: 5) { try await alice.status(of: hash) == MessageStatus.propagated }
+            let status = try await alice.status(of: hash)
+            withKnownIssue("a short message sent during a silent minute-long outage fails: its node copy starts with the third direct attempt and runs out with the direct copy, where reference starts it only after the direct copy is spent") {
+                #expect(status == MessageStatus.propagated)
+            }
+            #expect([MessageStatus.propagated, MessageStatus.failed].contains(status), "the row ended \(status ?? "missing")")
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.count <= 1)
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await alice.status(of: hash) == status)
+            #expect(try await alice.rows(with: bob).count == 1)
+            #expect(try await bob.rows(with: alice) == atBob)
+
+            await world.shutDown()
         }
-        let atBob = try await bob.rows(with: sender)
-        #expect(atBob.map(\.body).sorted() == bodies.sorted())
     }
 
-    /// Alice's connection to the hub really breaks (the hub resets it) and the hub turns her
-    /// redials away for 30 s. She writes Bob a short and a long message while it is down. Her app
-    /// redials on its own; once the connection is back up, both are delivered and Bob sees each
-    /// once. Today they end stored on the node instead, and Bob sees them only when he next opens
-    /// his app; he then sees each once.
+    /// Alice's phone loses signal for a minute, as above, and she writes Bob a short and a long
+    /// message just after. This time the outage is one a real phone sees: about 25 s in, its TCP
+    /// user timeout fails the connection (`TCPConnection` sets a 24 s user timeout and keepalives),
+    /// and the app redials every 5 s into a hub it cannot reach until the minute is over. Once the
+    /// connection is back, both messages should be delivered to Bob, who was online throughout.
+    /// Today the app does not hold outbound when its last interface goes down (it does on
+    /// background), so the attempts left at the failure are spent while nothing can carry them,
+    /// and both end "stored". Outside that: the app redials, nothing fails, nothing is lost, and
+    /// Bob (an iPhone registered with the hub) gets each once.
     ///
-    /// No store is backgrounded until Bob opens his app at the end, for an instant.
-    @Test func aSendWhileTheConnectionHasDroppedGoesOutAfterTheRedial() async throws {
+    /// No store is backgrounded.
+    @Test func aSendDuringAnOutageTheAppDetectsIsHeldAndDeliveredAfterTheRedial() async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob, hub) = await twoPhones()
             await alice.openChat(with: bob)
-            hub.drop(alice, refusingRedialsForSeconds: 30)
-            await world.settle()
-            #expect(alice.hubSocketIsClosed)
+            alice.loseSocket()
             let short = TextSize.short.text(from: alice, to: bob, tag: "dropped ")
             let long = TextSize.long.text(from: alice, to: bob, tag: "dropped ")
             let shortHash = try await alice.send(short, to: bob)
             await world.advance(seconds: 2)
             let longHash = try await alice.send(long, to: bob)
+            await world.advance(seconds: 23, step: 5)
+            // The TCP user timeout fires: the connection fails, and every redial fails until the
+            // phone is back in range, a minute after the outage began.
+            hub.drop(alice, refusingRedialsForSeconds: 35)
+            alice.restoreSocket()
+            await world.settle()
             #expect(alice.hubSocketIsClosed)
 
             try await world.advance(upTo: 300, step: 5) { try await bothDelivered(shortHash, longHash, on: alice) }
@@ -445,28 +473,202 @@ struct AppLifecycleScenarioTests {
             #expect(!alice.hubSocketIsClosed, "the app never got its connection back")
             let shortStatus = try await alice.status(of: shortHash)
             let longStatus = try await alice.status(of: longHash)
-            withKnownIssue("a send made while the hub connection is down spends its direct attempts and ends stored on the node, not delivered after the redial, though Bob is online") {
+            withKnownIssue("the app does not hold outbound when its last interface goes down, so a send made during a detected outage spends its direct attempts and is only stored") {
                 #expect(shortStatus == MessageStatus.delivered)
             }
-            withKnownIssue("a send made while the hub connection is down spends its direct attempts and ends stored on the node, not delivered after the redial, though Bob is online") {
+            withKnownIssue("the app does not hold outbound when its last interface goes down, so a send made during a detected outage spends its direct attempts and is only stored") {
                 #expect(longStatus == MessageStatus.delivered)
             }
-            try await world.run(until: { try await bob.rows(with: alice).count == 2 }, timeout: .seconds(2))
-            let beforeBobOpensTheApp = try await bob.rows(with: alice)
-            withKnownIssue("Bob, online throughout, does not get messages that went to the node until his app next syncs") {
-                #expect(beforeBobOpensTheApp.map(\.body).sorted() == [short, long].sorted())
-            }
-
-            // Not lost: when Bob next opens his app, it fetches what the node holds, once each.
-            try await assertBobHasEachOnceAfterHeOpensTheApp(bob, from: alice, bodies: [short, long], world: world)
+            #expect([MessageStatus.delivered, MessageStatus.propagated].contains(shortStatus), "short ended \(shortStatus ?? "missing")")
+            #expect([MessageStatus.delivered, MessageStatus.propagated].contains(longStatus), "long ended \(longStatus ?? "missing")")
+            try await world.advance(upTo: 120) { try await bob.rows(with: alice).count == 2 }
             let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body).sorted() == [short, long].sorted())
             let atAlice = try await alice.rows(with: bob)
             #expect(atAlice.count == 2)
-            #expect(atAlice.allSatisfy { $0.status == MessageStatus.delivered || $0.status == MessageStatus.propagated },
-                    "Alice's rows ended \(atAlice.map(\.status))")
 
             await world.advance(seconds: 90, step: 10)
             #expect(try await alice.rows(with: bob) == atAlice)
+            #expect(try await bob.rows(with: alice) == atBob)
+
+            await world.shutDown()
+        }
+    }
+
+    // MARK: Mail stored for a recipient who is online
+
+    /// Alice's message for Bob goes to the node while Bob is online: her phone loses signal
+    /// silently for a minute after she sends a long message, so its direct link never opens, and
+    /// it is handed to the node once she is back. (Long, because a short message alone fails in
+    /// this outage: see `aShortMessageSentDuringASilentMinuteOutageIsStoredNotFailed`.) Returns the
+    /// world, both phones, the node, the text and its hash once Alice's row shows "stored". The
+    /// hub's push for it goes out in that same instant, so Bob's app may already be fetching it.
+    private func aMessageStoredWhileTheRecipientIsOnline(
+        bobPlatform: Phone.Platform = .iOS, bobPushRegistered: Bool = true, bobBackgrounded: Bool = false
+    ) async throws -> (AppWorld, Phone, Phone, NodeHost, text: String, hash: String) {
+        let world = AppWorld()
+        let alice = world.phone("alice")
+        let bob = world.phone("bob", platform: bobPlatform, pushRegistered: bobPushRegistered)
+        let node = world.propagationNode()
+        let hub = world.hub()
+        await hub.start()
+        await node.start()
+        await alice.launch()
+        await bob.launch()
+        await alice.openChat(with: bob)
+        if bobBackgrounded { await bob.background() }
+        alice.loseSocket()
+        let text = TextSize.long.text(from: alice, to: bob, tag: "stored ")
+        let hash = try await alice.send(text, to: bob)
+        await world.advance(seconds: 60, step: 5)
+        alice.restoreSocket()
+        try await world.advance(upTo: 120) { try await alice.status(of: hash) == MessageStatus.propagated }
+        #expect(try await alice.status(of: hash) == MessageStatus.propagated, "Alice's message was not stored on the node")
+        return (world, alice, bob, node, text, hash)
+    }
+
+    /// Bob's iPhone is online, in the foreground, and registered with the hub. A message for him
+    /// is stored on the node (see `aMessageStoredWhileTheRecipientIsOnline`). The hub's
+    /// "propagated" push makes his app fetch it: he has it within 30 s, without putting the phone
+    /// away, reconnecting or tapping Sync, and exactly once.
+    ///
+    /// No store is backgrounded.
+    @Test func aStoredMessageReachesAnOnlineIPhoneWithinSeconds() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob, _, text, hash) = try await aMessageStoredWhileTheRecipientIsOnline()
+            let arrived = try await world.advance(upTo: 30) { try await !bob.rows(with: alice).isEmpty }
+            #expect(arrived, "Bob did not have the stored message within 30 s")
+            #expect(bob.propagatedPushesReceived >= 1)
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body) == [text])
+            #expect(atBob.first?.arrivalMethod == ArrivalMethod.propagated, "Bob's copy did not come from the node")
+            #expect(try await alice.status(of: hash) == MessageStatus.propagated)
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await bob.rows(with: alice) == atBob)
+            #expect(try await alice.rows(with: bob).count == 1)
+
+            await world.shutDown()
+        }
+    }
+
+    /// As above, but Bob's iPhone is in his pocket (the app backgrounded, its hub connection
+    /// closed). The hub's "propagated" push wakes the app in the background (`content-available`),
+    /// which redials, and the redial fetches from the node: he has the message within 30 s,
+    /// exactly once, before he opens the app.
+    ///
+    /// Bob's store is backgrounded throughout: its timers run here, which a suspended app's would
+    /// not, but nothing in this claim depends on them: the push's wake is what iOS does run.
+    /// iOS's throttling of background wakes is not modelled.
+    @Test func aStoredMessageReachesABackgroundedIPhoneOnThePushesWake() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob, _, text, hash) = try await aMessageStoredWhileTheRecipientIsOnline(bobBackgrounded: true)
+            let arrived = try await world.advance(upTo: 30) { try await !bob.rows(with: alice).isEmpty }
+            #expect(arrived, "Bob did not have the stored message within 30 s")
+            #expect(!bob.store.state.isForeground, "Bob opened the app")
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body) == [text])
+            #expect(atBob.first?.arrivalMethod == ArrivalMethod.propagated, "Bob's copy did not come from the node")
+            #expect(try await alice.status(of: hash) == MessageStatus.propagated)
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await bob.rows(with: alice) == atBob)
+            #expect(try await alice.rows(with: bob).count == 1)
+
+            await world.shutDown()
+        }
+    }
+
+    /// Who Bob is when nothing makes his app sync on its own.
+    enum QuietRecipient: String, CaseIterable, Sendable {
+        /// The Mac app, running but not frontmost: a push only redials what is down.
+        case mac
+        /// An iPhone the hub has no push registration for.
+        case unregisteredIPhone
+    }
+
+    /// As above, but Bob is a Mac app that is not frontmost, or an iPhone without a push
+    /// registration. A person expects a message for someone who is online to reach them; it does
+    /// not until his app next syncs. Outside that: the node holds it, and once Bob taps Sync he has
+    /// it exactly once; nothing is lost.
+    ///
+    /// No store is backgrounded.
+    @Test(arguments: QuietRecipient.allCases)
+    func aStoredMessageReachesAnOnlineMacOnlyWhenItNextSyncs(recipient: QuietRecipient) async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob, node, text, hash) = try await aMessageStoredWhileTheRecipientIsOnline(
+                bobPlatform: recipient == .mac ? .mac : .iOS, bobPushRegistered: recipient == .mac)
+            await world.advance(upTo: 30) { (try? await bob.rows(with: alice).isEmpty) == false }
+            let within30s = try await bob.rows(with: alice)
+            withKnownIssue("a message stored on the node for a recipient who is online is not fetched until the app next syncs: nothing syncs on a timer, and on the Mac a push only redials") {
+                #expect(within30s.map(\.body) == [text])
+            }
+            #expect(node.store.state.pn.store.entries(forDestination: bob.address).count == 1)
+
+            await bob.store.send(.syncTapped)
+            try await world.advance(upTo: 120) {
+                try await !bob.rows(with: alice).isEmpty && bob.store.state.propagationSyncState == .complete
+            }
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body) == [text])
+            #expect(try await alice.status(of: hash) == MessageStatus.propagated)
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await bob.rows(with: alice) == atBob)
+            #expect(try await alice.rows(with: bob).count == 1)
+
+            await world.shutDown()
+        }
+    }
+
+    // MARK: Background time runs out mid-send
+
+    /// Bob is out of reach; Alice, who has no propagation node, writes to him and leaves the app at
+    /// once. Her phone gives the app 25 s, which the send cannot use: the app's early deadline
+    /// holds the send, closes its connection to the hub and gives the time back, once. While her
+    /// phone sits in her pocket for five minutes the message stays "sending": not failed, nothing
+    /// written to the hub, Bob has nothing. Bob comes back in reach and Alice opens the app: the
+    /// hold is released, the message is delivered, and Bob has it once.
+    ///
+    /// This is where "a backgrounded store keeps running its timers" matters: a suspended iOS app
+    /// runs nothing, but this store's retry timers fire throughout the five minutes. The hold is
+    /// what must make them count and send nothing, as suspension would; so the scenario asserts
+    /// that no frame leaves Alice's app between the close and the foreground, and that five
+    /// minutes (well past the 5 × 10 s attempt budget) do not fail the message.
+    @Test func aSendStillInFlightWhenBackgroundTimeRunsOutIsHeldAndFinishesOnReturn() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob, _) = await twoPhones(alicePropagation: false)
+            await alice.openChat(with: bob)
+            bob.loseSocket()
+            alice.backgroundTimeGranted.setValue(25)
+            let text = TextSize.short.text(from: alice, to: bob, tag: "no time ")
+            let hash = try await alice.send(text, to: bob, thenBackground: true)
+            #expect(alice.backgroundTasksBegun.value == [1], "the app did not ask for background time")
+
+            await world.advance(upTo: 25) { alice.hubSocketIsClosed }
+            #expect(alice.hubSocketIsClosed, "the app kept its connection open after its background time ran out")
+            #expect(alice.backgroundTasksEnded.value == [1])
+            #expect(try await alice.status(of: hash) == MessageStatus.sending)
+            let framesAtClose = alice.framesWritten
+
+            await world.advance(seconds: 300, step: 10)
+            #expect(try await alice.status(of: hash) == MessageStatus.sending, "the held message did not wait")
+            #expect(alice.framesWritten == framesAtClose, "the suspended app wrote to the hub")
+            #expect(alice.backgroundTasksBegun.value == [1])
+            #expect(alice.backgroundTasksEnded.value == [1])
+            #expect(try await bob.rows(with: alice).isEmpty)
+
+            bob.restoreSocket()
+            await alice.foreground()
+            try await world.advance(upTo: 120) { try await alice.status(of: hash) == MessageStatus.delivered }
+            #expect(try await alice.status(of: hash) == MessageStatus.delivered)
+            try await world.run(until: { try await !bob.rows(with: alice).isEmpty })
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body) == [text])
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await alice.status(of: hash) == MessageStatus.delivered)
+            #expect(try await alice.rows(with: bob).count == 1)
             #expect(try await bob.rows(with: alice) == atBob)
 
             await world.shutDown()
