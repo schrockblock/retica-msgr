@@ -864,7 +864,9 @@ final class Hub {
     }
 
     /// What the model holds for the path to `destination` at `now`, given the hub's path table:
-    /// nil when the fault is off or the hub holds no path. Records nothing.
+    /// nil when the fault is off or the hub holds no path. Records nothing: a stale `pathUse` entry
+    /// for a path the relay itself expired is cleared only by `forgotten`, i.e. when the frame
+    /// filter next sees a packet for that destination.
     private func currentUse(of destination: Data, now: Date) -> PathUse? {
         guard let linger = unusedPathLinger, let entry = store.state.learned[destination] else { return nil }
         var use = pathUse[destination] ?? PathUse(storedAt: entry.learnedAt, used: false)

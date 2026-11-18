@@ -250,7 +250,8 @@ struct AppHubFaultScenarioTests {
     /// gaps together: Bob is unknown (this scenario), AND the propagation node is unknown (the
     /// standalone node never re-announces; see the top of this file), without which the row would
     /// end "Stored for pickup". It stays that way until the apps' ten-hour re-announce, almost ten
-    /// hours after the restart: then the hub knows both again, and a message goes through.
+    /// hours after the restart: then the hub knows both again, and a message goes through. The same
+    /// applies to any phone behind a plain RNS 1.6 hub (no push hub keeping a standby for it).
     @Test func afterTheHubRestartsDeafPastBothChecksMacsAreUnreachableUntilTheirNextTenHourAnnounce() async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob, hub, launched) = await twoPhones(alice: .unregisteredMac, bob: .unregisteredMac)
