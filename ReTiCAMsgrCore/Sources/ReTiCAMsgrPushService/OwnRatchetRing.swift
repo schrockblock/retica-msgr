@@ -59,15 +59,18 @@ public enum OwnRatchetRing {
     /// drain: a suspended app runs nothing; a cold launch rotates once (announce) then drains; a
     /// resume or a push wake drains at once, beside a re-dial whose announce may rotate once.
     /// Rotations are at least 30 minutes apart (`Transport.ratchetInterval`), so a burst of
-    /// interface-ups adds none. NOT covered: an app that stays running in the background with its hub sockets closed
-    /// (a radio keeps it alive) and announces or answers path requests for over 30 minutes before
-    /// its next drain rotates once per 30 minutes; no fixed number of withheld keys bounds that.
+    /// interface-ups adds none.
     public static func reader(accessGroup: String?, ops: KeychainOps = .live)
         -> @Sendable (_ deliveryHash: Data) -> [Data]? {
         { hash in
             guard let ring = read(location(destinationHash: hash, accessGroup: accessGroup), ops: ops),
                   !ring.isEmpty
             else { return nil }
+            // Withholds ONE key: enough for a cold launch, a resume or a push wake. NOT enough for
+            // an app kept alive in the background by a radio with its hub sockets closed: it can
+            // rotate more than once (re-announces, radio-down announces, path responses, each at
+            // least 30 minutes apart) before it next drains the inbox, and each rotation drops
+            // another old key. No fixed number withheld here bounds that.
             return ring.count < ringCapacity ? ring : Array(ring.prefix(ringCapacity - 1))
         }
     }

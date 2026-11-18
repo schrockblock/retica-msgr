@@ -240,10 +240,8 @@ struct AppPushSeamEdgeTests {
             await world.advance(upTo: 30) { bob.inboxCount == 0 }
             let aliceSees = try await alice.status(of: hello)
             let bobHas = try await bob.rows(with: alice)
-            withKnownIssue("the extension proves a pushed packet it cannot decrypt, so the sender sees delivered for a message the recipient can never show") {
-                #expect(!(aliceSees == MessageStatus.delivered && bobHas.isEmpty),
-                        "alice's row is \(aliceSees ?? "nil") and bob has \(bobHas.count) rows")
-            }
+            #expect(!(aliceSees == MessageStatus.delivered && bobHas.isEmpty),
+                    "alice's row is \(aliceSees ?? "nil") and bob has \(bobHas.count) rows")
             #expect(bob.inboxCount == 0)
 
             await world.advance(seconds: 90, step: 10)
@@ -298,10 +296,8 @@ struct AppPushSeamEdgeTests {
             #expect(bob.inboxCount >= 1)
             try await world.advance(upTo: 30) { try await alice.status(of: hello) == MessageStatus.delivered }
             let aliceAtPush = try await alice.status(of: hello)
-            withKnownIssue("until the push library proves only what it can open (ReTiCAPush fix/prove-only-openable 8879f2c)") {
-                #expect(aliceAtPush != MessageStatus.delivered,
-                        "the extension proved a message only the key bob's next launch drops opens")
-            }
+            #expect(aliceAtPush != MessageStatus.delivered,
+                    "the extension proved a message only the key bob's next launch drops opens")
 
             await bob.relaunch()
             #expect(!bob.savedRatchetRing.contains { Identity.ratchetPublicKey(privateKey: $0) == heard },
@@ -315,10 +311,8 @@ struct AppPushSeamEdgeTests {
             let aliceSees = try await alice.status(of: hello)
             #expect(terminal.contains(aliceSees ?? ""), "alice's row is still \(aliceSees ?? "nil")")
             let bobHas = try await bob.rows(with: alice)
-            withKnownIssue("until the push library proves only what it can open (ReTiCAPush fix/prove-only-openable 8879f2c)") {
-                #expect(!(aliceSees == MessageStatus.delivered && bobHas.isEmpty),
-                        "alice's row is \(aliceSees ?? "nil") and bob has \(bobHas.count) rows")
-            }
+            #expect(!(aliceSees == MessageStatus.delivered && bobHas.isEmpty),
+                    "alice's row is \(aliceSees ?? "nil") and bob has \(bobHas.count) rows")
 
             await world.advance(seconds: 90, step: 10)
             #expect(try await alice.status(of: hello) == aliceSees)
