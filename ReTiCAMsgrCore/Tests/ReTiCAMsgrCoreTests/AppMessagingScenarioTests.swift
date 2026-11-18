@@ -244,6 +244,7 @@ struct AppMessagingScenarioTests {
 
             world.loseNextFrames(from: bob, 1)
             let hash = try await alice.send(text, to: bob)
+            #expect(try await wireSize(of: hash, sentBy: alice, to: bob) == TextSize.short.packedSize)
             try await world.run(until: { try await !bob.rows(with: alice).isEmpty })
             #expect(try await bob.rows(with: alice).map(\.body) == [text])
             // The one frame lost is Bob's proof of the message packet that reached him.
@@ -260,10 +261,17 @@ struct AppMessagingScenarioTests {
             try await world.advance(upTo: 600, step: 10) { try await alice.status(of: hash) == MessageStatus.propagated }
             #expect(try await alice.status(of: hash) == MessageStatus.propagated)
             #expect(heldByNode(node, for: bob) == 1, "the node holds no copy for Bob")
+            let fetchedBefore = try await bob.downloadedTransientIds()
 
             await bob.relaunch()
-            await world.advance(upTo: 120) { bob.store.state.propagationSyncState == .complete }
+            try await world.advance(upTo: 120) {
+                let fetched = try await bob.downloadedTransientIds().count
+                return bob.store.state.propagationSyncState == .complete && fetched > fetchedBefore.count
+            }
             #expect(bob.store.state.propagationSyncState == .complete)
+            // His app really fetched the node's copy (and dropped it as one it had shown already).
+            #expect(try await bob.downloadedTransientIds().count == fetchedBefore.count + 1,
+                    "Bob's sync after the relaunch fetched nothing from the node")
             let atBob = try await bob.rows(with: alice)
             #expect(atBob.map(\.body) == [text])
 
@@ -321,6 +329,9 @@ struct AppMessagingScenarioTests {
             }
             if away == .offAfterJoining {
                 // Carol keeps her phone on for a minute after the invitation, then switches it off.
+                // The minute keeps a separate defect out of THIS scenario: an app that dies less
+                // than 30 s after first hearing Alice, without going to the background, never saves
+                // her identity (see aMemberWhoseAppDiedRightAfterFirstHearingTheSender…).
                 await world.advance(seconds: 60, step: 5)
                 await carol.quit()
             }
@@ -356,10 +367,13 @@ struct AppMessagingScenarioTests {
             try await world.advance(upTo: 60, step: 5) { try await carolsCopy()?.status == MessageStatus.delivered }
             let atCarol = try await carol.rows(withBody: text)
             #expect(atCarol.count == 1)
+            // Verified by now: what follows is about where the post is filed, not its signature.
+            #expect(atCarol.first?.validated == true)
             switch away {
             case .offAfterJoining:
                 #expect(atCarol.first?.groupHex == groupHex)
             case .neverOnlineYet:
+                #expect(try await carol.group(groupHex) == nil, "Carol's app now knows the group")
                 withKnownIssue("a post from a sender the member had never heard arrives unverified, so it is shown as a one-to-one message, not in the group, and stays there once verified") {
                     #expect(atCarol.first?.groupHex == groupHex)
                 }
@@ -382,6 +396,96 @@ struct AppMessagingScenarioTests {
             #expect(try await bob.rows(withBody: text) == atBob)
             #expect(try await carol.rows(withBody: text) == atCarol)
             #expect(try await alice.groupDeliveries(of: post.id) == copies)
+
+            await world.shutDown()
+        }
+    }
+
+    // MARK: A sender learned just before the app dies
+
+    /// How Carol's app ended, seconds after it first heard Alice.
+    enum Ending: String, CaseIterable, Sendable {
+        /// It died with no step through the background: a macOS quit, a crash.
+        case diedWithoutBackgrounding
+        /// It went to the background first (as an iOS app does before the person kills it).
+        case backgroundedThenKilled
+    }
+
+    /// Carol's phone comes online, Alice puts her in a group, and Carol's app first hears of
+    /// Alice through that invitation. Seconds later the app ends. Alice posts while Carol is away;
+    /// the node keeps the post. When Carol opens the app again it fetches the post: she sees it
+    /// once, in the group.
+    @Test(arguments: Ending.allCases)
+    func aMemberWhoseAppDiedRightAfterFirstHearingTheSenderStillGetsPostsInTheGroup(ending: Ending) async throws {
+        try await withMainSerialExecutor {
+            let world = AppWorld()
+            let alice = world.phone("alice")
+            let bob = world.phone("bob")
+            let carol = world.phone("carol")
+            let node = world.propagationNode()
+            let hub = world.hub()
+            await hub.start()
+            await node.start()
+            await alice.launch()
+            await bob.launch()
+            await carol.launch()
+            #expect(carol.store.state.node.client.endpoint.learned[alice.address] == nil,
+                    "Carol's app heard Alice before the invitation")
+
+            let listed = await world.advance(upTo: 60) {
+                [bob, carol].allSatisfy { alice.store.state.node.client.learnedPeers[$0.address] != nil }
+            }
+            #expect(listed, "Alice's Announces never listed Bob and Carol")
+            let groupHex = await alice.createGroup(named: "Dinner", fromAnnounces: [bob, carol])
+            // When Carol's app first learned Alice (her path and identity).
+            var learnedAt: Duration?
+            try await world.advance(upTo: 60) {
+                if learnedAt == nil, carol.store.state.node.client.endpoint.learned[alice.address] != nil {
+                    learnedAt = world.elapsed
+                }
+                return try await carol.group(groupHex) != nil
+            }
+            #expect(try await carol.group(groupHex) != nil, "Carol never got the group")
+            let heardAt = try #require(learnedAt, "Carol's app never learned Alice")
+
+            if ending == .backgroundedThenKilled { await carol.background() }
+            await carol.quit()
+            #expect(world.elapsed - heardAt < .seconds(5), "Carol's app ran \(world.elapsed - heardAt) after hearing Alice")
+            // What the relaunch will start from.
+            let saved = try await carol.savedIdentity(of: alice)
+            switch ending {
+            case .diedWithoutBackgrounding: #expect(!saved, "Alice's identity was saved after all")
+            case .backgroundedThenKilled: #expect(saved, "backgrounding did not save Alice's identity")
+            }
+
+            let text = "dinner at eight?"
+            let post = try #require(try await alice.post(text))
+            let carolHex = carol.address.hexString
+            func carolsCopy() async throws -> GroupDelivery? {
+                try await alice.groupDeliveries(of: post.id).first { $0.memberHex == carolHex }
+            }
+            try await world.advance(upTo: 600, step: 10) { try await carolsCopy()?.status == MessageStatus.propagated }
+            #expect(try await carolsCopy()?.status == MessageStatus.propagated)
+            #expect(heldByNode(node, for: carol) >= 1, "the node holds no copy for Carol")
+
+            await carol.relaunch()
+            #expect(carol.running != nil, "Carol's app is not running again")
+            try await world.advance(upTo: 120) { try await !carol.rows(withBody: text).isEmpty }
+            let atCarol = try await carol.rows(withBody: text)
+            #expect(atCarol.count == 1)
+            #expect(atCarol.first?.arrivalMethod == ArrivalMethod.propagated)
+            #expect(atCarol.first?.validated == true)
+            switch ending {
+            case .diedWithoutBackgrounding:
+                withKnownIssue("a sender's identity learned less than 30 s before the app dies without backgrounding is never saved, so their later posts arrive unverified and are filed outside the group") {
+                    #expect(atCarol.first?.groupHex == groupHex)
+                }
+            case .backgroundedThenKilled:
+                #expect(atCarol.first?.groupHex == groupHex)
+            }
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await carol.rows(withBody: text) == atCarol)
 
             await world.shutDown()
         }

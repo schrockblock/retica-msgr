@@ -845,8 +845,12 @@ final class Phone {
         return read(address) ?? []
     }
 
-    /// The app's process ends (iOS kills it). Its endpoint stops, as the process's sockets close with
-    /// it; nothing else is told. The database, settings, Keychain, push storage and folders survive.
+    /// The app's process ends with no `.backgrounded` first: a macOS quit (the Mac app never sends
+    /// `.backgrounded`), a crash, or a kill that skips the background step. A real iOS user kill
+    /// normally passes through background first; model that as `background()` then `quit()`. So
+    /// nothing the app saves only on backgrounding (the learned-destination flush, the drafts) is
+    /// written here. Its endpoint stops, as the process's sockets close with it; nothing else is
+    /// told. The database, settings, Keychain, push storage and folders survive.
     /// Proves the old process is gone: the old store must be deallocated, or its effects would keep
     /// writing to the database the relaunched store shares.
     func quit() async {
@@ -1212,6 +1216,26 @@ final class Phone {
     func groupDeliveries(of messageId: Message.ID) async throws -> [GroupDelivery] {
         try await database.read { db in
             try GroupDelivery.where { $0.messageId.eq(messageId) }.order(by: \.memberHex).fetchAll(db)
+        }
+    }
+
+    // MARK: What survives a relaunch
+
+    /// Whether this phone's database holds `other`'s identity, in the learned- or the
+    /// known-destination table: what the next launch rehydrates and checks signatures against.
+    func savedIdentity(of other: Phone) async throws -> Bool {
+        let hex = other.address.hexString
+        return try await database.read { db in
+            try LearnedDestinationRow.where { $0.destinationHashHex.eq(hex) }.fetchCount(db) > 0
+                || KnownDestinationRow.where { $0.destinationHashHex.eq(hex) }.fetchCount(db) > 0
+        }
+    }
+
+    /// The transient ids of everything this phone's app has fetched from a propagation node, as it
+    /// saved them (one per message it downloaded, whether shown or dropped as a duplicate).
+    func downloadedTransientIds() async throws -> [String] {
+        try await database.read { db in
+            try DownloadedTransientIdRow.all.fetchAll(db).map(\.transientIdHex)
         }
     }
 }
