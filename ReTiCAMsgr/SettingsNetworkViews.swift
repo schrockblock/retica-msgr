@@ -141,6 +141,15 @@ struct DirectConnectionsSettingsView: View {
             Text(AutoInterfaceText.dataPortInUse)
                 .font(.caption)
                 .foregroundStyle(.red)
+        } else if store.autoInterfaceEnabled, store.state.autoInterfaceMulticastUnavailable {
+            Text(AutoInterfaceText.multicastUnavailable)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Button("Open Settings") {
+                if let url = SystemSettings.localNetworkURL { openURL(url) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
         } else if store.autoInterfaceEnabled, store.autoInterfaceNoUsableInterfaces {
             Text(AutoInterfaceText.noUsableInterfaces)
                 .font(.caption)

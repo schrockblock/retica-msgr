@@ -208,7 +208,7 @@ extension DiagnosticsSnapshot {
                                  + "port — quit it, or give it a TCP server interface and add it as a node",
                          rows: rows)
         }
-        if !interface.nics.isEmpty, Set(interface.nics.keys).isSubset(of: notices.multicastUnavailable) {
+        if state.autoInterfaceMulticastUnavailable {
             return Layer(title: title, health: .problem,
                          reason: "multicast is not working on any interface", rows: rows)
         }

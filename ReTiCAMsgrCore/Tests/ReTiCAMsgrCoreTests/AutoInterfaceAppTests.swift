@@ -377,16 +377,22 @@ private func autoBringPeerOnline(_ store: TestStoreOf<AppFeature>, _ auto: AutoD
     #expect(AutoInterfaceText.alertMessage(.denied).contains("Local Network"))
 }
 
-/// Multicast failing on the ONLY NIC is the permission signature: alert. On one NIC of two it is a
-/// dead NIC, not a permission problem: notice only.
-@MainActor @Test func autoMulticastUnavailableAlertsOnlyWhenEveryNICFails() async {
+/// Multicast failing never raises the Local Network alert: with the permission granted it is a
+/// network coming up or one that blocks multicast. Failing on EVERY NIC is a status line; on one
+/// NIC of two it is a dead NIC, and not even that.
+@MainActor @Test func autoMulticastUnavailableIsAStatusLineNeverAnAlert() async {
     let single = AutoDriverHarness()
     let store = autoStore(single)
     await store.send(.connectTapped)
     await single.waitForRuns(1)
+    #expect(!store.state.autoInterfaceMulticastUnavailable)
     await store.send(autoDelegate(.multicastUnavailable(nic: autoNIC)))
     #expect(store.state.autoInterfaceNotices.multicastUnavailable == [autoNIC])
-    #expect(store.state.localNetworkAlert == .multicastUnavailable)
+    #expect(store.state.autoInterfaceMulticastUnavailable)
+    #expect(store.state.localNetworkAlert == nil, "a missing echo raised the permission alert")
+    #expect(store.state.presentedLocalNetworkAlert == nil)
+    #expect(!store.state.localNetworkAlertShown, "a missing echo used up the launch's one alert")
+    #expect(DiagnosticsSnapshot.autoInterfaceLayer(store.state, at: autoNow).health == .problem)
 
     let two = AutoDriverHarness(nics: [AutoNIC(name: autoNIC, index: autoNICIndex, linkLocals: [autoOwnLL]),
                                        AutoNIC(name: "bridge0", index: 9, linkLocals: ["fe80::c3"])])
@@ -395,7 +401,8 @@ private func autoBringPeerOnline(_ store: TestStoreOf<AppFeature>, _ auto: AutoD
     await two.waitForRuns(1)
     await store2.send(autoDelegate(.multicastUnavailable(nic: "bridge0")))
     #expect(store2.state.autoInterfaceNotices.multicastUnavailable == ["bridge0"])
-    #expect(store2.state.localNetworkAlert == nil, "one dead NIC raised the permission alert")
+    #expect(!store2.state.autoInterfaceMulticastUnavailable, "one dead NIC next to a live one")
+    #expect(store2.state.localNetworkAlert == nil)
 }
 
 @MainActor @Test func autoCarrierLostAndRecoveredFollowTheNIC() async {
@@ -409,6 +416,7 @@ private func autoBringPeerOnline(_ store: TestStoreOf<AppFeature>, _ auto: AutoD
     await store.send(autoDelegate(.carrierRecovered(nic: autoNIC)))
     #expect(store.state.autoInterfaceNotices.carrierLost.isEmpty)
     #expect(store.state.autoInterfaceNotices.multicastUnavailable.isEmpty, "an echo arrived, multicast works")
+    #expect(!store.state.autoInterfaceMulticastUnavailable)
 }
 
 /// No eligible NIC: the interface's live status says so, and Diagnostics warns.

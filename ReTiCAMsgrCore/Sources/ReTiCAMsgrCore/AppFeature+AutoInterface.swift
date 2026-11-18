@@ -36,6 +36,14 @@ extension AppFeature.State {
         return localNetworkAlert
     }
 
+    /// Multicast is reported unavailable on EVERY adopted NIC (no echo of its own within 6.5 s of
+    /// adoption). One dead NIC (an unplugged Thunderbolt bridge) next to a working Wi-Fi does not
+    /// count. A NIC leaves the notices on its first echo (`carrierRecovered`).
+    public var autoInterfaceMulticastUnavailable: Bool {
+        guard let nics = node.client.endpoint.auto?.interface.nics, !nics.isEmpty else { return false }
+        return Set(nics.keys).isSubset(of: autoInterfaceNotices.multicastUnavailable)
+    }
+
     /// The slot may be created or started now: anywhere but an iOS app in the background (spec §8.5),
     /// which covers a background launch for a push or a Bluetooth wake (`isForeground` starts false
     /// then, see `AppRuntime.build`). The foreground's sync creates and starts it.
@@ -163,14 +171,10 @@ func reduceAutoInterfaceDelegate(_ delegate: AutoInterface.Action.Delegate,
         state.autoInterfaceNotices.carrierLost.remove(nic)
         state.autoInterfaceNotices.multicastUnavailable.remove(nic)
     case let .multicastUnavailable(nic):
-        state.autoInterfaceNotices.multicastUnavailable.insert(nic)
-        // The alert only when multicast fails on EVERY adopted NIC: one dead NIC (an unplugged
-        // Thunderbolt bridge) next to a working Wi-Fi is not a permission problem.
-        let adopted = Set(state.node.client.endpoint.auto?.interface.nics.keys.map { $0 } ?? [])
-        if adopted.isSubset(of: state.autoInterfaceNotices.multicastUnavailable) {
-            presentLocalNetworkAlert(.multicastUnavailable, &state)
-        }
-    case let .dataPortInUse(nic):
+        // A notice only, never the alert: with the permission granted this is a network still
+        // coming up or one that blocks multicast. Settings and Diagnostics show it
+        // (`autoInterfaceMulticastUnavailable`).
+        state.autoInterfaceNotices.multicastUnavailable.insert(nic)    case let .dataPortInUse(nic):
         state.autoInterfaceNotices.dataPortInUse.insert(nic)
     case .localNetworkDenied:
         state.autoInterfaceNotices.localNetworkDenied = true

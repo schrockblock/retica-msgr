@@ -55,13 +55,14 @@ public struct AutoInterfaceNotices: Equatable, Sendable {
     public init() {}
 }
 
-/// The alert that points the user at the Local Network privacy setting.
+/// The alert that points the user at the Local Network privacy setting. Only a reported denial
+/// raises it. A missing multicast echo does not: it is what a network still coming up, or one that
+/// blocks device-to-device traffic, looks like with the permission granted, and it raised this
+/// alert falsely on iOS. That case is a status line in Settings
+/// (`AppFeature.State.autoInterfaceMulticastUnavailable`).
 public enum LocalNetworkAlert: Equatable, Sendable {
     /// The interface reported `.localNetworkDenied`.
     case denied
-    /// No adopted NIC has heard its own multicast echo: on a Mac this is what a denied Local
-    /// Network permission looks like when no send fails outright.
-    case multicastUnavailable
 }
 
 /// The user-facing AutoInterface text, shared by Settings, the alert and Diagnostics.
@@ -119,9 +120,14 @@ public enum AutoInterfaceText {
         case .denied:
             return "ReTiCAMsgr can’t reach devices on your local network. To find Reticulum devices "
                 + "nearby, turn on local network access in \(localNetworkSettingsPath)."
-        case .multicastUnavailable:
-            return "ReTiCAMsgr can’t search your local network for Reticulum devices. If local "
-                + "network access is off for it, turn it on in \(localNetworkSettingsPath)."
         }
+    }
+
+    /// No adopted NIC hears its own multicast. Usually the network; on a Mac it is also what a
+    /// denied Local Network permission looks like when no send fails outright, so the line names both.
+    public static var multicastUnavailable: String {
+        "Can’t search this network for Reticulum devices. It may block device-to-device traffic, "
+            + "as guest and work Wi-Fi often do. If local network access is off for ReTiCAMsgr, "
+            + "turn it on in \(localNetworkSettingsPath)."
     }
 }
