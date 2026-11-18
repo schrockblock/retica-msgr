@@ -122,6 +122,40 @@ import ReTiCAPushCore
                 == "undecryptable dest=abababababab hash=020202020202 if=push")
     }
 
+    /// A pushed packet that is not a message (a link request the hub pushed while we slept) is dropped
+    /// from the inbox: the line says which entry went, and on which interface it was credited.
+    @Test func anIgnoredPushedPacketIsRecorded() {
+        let action = LXMFNode.Action.endpoint(.transport(.delegate(.pushedPacketIgnored(
+            packetHash: packetHash, interfaceID: InterfaceID("push")))))
+        #expect(SendTrace.line(for: action, node(), now: now) == "pushedPacketIgnored hash=020202020202 if=push")
+    }
+
+    /// The hub replayed an announce we already hold: like `.pathLearned`, recorded only for a
+    /// destination with outbound work, since a hub replays every announce it holds.
+    @Test func aRouteConfirmationIsRecordedOnlyForADestinationWithWork() {
+        let action = LXMFNode.Action.endpoint(.delegate(.pathConfirmed(destinationHash: peer, hops: 3)))
+        #expect(SendTrace.line(for: action, node(), now: now) == nil)
+        #expect(SendTrace.line(for: action, node(linkTo: peer), now: now)
+                == "pathConfirmed to=abababababab hops=3 "
+                + "knownPath=false learned=false link=establishing establishAttempts=0")
+    }
+
+    /// The hub echoed our own announce back: it still has a path to us through that interface.
+    @Test func anEchoOfOurOwnAnnounceIsRecorded() {
+        let action = LXMFNode.Action.endpoint(.transport(.delegate(.ownAnnounceEchoed(
+            destinationHash: peer, interfaceID: InterfaceID("tcp:hub")))))
+        #expect(SendTrace.line(for: action, node(), now: now) == "ownAnnounceEchoed dest=abababababab if=tcp:hub")
+    }
+
+    /// The propagation node's link closed while a copy still needed it; after the retry wait the
+    /// router opens it again. The line carries the route as it stands at that moment.
+    @Test func theEndOfALinkRetryWaitIsRecorded() {
+        let action = LXMFNode.Action.router(.linkRetryWaitElapsed(destinationHash: peer))
+        #expect(SendTrace.line(for: action, node(), now: now)
+                == "linkRetryWaitElapsed to=abababababab "
+                + "knownPath=false learned=false link=none establishAttempts=0")
+    }
+
     @Test func theRoutersInboundOutcomesAreRecorded() {
         let sender = Identity()
         let message = LXMessage.create(source: sender, destinationHash: peer, timestamp: 1_000_000,

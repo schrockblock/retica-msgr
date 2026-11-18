@@ -139,6 +139,8 @@ public struct SendTrace: Reducer {
                 return "router.learnedPath to=\(h(dest)) \(route(dest))"
             case let .pathRequestDeadline(dest):
                 return "pathRequestDeadline to=\(h(dest)) \(route(dest))"
+            case let .linkRetryWaitElapsed(dest):
+                return "linkRetryWaitElapsed to=\(h(dest)) \(route(dest))"
             case let .setHold(held):
                 return "setHold \(held)"
             case let .delegate(delegate):
@@ -193,6 +195,12 @@ public struct SendTrace: Reducer {
             return "packetDecrypted dest=\(h(dest)) hash=\(h(packetHash)) bytes=\(plaintext.count) if=\(interfaceID.rawValue)"
         case let .endpoint(.transport(.delegate(.undecryptable(dest, packetHash, interfaceID)))):
             return "undecryptable dest=\(h(dest)) hash=\(h(packetHash)) if=\(interfaceID.rawValue)"
+        // A pushed packet that is not a message (a link request): its inbox entry is dropped.
+        case let .endpoint(.transport(.delegate(.pushedPacketIgnored(packetHash, interfaceID)))):
+            return "pushedPacketIgnored hash=\(h(packetHash)) if=\(interfaceID.rawValue)"
+        // The hub echoed our own announce back: it still has a path to us there.
+        case let .endpoint(.transport(.delegate(.ownAnnounceEchoed(dest, interfaceID)))):
+            return "ownAnnounceEchoed dest=\(h(dest)) if=\(interfaceID.rawValue)"
 
         case let .endpoint(.delegate(delegate)):
             switch delegate {
@@ -206,6 +214,9 @@ public struct SendTrace: Reducer {
                 return "sendFailed to=\(h(dest)) reason=\(reason)"
             case let .pathLearned(dest, hops) where involved(dest):
                 return "pathLearned to=\(h(dest)) hops=\(hops) \(route(dest))"
+            case let .pathConfirmed(dest, hops) where involved(dest):
+                // A replayed copy of an announce we already hold; as frequent as `.pathLearned`.
+                return "pathConfirmed to=\(h(dest)) hops=\(hops) \(route(dest))"
             default:
                 return nil
             }
