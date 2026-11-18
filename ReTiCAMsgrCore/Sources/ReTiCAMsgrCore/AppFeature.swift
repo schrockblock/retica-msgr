@@ -3604,11 +3604,14 @@ public struct AppFeature {
                 // action does is this write): thousands of chained sends nested deep enough to
                 // overflow the main thread's stack at launch (2026-11-01, a 24,603-row table). The
                 // identity a delivery hash names is fixed, so landing before the transport's copy
-                // changes nothing.
+                // changes nothing. Into a local table, written back once: a write per row into the
+                // state's table copies it whole each time (see `seedReachablePeers`).
+                var knownIdentities = state.node.client.router.knownIdentities
                 for (hash, learned) in destinations
                 where hash == LXMessage.deliveryHash(identityHash: learned.identity.hash) {
-                    state.node.client.router.knownIdentities[hash] = learned.identity
+                    knownIdentities[hash] = learned.identity
                 }
+                state.node.client.router.knownIdentities = knownIdentities
                 return .merge(
                     .send(.node(.client(.endpoint(.transport(.rehydrateLearnedDestinations(destinations)))))),
                     groupDispatch
@@ -4960,9 +4963,15 @@ private func seedReachablePeers(_ state: inout AppFeature.State,
                                 from destinations: [Data: LearnedDestination]) {
     let interfaces = state.node.client.endpoint.interfaces
     guard !interfaces.isEmpty else { return }
+    // Into a local set, written back once. An insert straight into `state.reachablePeers` copies
+    // the whole set each time: the `@ObservableState` accessors keep the old value alive while the
+    // property is mutated, so copy-on-write never finds the storage unique, and seeding a
+    // 33 000-row table that way took seconds on the main thread at every launch (2026-11-18).
+    var reachable = state.reachablePeers
     for (hash, entry) in destinations where interfaces[entry.interfaceID] != nil {
-        state.reachablePeers.insert(hash.hexString)
+        reachable.insert(hash.hexString)
     }
+    state.reachablePeers = reachable
 }
 
 // Reload helpers (file-scope free functions — no self capture in @Sendable effects).
