@@ -658,6 +658,9 @@ private func syncStore(_ db: any DatabaseWriter, propagationNode: String,
     await store.finish()
     await store.skipReceivedActions(strict: false)
     log.setValue([])   // the connect synced already
+    // ... and that sync has ended: a foreground does not ask again while one is under way (here
+    // the router finds no path to the stub node, so it would stay "path requested").
+    await store.send(.node(.client(.delegate(.propagationTransferStateChanged(.complete, lastResult: 0)))))
     await store.send(.foregrounded)
     await store.finish()
     await store.skipReceivedActions(strict: false)

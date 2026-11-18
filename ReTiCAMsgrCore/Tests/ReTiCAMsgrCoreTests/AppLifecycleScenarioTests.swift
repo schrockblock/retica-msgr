@@ -516,11 +516,13 @@ struct AppLifecycleScenarioTests {
     /// world, both phones, the node, the text and its hash once Alice's row shows "stored". The
     /// hub's push for it goes out in that same instant, so Bob's app may already be fetching it.
     private func aMessageStoredWhileTheRecipientIsOnline(
-        bobPlatform: Phone.Platform = .iOS, bobPushRegistered: Bool = true, bobBackgrounded: Bool = false
+        bobPlatform: Phone.Platform = .iOS, bobPushRegistered: Bool = true, bobBackgrounded: Bool = false,
+        bobHasAnUnreachableNode: Bool = false
     ) async throws -> (AppWorld, Phone, Phone, NodeHost, text: String, hash: String) {
         let world = AppWorld()
         let alice = world.phone("alice")
-        let bob = world.phone("bob", platform: bobPlatform, pushRegistered: bobPushRegistered)
+        let bob = world.phone("bob", platform: bobPlatform, pushRegistered: bobPushRegistered,
+                              unreachableNode: bobHasAnUnreachableNode)
         let node = world.propagationNode()
         let hub = world.hub()
         await hub.start()
@@ -612,9 +614,15 @@ struct AppLifecycleScenarioTests {
         try await withMainSerialExecutor {
             let (world, alice, bob, node, text, hash) = try await aMessageStoredWhileTheRecipientIsOnline(
                 bobPlatform: recipient == .mac ? .mac : .iOS, bobPushRegistered: recipient == .mac)
-            // The node held it (the Mac's push wake may have fetched it already in this instant).
             let fetchedAlready = try await !bob.rows(with: alice).isEmpty
-            #expect(node.store.state.pn.store.entries(forDestination: bob.address).count == 1 || fetchedAlready)
+            if recipient == .mac {
+                // The node held it; the Mac's push wake may have fetched it already in this instant.
+                #expect(node.store.state.pn.store.entries(forDestination: bob.address).count == 1 || fetchedAlready)
+            } else {
+                // Nothing but the timer fetches it for the iPhone: the node holds it, Bob has nothing.
+                #expect(node.store.state.pn.store.entries(forDestination: bob.address).count == 1)
+                #expect(!fetchedAlready, "the unregistered iPhone had it before any tick")
+            }
             let connectedAt = try #require(bob.lastHubConnect)
             let interval = Int(AppFeature.propagationSyncInterval.components.seconds)
             // From now, as long as the Mac's push may take, or to the iPhone's first tick plus slack.
@@ -675,6 +683,49 @@ struct AppLifecycleScenarioTests {
                 #expect(!arrived, "the Mac had the message within 30 s without a push: not the push's doing")
                 #expect(bob.propagatedPushesReceived == 0)
             }
+            await world.shutDown()
+        }
+    }
+
+    /// Bob also added a second node that never answers (with several nodes, one down is the normal
+    /// state): its slot redials and never connects. A message is stored for him while he is online
+    /// over the hub. The Mac's push wake still syncs over the hub at once: he has it within 30 s,
+    /// once, without waiting for a connect of the dead node or for the timer.
+    ///
+    /// No store is backgrounded.
+    @Test func withAnUnreachableSecondNodeTheMacsPushWakeStillSyncs() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob, _, text, _) = try await aMessageStoredWhileTheRecipientIsOnline(
+                bobPlatform: .mac, bobPushRegistered: true, bobHasAnUnreachableNode: true)
+            #expect(bob.store.state.node.client.endpoint.tcpClients.count == 2)
+            #expect(!bob.store.state.connectedInterfaces.contains(Phone.unreachableEntry.interfaceID))
+            let arrived = try await world.advance(upTo: 30, step: 5) { try await !bob.rows(with: alice).isEmpty }
+            #expect(arrived, "the push wake waited for the unreachable node")
+            #expect(bob.propagatedPushesReceived == 1)
+            #expect(try await bob.rows(with: alice).map(\.body) == [text])
+            await world.advance(seconds: 60, step: 5)
+            #expect(try await bob.rows(with: alice).count == 1)
+            await world.shutDown()
+        }
+    }
+
+    /// As above, but Bob is an iPhone not registered for pushes, and he comes back to the app
+    /// without it having been suspended (its hub socket still up): the foreground syncs over the
+    /// hub at once, though the dead node is down. He has it within 30 s, once, long before a tick.
+    ///
+    /// No store is backgrounded.
+    @Test func withAnUnreachableSecondNodeAForegroundStillSyncs() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob, node, text, _) = try await aMessageStoredWhileTheRecipientIsOnline(
+                bobPushRegistered: false, bobHasAnUnreachableNode: true)
+            #expect(node.store.state.pn.store.entries(forDestination: bob.address).count == 1)
+            #expect(try await bob.rows(with: alice).isEmpty)
+            await bob.foreground()
+            let arrived = try await world.advance(upTo: 30, step: 5) { try await !bob.rows(with: alice).isEmpty }
+            #expect(arrived, "the foreground waited for the unreachable node")
+            #expect(try await bob.rows(with: alice).map(\.body) == [text])
+            await world.advance(seconds: 60, step: 5)
+            #expect(try await bob.rows(with: alice).count == 1)
             await world.shutDown()
         }
     }
@@ -840,7 +891,7 @@ struct AppLifecycleScenarioTests {
     }
 
     /// The Mac app left running for three hours with nothing to fetch syncs once at its connect
-    /// and once every interval (3 h / 15 min = 12 ticks), each on a link of its own that closes
+    /// and once every interval (3 h / `propagationSyncInterval` ticks), each on a link of its own that closes
     /// again: between ticks the node holds no link from the Mac, and at the end the Mac holds
     /// none either. Also measures what one empty sync costs on the wire.
     ///
@@ -867,8 +918,11 @@ struct AppLifecycleScenarioTests {
                 await world.advance(seconds: 10, step: 5)
                 maxOpen = max(maxOpen, node.openLinks(from: bob))
             }
-            #expect(idleChecks == 12)
-            #expect(maxOpen == 1, "never more than one link from the Mac at the node")
+            #expect(idleChecks == threeHours / interval)
+            // At most one at a time. (Seen at all only while it is open 5 s after a tick, which
+            // holds today, where the link idles for ten minutes, and not once the library closes it
+            // as the sync completes; the link requests below are what show each tick synced.)
+            #expect(maxOpen <= 1, "never more than one link from the Mac at the node")
             let opened = world.propagationLinkRequests(from: bob)
             #expect(opened.count == 1 + threeHours / interval, "link requests: \(opened.count)")
             #expect(requestsWritten(by: bob, in: world) == 1 + threeHours / interval)

@@ -55,12 +55,15 @@ struct AppHubFaultScenarioTests {
     /// re-announce counts from there.
     private func twoPhones(alice aliceDevice: Device = .registeredIPhone, bob bobDevice: Device = .registeredIPhone,
                            nodeReannouncesOnReconnect: Bool = false,
-                           hubForgetsUnusedPathsAfter linger: TimeInterval? = nil)
+                           hubForgetsUnusedPathsAfter linger: TimeInterval? = nil,
+                           periodicSync: (alice: Bool, bob: Bool) = (true, true))
         async -> (world: AppWorld, alice: Phone, bob: Phone, hub: Hub, launched: Int)
     {
         let world = AppWorld()
-        let alice = world.phone("alice", platform: aliceDevice.platform, pushRegistered: aliceDevice.pushRegistered)
-        let bob = world.phone("bob", platform: bobDevice.platform, pushRegistered: bobDevice.pushRegistered)
+        let alice = world.phone("alice", platform: aliceDevice.platform, pushRegistered: aliceDevice.pushRegistered,
+                                periodicSync: periodicSync.alice)
+        let bob = world.phone("bob", platform: bobDevice.platform, pushRegistered: bobDevice.pushRegistered,
+                              periodicSync: periodicSync.bob)
         let node = world.propagationNode(reEnablesNodeModeOnReconnect: nodeReannouncesOnReconnect)
         let hub = world.hub()
         if let linger { hub.forgetsUnusedPaths(after: linger) }
@@ -254,7 +257,10 @@ struct AppHubFaultScenarioTests {
     /// applies to any phone behind a plain RNS 1.6 hub (no push hub keeping a standby for it).
     @Test func afterTheHubRestartsDeafPastBothChecksMacsAreUnreachableUntilTheirNextTenHourAnnounce() async throws {
         try await withMainSerialExecutor {
-            let (world, alice, bob, hub, launched) = await twoPhones(alice: .unregisteredMac, bob: .unregisteredMac)
+            // No periodic sync: the scenario steps an hour at a time to the ten-hour mark, and the
+            // sync is not what it tests (it could not repair the lost announces anyway).
+            let (world, alice, bob, hub, launched) = await twoPhones(alice: .unregisteredMac, bob: .unregisteredMac,
+                                                                     periodicSync: (false, false))
             try await exchange(world, alice, bob)
             await world.advance(seconds: 60, step: 5)
 
@@ -370,7 +376,9 @@ struct AppHubFaultScenarioTests {
     /// a long message: both are delivered, and Bob sees each once.
     @Test func aContactNotHeardForAWeekIsStillReachable() async throws {
         try await withMainSerialExecutor {
-            let (world, alice, bob, hub, launched) = await twoPhones()
+            // No periodic sync: a week in hour-long steps would cross about 670 ticks per phone,
+            // each failing inside its step; the scenario is about the ten-hour re-announce.
+            let (world, alice, bob, hub, launched) = await twoPhones(periodicSync: (false, false))
             await alice.openChat(with: bob)
             await bob.openChat(with: alice)
             // Through the library's check after the launch, finely, so that it ends with the hub's
@@ -419,15 +427,22 @@ struct AppHubFaultScenarioTests {
     /// Both sit idle for three hours: no one writes. Then Alice writes Bob a short message. The hub
     /// has forgotten Bob and drops it; Alice's app hands it to the propagation node (still known:
     /// the apps' syncs routed along that path), so she sees "Stored for pickup", not "Delivered".
-    /// Bob's Mac fetches it only when he syncs. It stays so until Bob's app re-announces at its
-    /// ten-hour mark: a message after that is delivered.
+    /// Bob's Mac fetches it at its next periodic sync, within one `propagationSyncInterval` (plus a
+    /// minute), once. It stays so until Bob's app re-announces at its ten-hour mark: a message after
+    /// that is delivered.
+    ///
+    /// Alice's periodic sync is off (she steps coarsely and it is not tested here); Bob's runs, and
+    /// his coarse waits step finely across each of its ticks.
     @Test func anIdleMacBehindAHubThatForgetsUnusedPathsIsStillReachable() async throws {
         try await withMainSerialExecutor {
             let linger: TimeInterval = 60 * 60 * 1.75
-            let (world, alice, bob, hub, launched) = await twoPhones(bob: .unregisteredMac, hubForgetsUnusedPathsAfter: linger)
+            let (world, alice, bob, hub, launched) = await twoPhones(bob: .unregisteredMac, hubForgetsUnusedPathsAfter: linger,
+                                                                     periodicSync: (false, true))
+            let bobsTimer = try #require(bob.lastHubConnect)
+            let interval = Int(AppFeature.propagationSyncInterval.components.seconds)
             await alice.openChat(with: bob)
             await world.advance(seconds: 240, step: 5)
-            await world.advance(seconds: 3 * 3600 - 240, step: 600)
+            await world.advance(seconds: 3 * 3600 - 240, step: 600, crossingTicksSince: bobsTimer)
             #expect(!hub.knowsPath(to: bob), "the hub did not forget idle Bob")
             #expect(hub.knowsPath(toDestination: world.propagationNodeAddress), "the hub forgot the node the apps sync with")
 
@@ -439,13 +454,10 @@ struct AppHubFaultScenarioTests {
             }
             #expect(status == MessageStatus.propagated, "what Alice sees instead (\"Stored for pickup\")")
 
-            await world.advance(upTo: 30) { (try? await bob.rows(withBody: "still there?").isEmpty) == false }
-            let within30s = try await bob.rows(withBody: "still there?")
-            withKnownIssue("a message stored on the node for a recipient who is online is not fetched until the app next syncs: nothing syncs on a timer, and on the Mac a push only redials") {
-                #expect(within30s.count == 1)
+            let arrived = try await world.advance(upTo: interval + 60, step: 5) {
+                try await !bob.rows(withBody: "still there?").isEmpty
             }
-            await bob.store.send(.syncTapped)
-            try await world.advance(upTo: 120) { try await !bob.rows(withBody: "still there?").isEmpty }
+            #expect(arrived, "Bob's periodic sync did not fetch the stored message within one interval")
             let atBob = try await bob.rows(withBody: "still there?")
             #expect(atBob.count == 1)
             #expect(atBob.first?.arrivalMethod == ArrivalMethod.propagated, "Bob's copy did not come from the node")
@@ -453,7 +465,8 @@ struct AppHubFaultScenarioTests {
             // Bob's app announces again at its ten-hour mark; the hub stores a fresh path.
             let tick = launched + Self.tenHours
             let now = Int(world.elapsed.components.seconds)
-            await world.advance(seconds: tick - 30 - now, step: 3600)
+            await world.advance(seconds: tick - 30 - now, step: 3600, crossingTicksSince: bobsTimer)
+            #expect(try await bob.rows(withBody: "still there?") == atBob, "a later sync fetched it again")
             #expect(!hub.knowsPath(to: bob))
             await world.advance(seconds: 60, step: 5)
             #expect(hub.knowsPath(to: bob), "Bob's ten-hour announce did not reach the hub")

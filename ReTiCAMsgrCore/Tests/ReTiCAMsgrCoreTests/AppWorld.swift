@@ -46,12 +46,19 @@ import ReTiCAMsgrPushService
 //  - iOS, app backgrounded: the banner shows; the `content-available` wake sends `.pushWake`
 //    (redial what is down, drain). iOS's throttling of background wakes is not modelled.
 //  - Mac (`Platform.mac`, an app that is running but not frontmost, as in the menu bar):
-//    `didReceiveRemoteNotification` sends `.pushWake` only, which syncs when every TCP node is
-//    already up (nothing redials, so no `interfaceConnected` would). A frontmost Mac app behaves
-//    like an active iPhone; not modelled separately.
-// Besides the pushes, the app syncs every `AppFeature.propagationSyncInterval` while a TCP or Auto
-// interface is up and it is not backgrounded (iOS); that timer runs on the world clock too, so a
-// long scenario sees a sync (a link to the node, ten minutes of keepalives on it) every interval.
+//    `didReceiveRemoteNotification` sends `.pushWake` only, which syncs when a TCP (or Auto)
+//    interface is already up (a connected node is not redialed, so no `interfaceConnected`
+//    would). A frontmost Mac app behaves like an active iPhone; not modelled separately.
+// The periodic sync. Besides the pushes, the app syncs every `AppFeature.propagationSyncInterval`
+// while a TCP or Auto interface is up and it is not backgrounded (iOS), timed from when that
+// started (normally the launch's connect). The timer runs on the world clock, so a long scenario
+// sees a sync (a link to the node, and today ten minutes of keepalives on it) every interval.
+// A sync needs round trips inside the link's establishment timeout (6 s a hop): with the periodic
+// sync on, a step taken ACROSS a tick must be at most `probeSafeStep` (5 s), or that sync fails
+// silently inside the step; both `advance` functions record an issue when they take such a step
+// (`checkStep`). `advance(seconds:step:crossingTicksSince:)` steps coarsely between ticks and
+// finely across them. A scenario that does not test the sync and takes larger steps makes the
+// phone with `periodicSync: false`.
 //  - App not running (`quit()`): the banner shows, nothing runs (the extension has no packets).
 //    This holds only for a user's force-quit, which is all `quit()` models: an app iOS itself
 //    terminated is relaunched in the background for a `content-available` push (`pushWake` →
@@ -338,13 +345,19 @@ final class AppWorld {
     /// registered with the hub (the default, as in production), so the hub pushes it the packets
     /// it writes while the phone's socket is closed and a "propagated" push for each message the
     /// node stores for it; false, the hub pushes it nothing at all.
+    /// `periodicSync`: the app's periodic sync from the node runs (the default, as in production);
+    /// false for a scenario that does not test it and steps coarsely across its ticks (see "The
+    /// periodic sync" at the top of this file). `unreachableNode`: the person also added a second
+    /// node, `Phone.unreachableEntry`, that never answers: every dial of it fails at once.
     func phone(_ name: String, usesPropagationNode: Bool = true, ratchets: Bool = true,
-               platform: Phone.Platform = .iOS, pushRegistered: Bool = true) -> Phone {
+               platform: Phone.Platform = .iOS, pushRegistered: Bool = true, periodicSync: Bool = true,
+               unreachableNode: Bool = false) -> Phone {
         precondition(hubs.isEmpty, "make every phone before the hub: the hub gets a connection per client")
         let port = makePort(name, sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost, clock: clock)])
         let phone = Phone(name: name, port: port, wiring: port.wiring,
                           propagationHex: usesPropagationNode ? propagationNodeAddress.hexString : nil,
-                          ratchets: ratchets, world: self)
+                          ratchets: ratchets, periodicSync: periodicSync, unreachableNode: unreachableNode,
+                          world: self)
         phone.platform = platform
         phone.pushRegistered = pushRegistered
         phones.append(phone)
@@ -680,6 +693,41 @@ final class AppWorld {
                 try? await Task.sleep(for: .microseconds(300))
             }
         }
+        notePeriodicSyncTimers()
+    }
+
+    /// When each phone's periodic sync timer was last started, as this world saw it (generation,
+    /// time since the world began), for `checkStep`. Seen at the end of a `settle`, so it can be
+    /// late by the step that ran the start (capped at `probeSafeStep` near a connect).
+    private var periodicSyncStarts: [String: (generation: Int, at: Duration)] = [:]
+
+    private func notePeriodicSyncTimers() {
+        for phone in phones {
+            guard let state = phone.running?.state, state.periodicSyncArmed else {
+                periodicSyncStarts[phone.name] = nil
+                continue
+            }
+            if periodicSyncStarts[phone.name]?.generation != state.periodicSyncGeneration {
+                periodicSyncStarts[phone.name] = (state.periodicSyncGeneration, elapsed)
+            }
+        }
+    }
+
+    /// Records an issue when a step of `seconds` larger than `probeSafeStep` would pass over a
+    /// phone's periodic-sync tick (see "The periodic sync" at the top of this file): that sync
+    /// would fail inside the step, unseen. Landing on the tick is fine. A tick within
+    /// `probeSafeStep` of the step's edges is not judged (the start time may be that late).
+    private func checkStep(_ seconds: Int) {
+        guard seconds > AppWorld.probeSafeStep else { return }
+        let interval = AppFeature.propagationSyncInterval
+        let slack = Duration.seconds(AppWorld.probeSafeStep)
+        for (name, start) in periodicSyncStarts {
+            let k = Int(((elapsed - start.at) / interval).rounded(.down)) + 1
+            let tick = start.at + interval * k
+            if tick > elapsed + slack, tick < elapsed + .seconds(seconds) - slack {
+                Issue.record("a \(seconds) s step from \(elapsed) passes over \(name)'s periodic sync tick at \(tick): step finely across it (advance(seconds:step:crossingTicksSince:)) or make the phone with periodicSync: false")
+            }
+        }
     }
 
     /// Run the network, without virtual time passing, until `done` holds. False when it never did
@@ -733,9 +781,32 @@ final class AppWorld {
         var left = seconds
         while left > 0 {
             let now = min(safeStep(step), left)
+            checkStep(now)
             await clock.advance(by: .seconds(now))
             await settle()
             left -= now
+        }
+    }
+
+    /// As `advance(seconds:step:)`, but across each periodic-sync tick of a timer started at
+    /// `start` (time since the world began; ticks at `start` + k × the interval) it steps
+    /// `probeSafeStep` seconds at a time, from 5 s before the tick to 10 s after, so that sync's
+    /// round trips are carried (see "The periodic sync" at the top of this file).
+    func advance(seconds: Int, step: Int, crossingTicksSince start: Duration) async {
+        let interval = AppFeature.propagationSyncInterval
+        let end = elapsed + .seconds(seconds)
+        while elapsed < end {
+            var k = Int(((elapsed - start) / interval).rounded(.down)) + 1
+            if k < 1 { k = 1 }
+            var tick = start + interval * k
+            // Already inside the fine window of the last tick: finish it first.
+            if tick - interval > start, elapsed < tick - interval + .seconds(10) { tick = tick - interval }
+            let fineFrom = max(elapsed, tick - .seconds(5))
+            let coarse = Int(((min(fineFrom, end) - elapsed).components.seconds))
+            if coarse > 0 { await advance(seconds: coarse, step: step) }
+            guard elapsed < end else { return }
+            let fine = Int((min(tick + .seconds(10), end) - elapsed).components.seconds)
+            await advance(seconds: max(fine, 1), step: AppWorld.probeSafeStep)
         }
     }
 
@@ -749,6 +820,7 @@ final class AppWorld {
         var passed = 0
         while passed < seconds {
             let now = min(safeStep(step), seconds - passed)
+            checkStep(now)
             await clock.advance(by: .seconds(now))
             passed += now
             if try await run(until: done, timeout: .milliseconds(50)) { return true }
@@ -1137,8 +1209,21 @@ final class Phone {
         host: AppWorld.hubHost, port: Int(WorldSocket.port), enabled: true,
         pushHubHex: "a1b2c3d4e5f60718293a4b5c6d7e8f90")
 
+    /// The second node `AppWorld.phone(unreachableNode: true)` adds: a host the world has no socket
+    /// for, so every dial of it fails at once.
+    nonisolated static let unreachableEntry = NodeEntry(
+        id: UUID(uuidString: "4855B000-0000-4000-8000-000000000002")!, name: "Far",
+        host: "far.example", port: Int(WorldSocket.port), enabled: true)
+
+    /// The periodic sync runs (`AppWorld.phone(periodicSync:)`).
+    let periodicSync: Bool
+    /// The node list also holds `unreachableEntry`.
+    let unreachableNode: Bool
+
     fileprivate init(name: String, port: WorldPort, wiring: Wiring, propagationHex: String?, ratchets: Bool,
-                     world: AppWorld) {
+                     periodicSync: Bool, unreachableNode: Bool, world: AppWorld) {
+        self.periodicSync = periodicSync
+        self.unreachableNode = unreachableNode
         self.name = name
         self.identity = Identity()
         self.database = try! AppDatabase.makeInMemory()
@@ -1180,7 +1265,11 @@ final class Phone {
         let backgroundTask = backgroundTaskClient()
         // Fresh per process: `unreadCounts` is `@Shared(.inMemory)`.
         let processMemory = InMemoryStorage()
-        let store = TestStore(initialState: Phone.initialState(identity: identity, pushStorage: pushStorage)) {
+        let periodicSync = periodicSync
+        let unreachableNode = unreachableNode
+        let store = TestStore(initialState: Phone.initialState(identity: identity, pushStorage: pushStorage,
+                                                               periodicSync: periodicSync,
+                                                               unreachableNode: unreachableNode)) {
             AppFeature()
         } withDependencies: {
             wiring.apply(&$0)
@@ -1225,13 +1314,15 @@ final class Phone {
 
     /// What the app builds at launch, plus what the person set up before: the hub as their one node.
     /// Called inside the store's dependency scope (the `initialState` autoclosure).
-    private static func initialState(identity: Identity, pushStorage: PushStorage) -> AppFeature.State {
+    private static func initialState(identity: Identity, pushStorage: PushStorage, periodicSync: Bool,
+                                     unreachableNode: Bool) -> AppFeature.State {
         var state = AppFeature.State(identity: identity, pushStorage: pushStorage,
                                      bundleID: "co.example.app", pushEnvironment: .sandbox)
         // The Mac app would also run an AutoInterface; the phone in these scenarios has none.
         state.autoInterfaceAvailable = false
+        state.periodicSyncEnabled = periodicSync
         if state.nodes.isEmpty {
-            state.$nodes.withLock { $0 = [Phone.hubEntry] }
+            state.$nodes.withLock { $0 = unreachableNode ? [Phone.hubEntry, Phone.unreachableEntry] : [Phone.hubEntry] }
         }
         return state
     }

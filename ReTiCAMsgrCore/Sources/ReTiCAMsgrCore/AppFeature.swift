@@ -227,8 +227,12 @@ public struct AppFeature {
         public var propagationSyncLastResult: Int? = nil
         /// Set by `.backgrounded`, cleared by `.foregrounded`: the iOS app is in the background,
         /// where its hub sockets are closed and a push wake covers what the periodic sync would.
-        /// The Mac app never sends either, so it stays false there. Session-only.
+        /// The Mac app never sends either, so it stays false there. An iOS launch straight into the
+        /// background (a push, a Bluetooth restore) starts with it set (`AppRuntime.build`).
+        /// Session-only.
         public var inBackground = false
+        /// The periodic sync runs at all. Always on in the app; stored so a test can turn it off.
+        public var periodicSyncEnabled = true
         /// The periodic sync timer runs (`periodicSyncEffect`), under `periodicSyncGeneration`.
         var periodicSyncArmed = false
         /// Bumped at each start of the periodic sync timer; a tick from an older timer is stale.
@@ -245,10 +249,22 @@ public struct AppFeature {
         /// Whether the periodic sync should run: a propagation node is configured, an interface
         /// that is not a slow radio is up, and the iOS app is not in the background.
         var periodicSyncWanted: Bool {
-            guard !inBackground, let pn = Data(hexString: effectivePropagationNodeHex), pn.count == 16
+            guard periodicSyncEnabled, !inBackground, let pn = Data(hexString: effectivePropagationNodeHex),
+                  pn.count == 16
             else { return false }
-            return connectedInterfaces.contains { AppFeature.carriesPeriodicSync($0) }
+            return fastInterfaceUp
         }
+
+        /// An interface that is not a slow radio is up (`AppFeature.carriesPeriodicSync`).
+        var fastInterfaceUp: Bool {
+            connectedInterfaces.contains { AppFeature.carriesPeriodicSync($0) }
+        }
+
+        /// A foreground or a push wake asks the node now when a fast interface is already up and no
+        /// sync is under way. Not "every TCP node is up": with several nodes, one unreachable is
+        /// the normal state (`redialDownNodes`), and its redial never connects, so no
+        /// `interfaceConnected` would sync. When nothing fast is up, the redial's connect syncs.
+        var syncsOnWake: Bool { fastInterfaceUp && !propagationSyncInProgress }
         /// Retried one-to-one sends still in flight, by hash, with their conversation: when one is
         /// stored or delivered, that conversation's "Message not sent" notification is withdrawn.
         /// Session-only.
@@ -1367,9 +1383,9 @@ public struct AppFeature {
                 let release: Effect<Action> = state.outboundHeld ? .send(.node(.client(.holdOutbound(false)))) : .none
                 state.outboundHeld = false
                 state.hubSocketsClosed = false
-                // A redial's `interfaceConnected` already syncs from the propagation node; only a
-                // foreground that dials nothing needs to ask.
-                let sync = tcpDownIDs(state).isEmpty ? propagationSyncEffect(state) : .none
+                // With a fast interface already up, ask the node now (`syncsOnWake`); with none, the
+                // redial's `interfaceConnected` syncs.
+                let sync = state.syncsOnWake ? propagationSyncEffect(state) : .none
                 // A stopped AutoInterface slot starts afresh below; its old notices (a denial among
                 // them) go first, so the re-dial's `somethingWillDial` counts it again.
                 resetAutoInterfaceNoticesIfStopped(&state)
@@ -1386,12 +1402,11 @@ public struct AppFeature {
 
             case .pushWake:
                 // A push may say mail is waiting at the node (a "propagated" push), and the Mac app
-                // and an iOS app with its socket still up get nothing else from it: with every TCP
-                // node up there is no redial, so no `interfaceConnected` to sync. Sync then, as a
-                // foreground does, unless a sync is under way (an active iPhone gets
-                // `.propagatedPush` for the same push, just before this). A redial's connect syncs.
-                let sync = tcpDownIDs(state).isEmpty && !state.propagationSyncInProgress
-                    ? propagationSyncEffect(state) : .none
+                // and an iOS app with its socket still up get nothing else from it: a connected
+                // interface is not redialed, so no `interfaceConnected` follows. Sync then, as a
+                // foreground does (`syncsOnWake`; an active iPhone gets `.propagatedPush` for the
+                // same push just before this, and the busy check keeps it to one sync).
+                let sync = state.syncsOnWake ? propagationSyncEffect(state) : .none
                 return .merge(redialDownNodes(&state, restartListener: false), .send(.push(.drainInbox)), sync)
 
             case .propagatedPush:

@@ -128,7 +128,11 @@ final class AppRuntime {
         // A background launch (a push, a Bluetooth restore) starts with nobody looking, so the app
         // starts as backgrounded: AutoInterface waits for `.foregrounded` (spec 2026-11-10 §8.5), and
         // arrivals are not yet viewed. A normal launch is `.inactive` here, then `.active`.
-        initialState.isForeground = UIApplication.shared.applicationState != .background
+        let launchedInBackground = UIApplication.shared.applicationState == .background
+        initialState.isForeground = !launchedInBackground
+        // And no periodic sync from the propagation node until `.foregrounded`, as after
+        // `.backgrounded`: the push that woke the app syncs on its own.
+        initialState.inBackground = launchedInBackground
         #endif
         let store = Store(initialState: initialState) {
             AppFeature()

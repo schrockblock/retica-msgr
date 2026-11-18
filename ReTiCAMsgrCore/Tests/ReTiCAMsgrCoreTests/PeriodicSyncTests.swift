@@ -18,11 +18,13 @@ import ReTiCAPush
 /// `log` records every `syncFromPropagationNode` the store reduces, in order.
 @MainActor
 private func makeStore(clock: TestClock<Duration>, log: LockIsolated<[String]>,
-                       propagationNode: String = String(repeating: "c", count: 32)) throws -> TestStoreOf<AppFeature> {
+                       propagationNode: String = String(repeating: "c", count: 32),
+                       configure: ((inout AppFeature.State) -> Void)? = nil) throws -> TestStoreOf<AppFeature> {
     var initial = AppFeature.State(identity: Identity())
     initial.autoInterfaceAvailable = false   // hermetic: no AutoInterface slot
     initial.$nodes.withLock { $0 = [DefaultNode.entry] }
     initial.$propagationNodeHex.withLock { $0 = propagationNode }
+    configure?(&initial)
     let db = try AppDatabase.makeInMemory()
     let store = TestStore(initialState: initial) {
         CombineReducers {
@@ -223,17 +225,87 @@ private func pass(_ duration: Duration, _ clock: TestClock<Duration>, _ store: T
     await pass(interval * 2, clock, store)
     #expect(log.value.isEmpty, "a periodic sync ran in the background")
 
+    log.setValue([])
     await store.send(.foregrounded)
     await store.skipReceivedActions(strict: false)
     #expect(store.state.periodicSyncArmed)
-    log.setValue([])
-    await pass(interval, clock, store)
-    #expect(log.value.contains("sync"))
+    // The foreground's own sync (the accepted connection is a fast interface already up), then
+    // the timer's first tick one interval later.
+    #expect(log.value == ["sync"])
+    await pass(interval - .seconds(1), clock, store)
+    #expect(log.value == ["sync"])
+    await pass(.seconds(1), clock, store)
+    #expect(log.value == ["sync", "sync"])
     await disconnect(store, server)
     await store.finish()
 }
 
-/// A tick from a timer that was stopped is ignored, and ends that timer.
+/// An iOS launch straight into the background (a push, a Bluetooth restore): `AppRuntime.build`
+/// starts the state with `inBackground`. An interface coming up then does not arm the timer; the
+/// first `.foregrounded` does. Mutation: ignore `inBackground` → armed at the connect.
+@MainActor @Test func aLaunchInTheBackgroundArmsNoTimerUntilTheForeground() async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let store = try makeStore(clock: clock, log: log) {
+        $0.isForeground = false
+        $0.inBackground = true
+    }
+    await connect(store, tcpID)
+    #expect(log.value == ["sync"], "the connect syncs, as the push wake needs")
+    #expect(!store.state.periodicSyncArmed)
+    await pass(interval * 2, clock, store)
+    #expect(log.value == ["sync"], "a periodic sync ran in the background")
+
+    await store.send(.foregrounded)
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.periodicSyncArmed)
+    #expect(!store.state.inBackground)
+    await disconnect(store, tcpID)
+    await store.finish()
+}
+
+/// Two nodes, one unreachable (the normal state with several nodes): a push wake and a
+/// foreground each sync at once over the node that is up; waiting for the down node's connect
+/// would wait forever. When the down node does connect later, its connect syncs again: two
+/// message-list requests in all, one each, not two at once (the second sync is a new one, after
+/// the first was reported complete). On a sync still under way, a connect's sync is NOT held back
+/// by the app (only ticks and wakes are); today's library then sends a second list request on the
+/// open link, and after its pending change that becomes a no-op inside it.
+/// Mutation: back to "every TCP node up" → neither the push wake nor the foreground syncs.
+@MainActor @Test func withOneOfTwoNodesDownAPushWakeAndAForegroundSync() async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let second = NodeEntry(id: UUID(uuidString: "00000000-0000-4000-8000-00000000BEEF")!, name: "Far",
+                           host: "far.example", port: 4242)
+    let store = try makeStore(clock: clock, log: log) { $0.$nodes.withLock { $0 = [DefaultNode.entry, second] } }
+    await store.send(.connectTapped)
+    await store.skipReceivedActions(strict: false)
+    await connect(store, tcpID)
+    await store.send(.node(.client(.delegate(.propagationTransferStateChanged(.complete, lastResult: 0)))))
+    log.setValue([])
+
+    await store.send(.pushWake)
+    await store.skipReceivedActions(strict: false)
+    #expect(log.value == ["sync"], "the push wake left the sync to a node that never connects")
+
+    await store.send(.node(.client(.delegate(.propagationTransferStateChanged(.complete, lastResult: 0)))))
+    log.setValue([])
+    await store.send(.foregrounded)
+    await store.skipReceivedActions(strict: false)
+    #expect(log.value == ["sync"], "the foreground left the sync to a node that never connects")
+
+    await store.send(.node(.client(.delegate(.propagationTransferStateChanged(.complete, lastResult: 0)))))
+    log.setValue([])
+    await connect(store, second.interfaceID)
+    #expect(log.value == ["sync"], "the far node's connect")
+    await disconnect(store, second.interfaceID)
+    await disconnect(store, tcpID)
+    await store.finish()
+}
+
+/// A tick from a timer that was stopped is ignored, and ends that timer; the current one's tick
+/// syncs. No sync is under way when either arrives (the connects' syncs are reported complete), so
+/// only the generation check can stop the stale one.
 /// Mutation: drop the generation check → the stale tick syncs.
 @MainActor @Test func aStaleTickIsIgnored() async throws {
     let clock = TestClock()
@@ -244,16 +316,21 @@ private func pass(_ duration: Duration, _ clock: TestClock<Duration>, _ store: T
     await disconnect(store, tcpID)
     await connect(store, tcpID)
     #expect(store.state.periodicSyncGeneration == stale + 1)
+    await store.send(.node(.client(.delegate(.propagationTransferStateChanged(.complete, lastResult: 0)))))
+    #expect(!store.state.propagationSyncInProgress)
     log.setValue([])
     await store.send(.periodicSyncDue(generation: stale))
     await store.skipReceivedActions(strict: false)
     #expect(log.value.isEmpty)
+    await store.send(.periodicSyncDue(generation: stale + 1))
+    await store.skipReceivedActions(strict: false)
+    #expect(log.value == ["sync"], "the current timer's tick did not sync")
     await disconnect(store, tcpID)
     await store.finish()
 }
 
-/// The push wake with every TCP node up (the Mac app; an iPhone whose socket is still open) syncs,
-/// since no redial will. Busy, it does not. Mutation: no sync on the push wake → nothing logged.
+/// The push wake with a TCP node up (the Mac app; an iPhone whose socket is still open) syncs,
+/// since no redial of it will. Busy, it does not. Mutation: no sync on the push wake → nothing logged.
 @MainActor @Test func aPushWakeWithTCPUpSyncsUnlessBusy() async throws {
     let clock = TestClock()
     let log = LockIsolated<[String]>([])
@@ -277,8 +354,9 @@ private func pass(_ duration: Duration, _ clock: TestClock<Duration>, _ store: T
     await store.finish()
 }
 
-/// With the TCP node down, the push wake redials and leaves the sync to that connect.
-/// Mutation: always sync on the push wake → a sync is logged before the connect.
+/// With no fast interface up (the only node down), the push wake redials and leaves the sync to
+/// that connect. Mutation: sync on every push wake (drop the fast-interface rule) → a sync is
+/// logged before the connect.
 @MainActor @Test func aPushWakeWithTCPDownLeavesTheSyncToTheRedial() async throws {
     let clock = TestClock()
     let log = LockIsolated<[String]>([])

@@ -15,10 +15,11 @@ import ReTiCAPushCore
 @Suite(.serialized)
 struct AppPushSeamTests {
     /// Alice and Bob, both launched, Alice in her chat with Bob.
-    private func twoPhones() async -> (AppWorld, Hub, Phone, Phone) {
+    /// `periodicSync`: off for a scenario that steps coarsely across its ticks and does not test it.
+    private func twoPhones(periodicSync: Bool = true) async -> (AppWorld, Hub, Phone, Phone) {
         let world = AppWorld()
-        let alice = world.phone("alice")
-        let bob = world.phone("bob")
+        let alice = world.phone("alice", periodicSync: periodicSync)
+        let bob = world.phone("bob", periodicSync: periodicSync)
         let node = world.propagationNode()
         let hub = world.hub()
         await hub.start()
@@ -144,7 +145,9 @@ struct AppPushSeamTests {
     /// arrives; Bob opens the app and the message is there.
     @Test func aPushedMessageToAnOldKeyOfOursIsShown() async throws {
         try await withMainSerialExecutor {
-            let (world, _, alice, bob) = await twoPhones()
+            // No periodic sync: Bob's ratchet rotations step ten minutes at a time for hours, and
+            // the scenario is about the push, not the node.
+            let (world, _, alice, bob) = await twoPhones(periodicSync: false)
             let heard = try #require(alice.knownRatchet(of: bob), "alice holds no ratchet of bob's")
 
             alice.loseSocket()
