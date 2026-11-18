@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 import ComposableArchitecture
+import ReTiCA
 @testable import ReTiCAMsgrCore
 
 // Two people, each with the app on their phone, both connected to the same hub, with the hub's
@@ -226,5 +227,67 @@ struct AppWorldTests {
 
             await world.shutDown()
         }
+    }
+
+    /// Alice writes Bob two messages a little too long for a single packet (400 bytes, and 431: the
+    /// most one packet over a link carries). Both phones are online. Each goes to Bob over a link,
+    /// and each shows on Alice's phone as delivered, not as failed or stored for pickup: Bob has it,
+    /// once, and the propagation node was not handed a needless copy.
+    @Test func aMessageJustOverOnePacketIsShownAsDelivered() async throws {
+        try await withMainSerialExecutor {
+            let world = AppWorld()
+            let alice = world.phone("alice")
+            let bob = world.phone("bob")
+            let node = world.propagationNode()
+            let hub = world.hub()
+            await hub.start()
+            await node.start()
+            await alice.launch()
+            await bob.launch()
+            #expect(alice.store.state.displayName == "", "a display name would add a field and change the sizes")
+
+            await alice.openChat(with: bob)
+            var sent: [(text: String, hash: String)] = []
+            for size in [400, 431] {
+                let text = Self.text(packingTo: size, from: alice, to: bob)
+                let hash = try await alice.send(text, to: bob)
+                let row = try await alice.rows(with: bob).first { $0.messageHash == hash }
+                // `wireSize` is the message as the app packed it, before any stamp.
+                #expect(row?.wireSize == size, "the message to send is \(row?.wireSize ?? -1) bytes, not \(size)")
+                try await world.advance(upTo: 120) {
+                    try await alice.status(of: hash) == MessageStatus.delivered
+                }
+                #expect(try await alice.status(of: hash) == MessageStatus.delivered, "\(size) bytes")
+                sent.append((text, hash))
+            }
+
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body) == sent.map(\.text))
+            #expect(atBob.map(\.arrivalMethod) == [ArrivalMethod.direct, ArrivalMethod.direct])
+            #expect(node.store.state.pn.store.entries(forDestination: bob.address).isEmpty,
+                    "the node holds a copy of a message Bob already has")
+
+            await world.advance(seconds: 90, step: 10)
+            for (_, hash) in sent {
+                #expect(try await alice.status(of: hash) == MessageStatus.delivered)
+            }
+            #expect(try await bob.rows(with: alice) == atBob)
+            #expect(node.store.state.pn.store.entries(forDestination: bob.address).isEmpty)
+
+            await world.shutDown()
+        }
+    }
+
+    /// A text whose message, packed as the app packs it (no title, no fields), is `size` bytes.
+    private static func text(packingTo size: Int, from sender: Phone, to recipient: Phone) -> String {
+        func packed(_ text: String) -> Int {
+            LXMessage.create(source: sender.identity, destinationHash: recipient.address,
+                             timestamp: AppWorld.base.timeIntervalSince1970, title: Data(),
+                             content: Data(text.utf8)).packed.count
+        }
+        var text = ""
+        while packed(text) < size { text += "x" }
+        precondition(packed(text) == size, "no text packs to \(size) bytes")
+        return text
     }
 }

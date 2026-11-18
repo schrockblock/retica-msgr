@@ -415,21 +415,19 @@ struct AppPushSeamEdgeTests {
             await bob.foreground()
             try await world.advance(upTo: 120) { try await bob.rows(with: alice).count >= 1 }
             let atBob = try await bob.rows(with: alice)
-            withKnownIssue("after the pushed link requests are injected, bob's TCP writer wedges (isWriting stays true) and his app sends nothing, so it never fetches the message from the node") {
-                #expect(atBob.map(\.body) == [text])
-            }
+            // Exactly one row: a second copy (from a replayed push, or the node handing it over twice)
+            // fails here or at the re-check below.
+            #expect(atBob.map(\.body) == [text])
+            // It came from the node, not from anything the hub pushed.
+            #expect(atBob.map(\.arrivalMethod) == [ArrivalMethod.propagated])
             if payload == .photo {
                 let paths = try await bob.attachmentPaths(of: atBob)
-                withKnownIssue("no message row, so no attachment row (same wedged writer)") {
-                    #expect(paths.count == 1)
-                }
+                #expect(paths.count == 1)
                 if let path = paths.first {
                     #expect(!path.isEmpty && bob.attachmentStore.exists(path), "the photo's file is missing")
                 }
             }
-            withKnownIssue("a pushed LINKREQUEST's inbox entry is never removed: Transport reports neither .received nor .undecryptable for it") {
-                #expect(bob.inboxCount == 0)
-            }
+            #expect(bob.inboxCount == 0)
 
             await world.advance(seconds: 90, step: 10)
             #expect(try await bob.rows(with: alice) == atBob)
