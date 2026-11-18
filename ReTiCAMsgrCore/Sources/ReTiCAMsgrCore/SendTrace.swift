@@ -23,11 +23,33 @@ public struct SendTrace: Reducer {
 
     public var body: some ReducerOf<Self> {
         Reduce { state, action in
-            guard let sink, case let .node(.client(nodeAction)) = action,
-                  let line = Self.line(for: nodeAction, state.node.client)
-            else { return .none }
-            sink.write(line)
+            guard let sink else { return .none }
+            let line: String?
+            if case let .node(.client(nodeAction)) = action {
+                line = Self.line(for: nodeAction, state.node.client)
+            } else {
+                line = Self.appLine(for: action, state)
+            }
+            if let line { sink.write(line) }
             return .none
+        }
+    }
+
+    /// The trace line for an app-level `action`, or nil. The push inbox's drain and the inject that
+    /// follows are recorded with what decides the inject's fate: the interface credited, whether
+    /// Transport has it registered, and whether the delivery destination exists yet. (2026-11-17: a
+    /// pushed message vanished between the inbox and the database with nothing to say where.)
+    static func appLine(for action: AppFeature.Action, _ state: AppFeature.State) -> String? {
+        switch action {
+        case let .push(.inboxDrained(packets)):
+            return "pushDrain n=\(packets.count)"
+        case let .push(.delegate(.inject(packets))):
+            let interfaceID = state.pushInjectInterface
+            let registered = state.node.client.endpoint.transport.interfaces[interfaceID] != nil
+            return "pushInject n=\(packets.count) if=\(interfaceID.rawValue) registered=\(registered) "
+                + "delivery=\(state.node.client.deliveryDestinationHash != nil)"
+        default:
+            return nil
         }
     }
 
@@ -141,6 +163,12 @@ public struct SendTrace: Reducer {
                 case let .deliveryFailed(hash): return "deliveryFailed msg=\(h(hash))"
                 case let .deliveryRejected(hash): return "deliveryRejected msg=\(h(hash))"
                 case let .deliveryCancelled(hash): return "deliveryCancelled msg=\(h(hash))"
+                // Inbound outcomes: the router's three ends for a decrypted message.
+                case let .messageDelivered(message, validated, method):
+                    return "messageDelivered msg=\(h(message.hash)) from=\(h(message.sourceHash)) "
+                        + "method=\(method) validated=\(validated)"
+                case let .messageRejected(hash, reason): return "messageRejected msg=\(h(hash)) reason=\(reason)"
+                case let .duplicateDropped(hash): return "duplicateDropped msg=\(h(hash))"
                 default: return nil
                 }
             default:
@@ -158,6 +186,13 @@ public struct SendTrace: Reducer {
 
         case let .endpoint(.transport(.delegate(.singlePacketDelivered(token)))):
             return "singlePacketDelivered token=\(h(token))"
+
+        // Inbound: every single packet Transport decrypted for us (one line per opportunistic
+        // message, pushed or not), and every pushed packet it could not.
+        case let .endpoint(.transport(.delegate(.received(dest, plaintext, packetHash, interfaceID)))):
+            return "packetDecrypted dest=\(h(dest)) hash=\(h(packetHash)) bytes=\(plaintext.count) if=\(interfaceID.rawValue)"
+        case let .endpoint(.transport(.delegate(.undecryptable(dest, packetHash, interfaceID)))):
+            return "undecryptable dest=\(h(dest)) hash=\(h(packetHash)) if=\(interfaceID.rawValue)"
 
         case let .endpoint(.delegate(delegate)):
             switch delegate {

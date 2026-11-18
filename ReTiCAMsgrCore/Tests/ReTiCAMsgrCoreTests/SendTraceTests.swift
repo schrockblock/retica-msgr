@@ -4,6 +4,8 @@ import Foundation
 import ReTiCA
 import ReTiCANode
 import ReTiCATransport
+import ReTiCAPush
+import ReTiCAPushCore
 
 /// What the send trace records, and what it leaves out.
 @Suite struct SendTraceTests {
@@ -100,5 +102,53 @@ import ReTiCATransport
     @Test func aMatchedProofIsRecorded() {
         let action = LXMFNode.Action.endpoint(.transport(.delegate(.singlePacketDelivered(token: messageHash))))
         #expect(SendTrace.line(for: action, node(), now: now) == "singlePacketDelivered token=010101010101")
+    }
+
+    // MARK: - Inbound path (2026-11-17: a pushed message vanished between the inbox and the database
+    // with nothing in the trace to say where)
+
+    @Test func anInboundDecryptIsRecorded() {
+        let action = LXMFNode.Action.endpoint(.transport(.delegate(.received(
+            destinationHash: peer, plaintext: Data(repeating: 0, count: 40), packetHash: packetHash,
+            interfaceID: InterfaceID("push")))))
+        #expect(SendTrace.line(for: action, node(), now: now)
+                == "packetDecrypted dest=abababababab hash=020202020202 bytes=40 if=push")
+    }
+
+    @Test func anUndecryptablePushedPacketIsRecorded() {
+        let action = LXMFNode.Action.endpoint(.transport(.delegate(.undecryptable(
+            destinationHash: peer, packetHash: packetHash, interfaceID: InterfaceID("push")))))
+        #expect(SendTrace.line(for: action, node(), now: now)
+                == "undecryptable dest=abababababab hash=020202020202 if=push")
+    }
+
+    @Test func theRoutersInboundOutcomesAreRecorded() {
+        let sender = Identity()
+        let message = LXMessage.create(source: sender, destinationHash: peer, timestamp: 1_000_000,
+                                       title: Data(), content: Data("hi".utf8))
+        let delivered = LXMFNode.Action.router(.delegate(.messageDelivered(
+            message: message, signatureValidated: true, method: .opportunistic)))
+        // `from` is the sender's lxmf.delivery hash, as `peerHex` in the database.
+        #expect(SendTrace.line(for: delivered, node(), now: now)
+                == "messageDelivered msg=\(message.hash.hexString.prefix(12)) "
+                + "from=\(LXMessage.deliveryHash(identityHash: sender.hash).hexString.prefix(12)) "
+                + "method=opportunistic validated=true")
+        #expect(SendTrace.line(for: .router(.delegate(.messageRejected(hash: messageHash, reason: .badSignature))), node(), now: now)
+                == "messageRejected msg=010101010101 reason=badSignature")
+        #expect(SendTrace.line(for: .router(.delegate(.duplicateDropped(hash: messageHash))), node(), now: now)
+                == "duplicateDropped msg=010101010101")
+    }
+
+    /// The push inbox's drain and the inject that follows are app-level actions, recorded with what
+    /// decides the inject's fate: the interface credited, whether Transport has it registered, and
+    /// whether the delivery destination exists yet.
+    @Test func aPushDrainAndInjectAreRecorded() {
+        let state = AppFeature.State(identity: Identity(), pushStorage: .temporary(),
+                                     bundleID: "co.example.app", pushEnvironment: .sandbox)
+        #expect(SendTrace.appLine(for: .push(.inboxDrained([Data([1]), Data([2])])), state) == "pushDrain n=2")
+        // No TCP slot exists yet, so the fallback interface is credited, unregistered.
+        #expect(SendTrace.appLine(for: .push(.delegate(.inject(packets: [Data([1])]))), state)
+                == "pushInject n=1 if=push registered=false delivery=false")
+        #expect(SendTrace.appLine(for: .foregrounded, state) == nil)
     }
 }

@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import CryptoKit
 import ComposableArchitecture
 import Sharing
 import SQLiteData
@@ -54,6 +55,20 @@ private func pushedPacket(from sender: Identity, to me: Identity, text: String) 
     return (try! packet.packed(), message)
 }
 
+/// As `pushedPacket`, encrypted to one of `me`'s ratchets (its public key) instead of the identity key.
+private func pushedPacket(from sender: Identity, to me: Identity, text: String, ratchet: Data) -> (raw: Data, message: LXMessage) {
+    let message = LXMessage.create(source: sender, destinationHash: LXMessage.deliveryHash(identityHash: me.hash),
+                                   timestamp: 1700000000.5, title: Data(), content: Data(text.utf8))
+    let recipient = Identity(publicKey: me.publicKey)!
+    let packet = Packet(headerType: .header1, packetType: .data, transportType: .broadcast,
+                        destinationType: .single, context: .none, contextFlag: false, hops: 0,
+                        destinationHash: message.destinationHash, transportId: nil,
+                        payload: recipient.encrypt(Data(message.packed.dropFirst(16)), ratchet: ratchet))
+    return (try! packet.packed(), message)
+}
+
+private func newRatchetPrivate() -> Data { Curve25519.KeyAgreement.PrivateKey().rawRepresentation }
+
 private let tcpID = DefaultNode.entry.interfaceID
 
 // MARK: - Tests
@@ -90,11 +105,89 @@ private let tcpID = DefaultNode.entry.interfaceID
     let (raw, _) = pushedPacket(from: Identity(), to: me, text: "x")
     await store.send(.push(.delegate(.inject(packets: [raw]))))
     await store.receive { action in
-        if case .node(.client(.endpoint(.transport(.received(let id, let bytes))))) = action {
+        if case .node(.client(.endpoint(.transport(.receivedPushed(let id, let bytes))))) = action {
             return id == tcpID && bytes == raw
         }
         return false
     }
+}
+
+/// The device case (2026-11-17 19:40): the sender encrypted to a ratchet older than our 16 newest
+/// (it had not heard an announce of ours for a day), the app was woken by the push before its hub
+/// socket was up, and the socket path's shallow decrypt dropped the packet the extension had already
+/// proved. Pushed packets are decrypted with the whole ring, on any interface.
+@MainActor @Test func pushAppInjectDecryptsAPacketToAnOldRatchetBeforeTheSocketIsUp() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity()
+    let store = makePushStore(db, identity: me)
+    await store.send(.node(.client(.registerDelivery)))
+    let ring = (0..<20).map { _ in newRatchetPrivate() }
+    await store.send(.node(.client(.endpoint(.enableRatchets(destinationHash: LXMessage.deliveryHash(identityHash: me.hash),
+                                                            ring: ring)))))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.connection == .disconnected, "no interface is registered")
+    let (raw, _) = pushedPacket(from: Identity(), to: me, text: "old ratchet",
+                                ratchet: Identity.ratchetPublicKey(privateKey: ring[19])!)
+    await store.send(.push(.delegate(.inject(packets: [raw]))))
+    await store.receive { if case .conversationsLoaded = $0 { return true }; return false }
+    let rows = try await db.read { try Message.all.fetchAll($0) }
+    #expect(rows.map(\.body) == ["old ratchet"])
+}
+
+/// An inbox entry is removed once Transport has decrypted its packet, not when the inbox is read.
+@MainActor @Test func pushAppRemovesAnInboxEntryOnceTransportHasDecryptedIt() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity()
+    let storage = PushStorage.temporary()
+    let (raw, _) = pushedPacket(from: Identity(), to: me, text: "kept until decrypted")
+    try storage.inbox.append(raw)
+    let store = makePushStore(db, identity: me, storage: storage)
+    await store.send(.node(.client(.registerDelivery)))
+    await store.skipReceivedActions(strict: false)
+    await store.send(.push(.drainInbox))
+    await store.receive { if case .conversationsLoaded = $0 { return true }; return false }
+    await store.skipReceivedActions(strict: false)
+    #expect(try await db.read { try Message.all.fetchAll($0) }.map(\.body) == ["kept until decrypted"])
+    #expect(try storage.inbox.count() == 0)
+}
+
+/// A pushed packet no key of ours opens is reported by Transport and its entry removed: keeping it
+/// would cost a full-ring decrypt on every drain for nothing.
+@MainActor @Test func pushAppRemovesAnInboxEntryTransportCannotDecrypt() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity()
+    let storage = PushStorage.temporary()
+    let (raw, _) = pushedPacket(from: Identity(), to: me, text: "to a ratchet we never held",
+                                ratchet: Identity.ratchetPublicKey(privateKey: newRatchetPrivate())!)
+    try storage.inbox.append(raw)
+    let store = makePushStore(db, identity: me, storage: storage)
+    await store.send(.node(.client(.registerDelivery)))
+    await store.skipReceivedActions(strict: false)
+    await store.send(.push(.drainInbox))
+    await store.receive { action in
+        if case .node(.client(.endpoint(.transport(.delegate(.undecryptable))))) = action { return true }
+        return false
+    }
+    await store.skipReceivedActions(strict: false)
+    #expect(try await db.read { try Message.all.fetchAll($0) }.isEmpty)
+    #expect(try storage.inbox.count() == 0)
+}
+
+/// A packet Transport neither decrypts nor reports (here: for a destination that is not ours) stays
+/// in the inbox; the inbox's capacity bounds what such entries can cost.
+@MainActor @Test func pushAppKeepsAnInboxEntryTransportNeverResolved() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity()
+    let storage = PushStorage.temporary()
+    let (raw, _) = pushedPacket(from: Identity(), to: Identity(), text: "not for us")
+    try storage.inbox.append(raw)
+    let store = makePushStore(db, identity: me, storage: storage)
+    await store.send(.node(.client(.registerDelivery)))
+    await store.skipReceivedActions(strict: false)
+    await store.send(.push(.drainInbox))
+    await store.receive { if case .push(.delegate(.inject)) = $0 { return true }; return false }
+    await store.skipReceivedActions(strict: false)
+    #expect(try storage.inbox.count() == 1)
 }
 
 @MainActor @Test func pushAppInjectForwardsEveryPacketInOrder() async throws {
@@ -108,11 +201,11 @@ private let tcpID = DefaultNode.entry.interfaceID
     let (b, _) = pushedPacket(from: Identity(), to: me, text: "b")
     await store.send(.push(.delegate(.inject(packets: [a, b]))))
     await store.receive { action in
-        if case .node(.client(.endpoint(.transport(.received(_, let bytes))))) = action { return bytes == a }
+        if case .node(.client(.endpoint(.transport(.receivedPushed(_, let bytes))))) = action { return bytes == a }
         return false
     }
     await store.receive { action in
-        if case .node(.client(.endpoint(.transport(.received(_, let bytes))))) = action { return bytes == b }
+        if case .node(.client(.endpoint(.transport(.receivedPushed(_, let bytes))))) = action { return bytes == b }
         return false
     }
 }

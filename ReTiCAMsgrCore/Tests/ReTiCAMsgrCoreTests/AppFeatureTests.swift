@@ -6621,6 +6621,15 @@ private func groupEventBodies(_ db: any DatabaseWriter) async throws -> [String]
     await store.skipReceivedActions(strict: false)
 }
 
+/// A well-formed DATA packet for nobody in particular: the inject hands only parseable packets to
+/// Transport (anything else leaves the inbox at once), and these tests look at the hand-over.
+private func injectablePacket() -> Data {
+    try! Packet(headerType: .header1, packetType: .data, transportType: .broadcast,
+                destinationType: .single, context: .none, contextFlag: false, hops: 0,
+                destinationHash: Data(repeating: 0x5A, count: 16), transportId: nil,
+                payload: Data(repeating: 0x5A, count: 20)).packed()
+}
+
 @MainActor @Test func nodePushInjectUsesThePushNodesInterface() async {
     let db = try! AppDatabase.makeInMemory()
     let me = Identity()
@@ -6631,10 +6640,10 @@ private func groupEventBodies(_ db: any DatabaseWriter) async throws -> [String]
     await connectNodes(store)
     await store.send(.node(.client(.registerDelivery)))
     await store.skipReceivedActions(strict: false)
-    let raw = Data(repeating: 0x5A, count: 40)
+    let raw = injectablePacket()
     await store.send(.push(.delegate(.inject(packets: [raw]))))
     await store.receive { action in
-        if case .node(.client(.endpoint(.transport(.received(let id, let bytes))))) = action {
+        if case .node(.client(.endpoint(.transport(.receivedPushed(let id, let bytes))))) = action {
             return id == a.interfaceID && bytes == raw
         }
         return false
@@ -6647,10 +6656,10 @@ private func groupEventBodies(_ db: any DatabaseWriter) async throws -> [String]
     let store = nodeStore(db, nodes: [userNode(hex: nodeHexA)])   // never connected: no slot
     await store.send(.node(.client(.registerDelivery)))
     await store.skipReceivedActions(strict: false)
-    let raw = Data(repeating: 0x5A, count: 40)
+    let raw = injectablePacket()
     await store.send(.push(.delegate(.inject(packets: [raw]))))
     await store.receive { action in
-        if case .node(.client(.endpoint(.transport(.received(let id, let bytes))))) = action {
+        if case .node(.client(.endpoint(.transport(.receivedPushed(let id, let bytes))))) = action {
             return id == InterfaceID("push") && bytes == raw
         }
         return false

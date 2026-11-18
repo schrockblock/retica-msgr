@@ -190,6 +190,11 @@ public struct AppFeature {
         /// Whether the TCP sockets were closed for the background (`closeHubSockets`). Cleared on
         /// foreground and on the next `interfaceConnected` (a push wake re-dials). Session-only.
         var hubSocketsClosed = false
+        /// Pushed packets handed to Transport (`.receivedPushed`) whose inbox entry is still kept,
+        /// by `Packet.packetHash`. The entry goes once Transport decrypts the packet or reports it
+        /// undecryptable; one Transport never resolves (dedup, a foreign destination) stays, bounded
+        /// by the inbox's capacity. Session-only.
+        var pendingPushPackets: [Data: Data] = [:]
         /// The background time held while sends finish after `.backgrounded` (amendment A4), nil
         /// when none is held. Ended when the last send settles, the time runs out, or on foreground.
         public var backgroundTaskID: Int? = nil
@@ -528,6 +533,14 @@ public struct AppFeature {
 
         /// The push node (spec §2): the enabled entry that carries a push hex.
         public var pushNode: NodeEntry? { NodeRules.pushNode(in: nodes) }
+        /// The interface a pushed packet is credited to when injected: the push node's slot when it
+        /// exists (the hub proved the packet over that socket), else `AppFeature.pushFallbackInterface`.
+        /// Transport need not have it registered.
+        public var pushInjectInterface: InterfaceID {
+            let pushID = pushNode?.interfaceID
+            return pushID.flatMap { node.client.endpoint.tcpClients[id: $0] != nil ? $0 : nil }
+                ?? AppFeature.pushFallbackInterface
+        }
 
         public var enabledNodes: [NodeEntry] { nodes.filter(\.enabled) }
 
@@ -1323,26 +1336,46 @@ public struct AppFeature {
                 // Transport records a packet hash before it looks for a local destination, so a
                 // packet injected before `registerDelivery` would be dropped AND never re-ingested.
                 // Until the delivery destination exists (interfaceConnected registers it and then
-                // drains again), put the packets back in the inbox.
-                guard state.node.client.deliveryDestinationHash != nil else {
-                    let inbox = state.push.storage.inbox
-                    return .run { _ in
-                        for raw in packets { _ = try? inbox.append(raw) }
-                    }
-                }
-                // Feed each pushed packet to Transport as if the TCP driver had read it from the
-                // socket: it unmasks (plain), dedups on packet hash, decrypts for our delivery
-                // destination, and LXMFNode proves (a no-op when the interface is down) and routes.
-                // A second proof for a packet the extension already proved is dropped by the
-                // sender's transport because the receipt is gone.
-                // Inject on the push node's interface when its slot exists (the hub proved the
+                // drains again), leave the packets where they are: the drain reads the inbox without
+                // emptying it, and an entry goes only once Transport has taken or refused its packet
+                // (`pendingPushPackets`). A drain that deleted first lost a pushed message the
+                // extension had already proved to the sender (2026-11-17).
+                guard state.node.client.deliveryDestinationHash != nil else { return .none }
+                // Feed each pushed packet to Transport as the TCP driver would, except that a pushed
+                // packet is decrypted with our whole ratchet ring (`.receivedPushed`): this inject
+                // usually runs before the hub socket is up, on an interface Transport has not
+                // registered, which the socket path would give no deep ratchet scan. Transport
+                // dedups on packet hash and decrypts for our delivery destination; LXMFNode proves
+                // (a no-op when the interface is down) and routes. A second proof for a packet the
+                // extension already proved is dropped by the sender's transport because the receipt
+                // is gone. Credit the push node's interface when its slot exists (the hub proved the
                 // packet over that socket), else the fallback id.
-                let pushID = state.pushNode?.interfaceID
-                let interfaceID = pushID.flatMap { state.node.client.endpoint.tcpClients[id: $0] != nil ? $0 : nil }
-                    ?? AppFeature.pushFallbackInterface
-                return .merge(packets.map { raw in
-                    .send(.node(.client(.endpoint(.transport(.received(interfaceID, raw))))))
-                })
+                let interfaceID = state.pushInjectInterface
+                let inbox = state.push.storage.inbox
+                var effects: [Effect<Action>] = []
+                var malformed: [Data] = []
+                for raw in packets {
+                    guard let packet = Packet(raw: raw) else { malformed.append(raw); continue }
+                    state.pendingPushPackets[packet.packetHash] = raw
+                    effects.append(.send(.node(.client(.endpoint(.transport(.receivedPushed(interfaceID, raw)))))))
+                }
+                if !malformed.isEmpty {
+                    // Not a packet at all: Transport would never report it, so it would stay forever.
+                    effects.append(.run { [malformed] _ in for raw in malformed { _ = try? inbox.remove(raw) } })
+                }
+                return .merge(effects)
+
+            case let .node(.client(.endpoint(.transport(.delegate(.received(_, _, packetHash, _)))))):
+                // Transport took the packet; LXMFNode's routing follows synchronously. Its inbox
+                // entry has done its job.
+                return removePushEntry(&state, packetHash: packetHash)
+
+            case let .node(.client(.endpoint(.transport(.delegate(.undecryptable(_, packetHash, interfaceID)))))):
+                // Only pushed packets are reported, after a whole-ring attempt: nothing we hold
+                // opens it, and keeping it would cost that attempt on every drain for nothing. The
+                // extension proved it to the sender already, so the message is lost; say so.
+                AppFeature.inbound.error("pushed packet \(String(packetHash.hexString.prefix(12)), privacy: .public) on \(interfaceID.rawValue, privacy: .public) decrypts with no key of ours; dropped")
+                return removePushEntry(&state, packetHash: packetHash)
 
             case .push(.setHubHex):
                 // I3: the child has already reduced `setHubHex` (new hub text, old record forgotten).
@@ -3628,6 +3661,14 @@ public struct AppFeature {
         return .merge(state.node.client.endpoint.tcpClients.ids.map {
             .send(.node(.client(.endpoint(.tcpClients(.element(id: $0, action: .disconnect))))))
         })
+    }
+
+    /// Forgets a pushed packet Transport has resolved and deletes its inbox entry; nothing for a
+    /// packet that was not pushed (one the socket delivered).
+    private func removePushEntry(_ state: inout State, packetHash: Data) -> Effect<Action> {
+        guard let raw = state.pendingPushPackets.removeValue(forKey: packetHash) else { return .none }
+        let inbox = state.push.storage.inbox
+        return .run { _ in _ = try? inbox.remove(raw) }
     }
 
     /// Gives back the background time held for sends in flight, if any, and stops waiting for it
