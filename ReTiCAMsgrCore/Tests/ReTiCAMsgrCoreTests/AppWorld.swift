@@ -1,0 +1,703 @@
+import Testing
+import Foundation
+import CryptoKit
+import ComposableArchitecture
+import Sharing
+import SQLiteData
+import ReTiCA
+import ReTiCAKeychain
+import ReTiCAInterfaces
+import ReTiCANode
+import ReTiCATransport
+import ReTiCAPush
+import ReTiCAPushCore
+@testable import ReTiCAMsgrCore
+
+// MARK: - Two real apps on a simulated hub
+//
+// Each phone is a REAL `AppFeature` store: its own in-memory database, identity, Keychain, settings
+// storage, push storage and attachment folders. Phones reach each other only through the world's
+// hub, a real relaying `TransportEndpoint` store, beside which sits a real `LXMFServiceNode` in node
+// mode (the propagation node). Only the sockets are replaced: everything a store writes to its TCP
+// connection is carried by the world to the store at the other end. Time is one `TestClock`, and
+// `\.date` / `\.transportDate` follow it.
+//
+// Tests drive the actions the app's views send (open a chat, type, tap Send) and read what the
+// person sees: rows of the `messages` table.
+//
+// What this does NOT model:
+//  - A "backgrounded" phone's store keeps running its timers on the shared clock; a suspended iOS
+//    app runs nothing.
+//  - The app-target delegate code (`AppDelegate`, `NotificationService`, `AppRuntime`) is mimicked
+//    by the dependency set below, not run.
+
+/// One mock TCP connection. A client (phone or propagation node) has one, to the hub; the hub has
+/// one per client.
+private final class WorldSocket: Sendable {
+    enum Role: Sendable, Equatable {
+        /// A client's connection to the hub.
+        case uplink
+        /// The hub's connection to the client of that name.
+        case downlink(String)
+    }
+
+    static let port: UInt16 = 4242
+    let role: Role
+    let host: String
+    /// What the store wrote, oldest first.
+    let out = LockIsolated<[Data]>([])
+    /// Closed by its owner: nothing written to it arrives, nothing reaches it, until the next open.
+    let down = LockIsolated(false)
+
+    private struct Channel {
+        var stream: AsyncStream<TCPEvent>
+        var input: AsyncStream<TCPEvent>.Continuation
+        var opens = 0
+    }
+    private let channel: LockIsolated<Channel>
+
+    init(role: Role, host: String) {
+        self.role = role
+        self.host = host
+        let (stream, input) = AsyncStream<TCPEvent>.makeStream()
+        channel = LockIsolated(Channel(stream: stream, input: input))
+    }
+
+    /// Where the world hands this connection what arrives for it.
+    var input: AsyncStream<TCPEvent>.Continuation { channel.value.input }
+
+    /// The store dials. The first dial gets the stream the world has fed since the socket was made
+    /// (it is told `.connected` when its owner comes online); every later dial is a fresh
+    /// connection, up as soon as it opens, so a stale stream can never be read again.
+    func open() -> AsyncStream<TCPEvent> {
+        channel.withValue { channel in
+            channel.opens += 1
+            if channel.opens == 1 { return channel.stream }
+            let (stream, input) = AsyncStream<TCPEvent>.makeStream()
+            input.yield(.connected)
+            channel.stream = stream
+            channel.input = input
+            down.setValue(false)
+            return stream
+        }
+    }
+
+    /// The owner closed it. The other end is never told (a hub sees a dormant interface).
+    func close() { down.setValue(true) }
+
+    /// The pool key the owning store dials it by (`TCPClientInterface.State.connectionKey`).
+    var key: String { "\(host):\(WorldSocket.port)" }
+}
+
+/// One store's attachment to the simulated network.
+@MainActor
+final class WorldPort {
+    let name: String
+    fileprivate let isHub: Bool
+    fileprivate let wiring: Wiring
+    fileprivate var carried: [String: Int] = [:]
+    /// The owner's process is running and has dialed.
+    fileprivate var online = false
+    /// Within reach of the hub. A phone out of range keeps its socket open but nothing moves.
+    fileprivate var plugged = true
+
+    fileprivate init(name: String, isHub: Bool, wiring: Wiring) {
+        self.name = name
+        self.isHub = isHub
+        self.wiring = wiring
+    }
+
+    fileprivate var reachable: Bool { online && plugged }
+    fileprivate var uplink: WorldSocket? { wiring.sockets.values.first { $0.role == .uplink } }
+}
+
+/// The mock sockets of one store and the dependencies every store of the world shares in kind.
+private struct Wiring: Sendable {
+    /// By pool key.
+    let sockets: [String: WorldSocket]
+    let clock: TestClock<Duration>
+    let epoch: TestClock<Duration>.Instant
+    /// Draws made so far by every store of the world, for `randomBytes`.
+    let draws: LockIsolated<UInt64>
+
+    func apply(_ values: inout DependencyValues) {
+        let sockets = sockets
+        values.tcpConnectionPool = TCPConnectionPool(connection: { key in
+            guard let socket = sockets[key] else {
+                return TCPConnection(open: { _, _ in AsyncStream { $0.finish() } }, send: { _ in }, close: { })
+            }
+            return TCPConnection(
+                open: { _, _ in socket.open() },
+                send: { frame in socket.out.withValue { $0.append(frame) } },
+                close: { socket.close() })
+        })
+        // Wall time follows the test clock, so timeouts, stamps of rows and expiries are virtual.
+        let clock = clock
+        let epoch = epoch
+        let now = DateGenerator {
+            let d = epoch.duration(to: clock.now).components
+            return AppWorld.base.addingTimeInterval(Double(d.seconds) + Double(d.attoseconds) / 1e18)
+        }
+        values.continuousClock = clock
+        values.date = now
+        values.transportDate = now
+        values.withRandomNumberGenerator = WithRandomNumberGenerator(SystemRandomNumberGenerator())
+        // The test default is a fixed ramp, which gives every path request the same tag, and a hub
+        // drops a request whose (destination, tag) it has already seen: a second request for a
+        // destination would never be answered. A per-world counter: no two draws of any store
+        // are alike.
+        let draws = draws
+        values.randomBytes = RandomBytesGenerator { count in
+            let n = draws.withValue { value -> UInt64 in
+                value += 1
+                return value
+            }
+            var bytes = Data()
+            var block: UInt32 = 0
+            while bytes.count < count {
+                var input = withUnsafeBytes(of: n.bigEndian) { Data($0) }
+                input.append(contentsOf: withUnsafeBytes(of: block.bigEndian) { Data($0) })
+                bytes.append(contentsOf: SHA256.hash(data: input))
+                block += 1
+            }
+            return bytes.prefix(count)
+        }
+    }
+}
+
+/// Two (or more) phones running the app, a hub and its propagation node. See the top of this file.
+///
+/// A "backgrounded" phone's store keeps running timers on the shared clock, which a suspended iOS
+/// app does not; and the app-target delegate code (`AppDelegate`, `NotificationService`) is
+/// mimicked, not run.
+@MainActor
+final class AppWorld {
+    nonisolated static let base = Date(timeIntervalSince1970: 1_700_000_000.5)
+    /// The host name every phone's node entry dials.
+    nonisolated static let hubHost = "hub"
+
+    let clock = TestClock<Duration>()
+    private let epoch: TestClock<Duration>.Instant
+    private var ports: [WorldPort] = []
+    private(set) var phones: [Phone] = []
+    private var hubs: [Hub] = []
+    private var nodeHosts: [NodeHost] = []
+    private let draws = LockIsolated<UInt64>(0)
+    /// The propagation node's identity, fixed when the world is made, so a phone made before the
+    /// node can already be pointed at it.
+    let propagationNodeIdentity = Identity()
+
+    init() { epoch = clock.now }
+
+    /// Virtual time since the world began.
+    var elapsed: Duration { epoch.duration(to: clock.now) }
+
+    /// The `lxmf.propagation` address of the world's propagation node.
+    var propagationNodeAddress: Data {
+        Destination.hash(identityHash: propagationNodeIdentity.hash, appName: LXMessage.appName,
+                         aspects: ["propagation"])
+    }
+
+    var hubIsOnline: Bool { ports.contains { $0.isHub && $0.online } }
+
+    // MARK: Building
+
+    private func makePort(_ name: String, sockets: [WorldSocket], isHub: Bool = false) -> WorldPort {
+        let wiring = Wiring(sockets: Dictionary(uniqueKeysWithValues: sockets.map { ($0.key, $0) }),
+                            clock: clock, epoch: epoch, draws: draws)
+        let port = WorldPort(name: name, isHub: isHub, wiring: wiring)
+        ports.append(port)
+        return port
+    }
+
+    /// A phone with the app installed, not launched. `usesPropagationNode`: the app is pointed at the
+    /// world's propagation node (through `\.defaultPropagationHex`, the production path); false, it
+    /// has none. `ratchets`: the app keeps its own ratchet ring in its Keychain, as the iOS app does;
+    /// false, the ring cannot be read and ratchets stay off for the run.
+    func phone(_ name: String, usesPropagationNode: Bool = true, ratchets: Bool = true) -> Phone {
+        precondition(hubs.isEmpty, "make every phone before the hub: the hub gets a connection per client")
+        let port = makePort(name, sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost)])
+        let phone = Phone(name: name, port: port, wiring: port.wiring,
+                          propagationHex: usesPropagationNode ? propagationNodeAddress.hexString : nil,
+                          ratchets: ratchets, world: self)
+        phones.append(phone)
+        return phone
+    }
+
+    /// The hub every phone's TCP node connects to: a real relaying `TransportEndpoint` store, not yet
+    /// online. Make it after every phone and the propagation node; it gets one connection per client.
+    func hub() -> Hub {
+        precondition(hubs.isEmpty, "one hub per world")
+        let clients = ports.map(\.name)
+        let port = makePort(AppWorld.hubHost, sockets: clients.map { WorldSocket(role: .downlink($0), host: $0) },
+                            isHub: true)
+        let wiring = port.wiring
+        let slots = IdentifiedArray(uniqueElements: clients.sorted().map {
+            TCPEndpoint.State(host: $0, port: WorldSocket.port, reconnectOnDrop: false,
+                              interfaceID: InterfaceID("tcp:\($0)"))
+        })
+        let store = TestStore(initialState: TransportEndpoint.State(tcpClients: slots)) {
+            TransportEndpoint()
+        } withDependencies: {
+            wiring.apply(&$0)
+            $0.uuid = .incrementing
+        }
+        store.exhaustivity = .off
+        let hub = Hub(identity: Identity(), store: store, port: port, world: self)
+        hubs.append(hub)
+        return hub
+    }
+
+    /// A real `LXMFServiceNode` that turns node mode on when started, connected to the hub. Its stamp
+    /// cost is 1, so a propagated copy's proof-of-work takes no time worth noticing. Make it before
+    /// the hub.
+    func propagationNode() -> NodeHost {
+        precondition(hubs.isEmpty, "make the propagation node before the hub")
+        precondition(nodeHosts.isEmpty, "one propagation node per world")
+        let port = makePort("node", sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost)])
+        let wiring = port.wiring
+        let identity = propagationNodeIdentity
+        let endpoint = TransportEndpoint.State(tcpClients: [
+            TCPEndpoint.State(host: AppWorld.hubHost, port: WorldSocket.port, reconnectOnDrop: true,
+                              interfaceID: InterfaceID("tcp:\(AppWorld.hubHost)")),
+        ])
+        let store = TestStore(initialState: LXMFServiceNode.State(identity: identity, endpoint: endpoint,
+                                                                   targetStampCost: 1)) {
+            LXMFServiceNode()
+        } withDependencies: {
+            wiring.apply(&$0)
+            $0.uuid = .incrementing
+        }
+        store.exhaustivity = .off
+        let host = NodeHost(identity: identity, store: store, port: port, world: self)
+        nodeHosts.append(host)
+        return host
+    }
+
+    /// The owner of `port` is up and dials: its connection reports `.connected` (buffered until the
+    /// store opens it).
+    fileprivate func connect(_ port: WorldPort) {
+        port.online = true
+        for socket in port.wiring.sockets.values { socket.input.yield(.connected) }
+    }
+
+    // MARK: Running
+
+    /// Where a frame written to `socket` by `sender` arrives.
+    private func destinations(of socket: WorldSocket, from sender: WorldPort) -> [WorldSocket] {
+        switch socket.role {
+        case .uplink:
+            return ports.filter { $0.isHub && $0.reachable }
+                .compactMap { $0.wiring.sockets["\(sender.name):\(WorldSocket.port)"] }
+                .filter { !$0.down.value }
+        case let .downlink(client):
+            return ports.filter { $0.name == client && !$0.isHub && $0.reachable }
+                .compactMap(\.uplink)
+                .filter { !$0.down.value }
+        }
+    }
+
+    /// Carry everything written since the last pass. Returns whether anything moved.
+    private func carry() async -> Bool {
+        var moved = false
+        for sender in ports {
+            for socket in sender.wiring.sockets.values.sorted(by: { $0.key < $1.key }) {
+                let frames = socket.out.value
+                while sender.carried[socket.key, default: 0] < frames.count {
+                    let frame = frames[sender.carried[socket.key, default: 0]]
+                    sender.carried[socket.key, default: 0] += 1
+                    moved = true
+                    guard sender.reachable, !socket.down.value else { continue }
+                    for destination in destinations(of: socket, from: sender) {
+                        destination.input.yield(.data(frame))
+                    }
+                    await Task.megaYield()
+                }
+            }
+        }
+        return moved
+    }
+
+    /// Let every store take what it was sent; a `.off` TestStore keeps received actions until skipped.
+    private func drain() async {
+        for phone in phones { await phone.store.skipReceivedActions(strict: false) }
+        for host in nodeHosts { await host.store.skipReceivedActions(strict: false) }
+        for hub in hubs { await hub.store.skipReceivedActions(strict: false) }
+    }
+
+    /// Run the network until nothing has moved for a while. Virtual time does not pass.
+    func settle() async {
+        var idle = 0
+        while idle < 4 {
+            await Task.megaYield()
+            let moved = await carry()
+            await drain()
+            if moved {
+                idle = 0
+            } else {
+                idle += 1
+                try? await Task.sleep(for: .microseconds(300))
+            }
+        }
+    }
+
+    /// Run the network, without virtual time passing, until `done` holds. False when it never did
+    /// within `timeout` of real time.
+    @discardableResult
+    func run(until done: () async throws -> Bool, timeout: Duration = .seconds(20)) async rethrows -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while true {
+            await settle()
+            if try await done() { return true }
+            if ContinuousClock.now >= deadline { return false }
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    /// Let virtual time pass, `step` seconds at a time, running the network after each step. Use a
+    /// large step where nothing has to arrive promptly: each step costs real time.
+    func advance(seconds: Int, step: Int = 1) async {
+        var left = seconds
+        while left > 0 {
+            let now = min(step, left)
+            await clock.advance(by: .seconds(now))
+            await settle()
+            left -= now
+        }
+    }
+
+    /// Let up to `seconds` of virtual time pass, a second at a time, stopping as soon as `done`
+    /// holds. At each second the stores get a moment of real time for work they do off the main
+    /// actor and for database writes.
+    @discardableResult
+    func advance(upTo seconds: Int, until done: () async throws -> Bool) async rethrows -> Bool {
+        if try await run(until: done, timeout: .milliseconds(50)) { return true }
+        for _ in 0..<seconds {
+            await clock.advance(by: .seconds(1))
+            if try await run(until: done, timeout: .milliseconds(50)) { return true }
+        }
+        return false
+    }
+
+    /// Stop every store's endpoint (phones, propagation node, hub). The app's ten-hour re-announce
+    /// ticker has no teardown action and stays suspended on this world's clock.
+    func shutDown() async {
+        for phone in phones where phone.port.online {
+            await phone.store.send(.node(.client(.endpoint(.stop))))
+        }
+        for host in nodeHosts where host.port.online { await host.store.send(.client(.endpoint(.stop))) }
+        for hub in hubs where hub.port.online { await hub.store.send(.stop) }
+        await settle()
+        for port in ports { port.online = false }
+    }
+}
+
+// MARK: - The hub and the propagation node
+
+/// A transport node: it relays for the clients connected to it and holds no destination of its own.
+@MainActor
+final class Hub {
+    let identity: Identity
+    let store: TestStoreOf<TransportEndpoint>
+    let port: WorldPort
+    private unowned let world: AppWorld
+
+    fileprivate init(identity: Identity, store: TestStoreOf<TransportEndpoint>, port: WorldPort, world: AppWorld) {
+        self.identity = identity
+        self.store = store
+        self.port = port
+        self.world = world
+    }
+
+    /// The hub's process starts, its connection to every client is up, and it relays.
+    func start() async {
+        await store.send(.start)
+        world.connect(port)
+        await world.settle()
+        await store.send(.enableRelay(identity))
+        await world.settle()
+    }
+}
+
+/// The LXMF propagation node beside the hub.
+@MainActor
+final class NodeHost {
+    let identity: Identity
+    let store: TestStoreOf<LXMFServiceNode>
+    let port: WorldPort
+    private unowned let world: AppWorld
+
+    fileprivate init(identity: Identity, store: TestStoreOf<LXMFServiceNode>, port: WorldPort, world: AppWorld) {
+        self.identity = identity
+        self.store = store
+        self.port = port
+        self.world = world
+    }
+
+    /// Its `lxmf.propagation` address.
+    var address: Data {
+        Destination.hash(identityHash: identity.hash, appName: LXMessage.appName, aspects: ["propagation"])
+    }
+
+    /// Starts with node mode on: registers and announces the propagation destination. Start the hub
+    /// first.
+    func start() async {
+        precondition(world.hubIsOnline, "start the hub first")
+        await store.send(.client(.endpoint(.start)))
+        world.connect(port)
+        await world.settle()
+        await store.send(.setNodeMode(true))
+        await world.settle()
+    }
+}
+
+// MARK: - A phone
+
+/// One person's phone with the app installed. What survives the app's process (the database, the
+/// settings, the Keychain, the push storage, the attachment and avatar folders, the logs a test
+/// reads) is made once here; `makeStore()` builds the process, and is what a relaunch calls again.
+@MainActor
+final class Phone {
+    let name: String
+    let identity: Identity
+    let database: any DatabaseWriter
+    let pushStorage: PushStorage
+    /// The Keychain: the own ratchet ring, the tunnel identity and the MeshCore key live here.
+    let keychain: InMemoryKeychain
+    let attachmentStore: AttachmentStore
+    let avatarStore: AvatarStore
+    /// `\.defaultAppStorage`: `@Shared(.appStorage)` settings (display name, propagation node, …).
+    let appStorage: UserDefaults
+    /// `\.defaultFileStorage`: `@Shared(.fileStorage)` settings (the node list, drafts). One value:
+    /// `FileStorage.inMemory` is a fresh empty file system on every access.
+    let fileStorage: FileStorage
+    /// Local notifications the app posted ("Message not sent").
+    let notifications = LockIsolated<[LocalNotificationClient.Posted]>([])
+    /// Local notifications the app withdrew, by id.
+    let withdrawnNotifications = LockIsolated<[String]>([])
+    /// Every value the app set the icon badge to, in order.
+    let badgeValues = LockIsolated<[Int]>([])
+    /// Background time iOS grants when the app asks, in seconds of world time; nil grants none.
+    let backgroundTimeGranted = LockIsolated<Int?>(25)
+    /// Background tasks begun and ended, by id, in order.
+    let backgroundTasksBegun = LockIsolated<[Int]>([])
+    let backgroundTasksEnded = LockIsolated<[Int]>([])
+    /// The propagation node the app is pointed at (`\.defaultPropagationHex`), nil for none.
+    let propagationHex: String?
+    let ratchets: Bool
+    let port: WorldPort
+    private let wiring: Wiring
+    /// `\.uuid` draws across every process of this phone, so a relaunch never reuses a row id.
+    private let uuidDraws = LockIsolated<Int>(0)
+    private unowned let world: AppWorld
+    private var current: TestStoreOf<AppFeature>?
+
+    /// The running app. Replaced on relaunch.
+    var store: TestStoreOf<AppFeature> { current! }
+
+    /// This phone's `lxmf.delivery` address.
+    var address: Data { LXMessage.deliveryHash(identityHash: identity.hash) }
+
+    /// The node entry the person added for the hub.
+    nonisolated static let hubEntry = NodeEntry(
+        id: UUID(uuidString: "4855B000-0000-4000-8000-000000000001")!, name: "Hub",
+        host: AppWorld.hubHost, port: Int(WorldSocket.port), enabled: true)
+
+    fileprivate init(name: String, port: WorldPort, wiring: Wiring, propagationHex: String?, ratchets: Bool,
+                     world: AppWorld) {
+        self.name = name
+        self.identity = Identity()
+        self.database = try! AppDatabase.makeInMemory()
+        self.pushStorage = .temporary()
+        self.keychain = InMemoryKeychain()
+        let folder = FileManager.default.temporaryDirectory.appending(path: "AppWorld-\(name)-\(UUID().uuidString)")
+        self.attachmentStore = AttachmentStore(baseDirectory: folder.appending(path: "Attachments"))
+        self.avatarStore = AvatarStore(baseDirectory: folder.appending(path: "Avatars"))
+        self.appStorage = .inMemory
+        self.fileStorage = .inMemory
+        self.propagationHex = propagationHex
+        self.ratchets = ratchets
+        self.port = port
+        self.wiring = wiring
+        self.world = world
+        self.current = makeStore()
+    }
+
+    /// The app's process: a new `AppFeature` store over everything this phone keeps. The State is
+    /// built inside the store's dependency scope, so its `@Shared` settings bind to this phone's
+    /// storage, not the test-wide default.
+    private func makeStore() -> TestStoreOf<AppFeature> {
+        let identity = identity
+        let pushStorage = pushStorage
+        let database = database
+        let attachmentStore = attachmentStore
+        let avatarStore = avatarStore
+        let appStorage = appStorage
+        let fileStorage = fileStorage
+        let notifications = notifications
+        let withdrawn = withdrawnNotifications
+        let badgeValues = badgeValues
+        let keychain = keychain
+        let ratchets = ratchets
+        let propagationHex = propagationHex
+        let uuidDraws = uuidDraws
+        let wiring = wiring
+        let backgroundTask = backgroundTaskClient()
+        // Fresh per process: `unreadCounts` is `@Shared(.inMemory)`.
+        let processMemory = InMemoryStorage()
+        let store = TestStore(initialState: Phone.initialState(identity: identity, pushStorage: pushStorage)) {
+            AppFeature()
+        } withDependencies: {
+            wiring.apply(&$0)
+            $0.defaultAppStorage = appStorage
+            $0.defaultFileStorage = fileStorage
+            $0.defaultInMemoryStorage = processMemory
+            $0.defaultDatabase = database
+            $0.uuid = UUIDGenerator {
+                let n = uuidDraws.withValue { value -> Int in
+                    value += 1
+                    return value
+                }
+                return UUID(uuidString: "00000000-0000-0000-0000-\(String(format: "%012d", n))")!
+            }
+            $0.attachmentStore = attachmentStore
+            $0.avatarStore = avatarStore
+            $0.localNotifications = .recording(into: notifications, removed: withdrawn)
+            $0.badge = .recording(into: badgeValues)
+            $0.backgroundTask = backgroundTask
+            // The iOS app writes the sender directory the Notification Service Extension reads.
+            $0.senderDirectoryWriter = SenderDirectoryWriter(isEnabled: true) { try $0.save($1) }
+            $0.ownRatchetStore = ratchets ? .live(ops: keychain.ops) : .inert
+            $0.tunnelIdentityStore = .live(ops: keychain.ops)
+            $0.meshCoreKeyStore = .live(ops: keychain.ops)
+            $0.defaultPropagationHex = propagationHex
+            // As `AppRuntime` installs it: answer peers' /publicKey requests with our key.
+            $0.requestResponder = RequestResponder { path, _, _ in
+                guard path == AppFeature.publicKeyRequestPath else { return nil }
+                return identity.publicKey
+            }
+            // No system services: APNs, Bluetooth and a listening socket stay inert.
+            $0.pushPlatform = PushPlatform(requestAuthorization: { true }, registerForRemoteNotifications: {},
+                                           unregisterForRemoteNotifications: {})
+            $0.bleDriver = BLEDriver(start: { _ in AsyncStream { _ in } }, readIdentity: { _ in }, openChannel: { _ in },
+                                     send: { _, _ in }, closeChannel: { _ in }, stop: { })
+            $0.tcpListener = TCPListener(listen: { _ in AsyncStream { _ in } }, send: { _, _ in },
+                                         close: { _ in }, stop: { })
+        }
+        store.exhaustivity = .off
+        return store
+    }
+
+    /// What the app builds at launch, plus what the person set up before: the hub as their one node.
+    /// Called inside the store's dependency scope (the `initialState` autoclosure).
+    private static func initialState(identity: Identity, pushStorage: PushStorage) -> AppFeature.State {
+        var state = AppFeature.State(identity: identity, pushStorage: pushStorage,
+                                     bundleID: "co.example.app", pushEnvironment: .sandbox)
+        // The Mac app would also run an AutoInterface; the phone in these scenarios has none.
+        state.autoInterfaceAvailable = false
+        if state.nodes.isEmpty {
+            state.$nodes.withLock { $0 = [Phone.hubEntry] }
+        }
+        return state
+    }
+
+    /// iOS's background time: `begin` grants `backgroundTimeGranted` seconds of world time and calls
+    /// `onExpire` when they have passed.
+    private func backgroundTaskClient() -> BackgroundTaskClient {
+        let granted = backgroundTimeGranted
+        let begun = backgroundTasksBegun
+        let ended = backgroundTasksEnded
+        let clock = world.clock
+        return BackgroundTaskClient(
+            begin: { onExpire in
+                guard let seconds = granted.value else { return nil }
+                let id = begun.withValue { ids -> Int in
+                    ids.append(ids.count + 1)
+                    return ids.count
+                }
+                Task {
+                    try? await clock.sleep(for: .seconds(seconds))
+                    onExpire()
+                }
+                return id
+            },
+            end: { id in ended.withValue { $0.append(id) } },
+            remaining: { TimeInterval(granted.value ?? 0) })
+    }
+
+    // MARK: What the person does
+
+    /// The person opens the app: `.onLaunch`, as `AppRuntime` sends it. The socket to the hub comes
+    /// up and the app registers its delivery destination (which announces). Launch after the hub.
+    func launch() async {
+        #expect(world.hubIsOnline, "\(name) launched before the hub was online")
+        world.connect(port)
+        await store.send(.onLaunch)
+        let registered = await world.advance(upTo: 30) {
+            self.store.state.node.client.deliveryDestinationHash != nil
+        }
+        #expect(registered, "\(name)'s app never registered its delivery destination")
+    }
+
+    /// What tapping the conversation does. With no conversation yet, the person picks the other
+    /// phone from the Announces sheet ("new chat with a heard peer"), which lists it only once its
+    /// announce was heard. Either way the chat appears on screen, and the person waits (up to 30 s)
+    /// for its Send button.
+    func openChat(with other: Phone) async {
+        let hex = other.address.hexString
+        if store.state.conversations.contains(where: { $0.peerHex == hex }) {
+            await store.send(.openConversation(hex))
+        } else {
+            let listed = await world.advance(upTo: 60) {
+                AnnounceList(from: self.store.state, order: AnnounceList.Order()).rows.contains { $0.hex == hex }
+            }
+            #expect(listed, "\(other.name) never appeared in \(name)'s Announces")
+            await store.send(.startConversation(hex))
+        }
+        await store.send(.chatAppeared)
+        await world.advance(upTo: 30) { self.store.state.reachablePeers.contains(hex) }
+    }
+
+    /// Types `text` into the open chat's composer and taps Send. Returns the hash (hex) of the row
+    /// the send stored. Unless `sendEnabled` is false, the chat must be `other`'s and its Send button
+    /// enabled (the view's `canSend`: the peer routes now), so no scenario sends what a person could
+    /// not.
+    @discardableResult
+    func send(_ text: String, to other: Phone, sendEnabled: Bool = true) async -> String {
+        let hex = other.address.hexString
+        #expect(store.state.openPeerHex == hex, "\(name) is not in the chat with \(other.name)")
+        if sendEnabled {
+            #expect(store.state.reachablePeers.contains(hex), "\(name)'s Send button is disabled for \(other.name)")
+        }
+        let earlier = Set(((try? await rows(with: other)) ?? []).map(\.id))
+        await store.send(.binding(.set(\.draft, text)))
+        await store.send(.sendTapped)
+        var stored: Message?
+        await world.run(until: {
+            stored = try? await self.rows(with: other).last { $0.isOutgoing && $0.body == text && !earlier.contains($0.id) }
+            return stored != nil
+        })
+        guard let stored else {
+            Issue.record("\(name)'s app stored no row for \"\(text)\"")
+            return ""
+        }
+        return stored.messageHash
+    }
+
+    // MARK: What the person sees
+
+    /// The messages of the conversation with `other`, as the chat lists them: oldest first.
+    func rows(with other: Phone) async throws -> [Message] {
+        let hex = other.address.hexString
+        return try await database.read { db in
+            try Message.where { $0.peerHex.eq(hex) }.order(by: \.timestamp).fetchAll(db)
+        }
+    }
+
+    /// The status (`MessageStatus`) of the row with this message hash, nil when there is none.
+    func status(of messageHash: String) async throws -> String? {
+        try await database.read { db in
+            try Message.where { $0.messageHash.eq(messageHash) }.fetchOne(db)?.status
+        }
+    }
+}
