@@ -254,6 +254,80 @@ struct AppPushSeamEdgeTests {
         }
     }
 
+    // MARK: Ring at the cap
+
+    /// Bob's phone has used 512 message keys, the most it keeps, and the oldest is the one Alice's
+    /// phone still holds for him: she has heard none of his announces since. His app is killed;
+    /// Alice writes to that key. The next time Bob opens the app it moves to a new key and lets
+    /// the oldest go before it reads the notification's message. Alice's phone must not show
+    /// "delivered" for a message Bob's phone then cannot show.
+    @Test func aPushedMessageToTheKeyTheNextLaunchDropsIsNotReportedDelivered() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await twoPhones()
+            let heard = try #require(alice.knownRatchet(of: bob), "alice holds no ratchet of bob's")
+            let location = OwnRatchetStore.location(destinationHash: bob.address)
+            let first = try #require(OwnRatchetRing.read(location, ops: bob.keychain.ops))
+            #expect(first.count == 1)
+            let oldest = try #require(first.first)
+            #expect(Identity.ratchetPublicKey(privateKey: oldest) == heard)
+
+            // Bob's phone went on to 511 newer keys while Alice heard none of his announces. Saved
+            // as the app saves its ring (newest first), not rotated 511 times on the clock: his app
+            // is killed, so nothing loads the ring until he opens it again.
+            await bob.quit()
+            let newer = (0 ..< Transport.ratchetCount - 1).map { _ in
+                Curve25519.KeyAgreement.PrivateKey().rawRepresentation
+            }
+            #expect(OwnRatchetStore.live(ops: bob.keychain.ops).save(bob.address, newer + [oldest]))
+            let savedRing = try #require(OwnRatchetRing.read(location, ops: bob.keychain.ops))
+            #expect(savedRing.count == Transport.ratchetCount)
+            #expect(savedRing.last.flatMap { Identity.ratchetPublicKey(privateKey: $0) } == heard)
+            #expect(alice.knownRatchet(of: bob) == heard)
+
+            let hello = try await alice.send("to your oldest key", to: bob)
+            await waitForPush(for: bob, in: world)
+            for raw in world.pushesWaiting(for: bob) {
+                #expect(PushSender.openMessage(raw, identity: bob.identity, deliveryHash: bob.address,
+                                               ratchets: [oldest]) != nil,
+                        "the pushed packet is not for bob's oldest key")
+                #expect(PushSender.openMessage(raw, identity: bob.identity, deliveryHash: bob.address,
+                                               ratchets: newer) == nil,
+                        "the pushed packet opens with a key bob keeps")
+            }
+            await bob.deliverWaitingPushes()
+            #expect(bob.inboxCount >= 1)
+            try await world.advance(upTo: 30) { try await alice.status(of: hello) == MessageStatus.delivered }
+            let aliceAtPush = try await alice.status(of: hello)
+            withKnownIssue("until the push library proves only what it can open (ReTiCAPush fix/prove-only-openable 8879f2c)") {
+                #expect(aliceAtPush != MessageStatus.delivered,
+                        "the extension proved a message only the key bob's next launch drops opens")
+            }
+
+            await bob.relaunch()
+            #expect(!bob.savedRatchetRing.contains { Identity.ratchetPublicKey(privateKey: $0) == heard },
+                    "bob's relaunch kept the oldest key")
+            await world.advance(upTo: 30) { bob.inboxCount == 0 }
+            #expect(bob.inboxCount == 0)
+            // Alice's phone settles: delivered (a later try reached Bob's new key), handed to the
+            // node, or failed.
+            let terminal = [MessageStatus.delivered, MessageStatus.propagated, MessageStatus.failed]
+            try await world.advance(upTo: 300) { try await terminal.contains(alice.status(of: hello) ?? "") }
+            let aliceSees = try await alice.status(of: hello)
+            #expect(terminal.contains(aliceSees ?? ""), "alice's row is still \(aliceSees ?? "nil")")
+            let bobHas = try await bob.rows(with: alice)
+            withKnownIssue("until the push library proves only what it can open (ReTiCAPush fix/prove-only-openable 8879f2c)") {
+                #expect(!(aliceSees == MessageStatus.delivered && bobHas.isEmpty),
+                        "alice's row is \(aliceSees ?? "nil") and bob has \(bobHas.count) rows")
+            }
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await alice.status(of: hello) == aliceSees)
+            #expect(try await bob.rows(with: alice) == bobHas)
+            #expect(bob.inboxCount == 0)
+            await world.shutDown()
+        }
+    }
+
     // MARK: G3
 
     /// Bob has blocked Alice. His app is killed; Alice writes. The notification is suppressed, and

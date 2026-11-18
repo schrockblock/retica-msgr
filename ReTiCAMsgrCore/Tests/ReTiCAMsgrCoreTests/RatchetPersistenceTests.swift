@@ -392,3 +392,69 @@ private final class FailNextRingWrite: @unchecked Sendable {
     keychain.failRead(at: OwnRatchetStore.location(destinationHash: deliveryHash), status: errSecInteractionNotAllowed)
     #expect(handler.loadRatchets(deliveryHash) == nil)
 }
+
+/// `count` distinct 32-byte keys, newest first (index 0 newest), each tagged with its index so a
+/// failure can't be a chance collision.
+private func taggedRing(_ count: Int) -> [Data] {
+    (0 ..< count).map { i in
+        var key = SecureRandom.bytes(32)
+        key[0] = UInt8(i & 0xFF)
+        key[1] = UInt8(i >> 8)
+        return key
+    }
+}
+
+/// The extension reads `ring` the way the app saved it, for a fresh identity's delivery hash.
+private func extensionRead(_ ring: [Data]) -> [Data]? {
+    let keychain = InMemoryKeychain()
+    let deliveryHash = LXMessage.deliveryHash(identityHash: Identity().hash)
+    #expect(OwnRatchetStore.live(ops: keychain.ops).save(deliveryHash, ring))
+    let storage = PushStorage.temporary()
+    storage.settings.save(SharedPushSettings(keychainService: SharedIdentityLocation.service,
+                                             keychainAccessGroup: SharedIdentityLocation.accessGroup))
+    return ReTiCAMsgrPush.makeServiceHandler(storage: storage, ops: keychain.ops).loadRatchets(deliveryHash)
+}
+
+/// The extension's cap is the library's: the app's next rotation trims at `Transport.ratchetCount`.
+@Test func extensionRingCapacityIsTheLibrarys() {
+    #expect(OwnRatchetRing.ringCapacity == Transport.ratchetCount)
+}
+
+/// A ring below the cap loses no key at the next rotation, so the extension gets all of it.
+@Test func extensionGetsARingBelowTheCapWhole() {
+    let ring = taggedRing(Transport.ratchetCount - 1)
+    #expect(extensionRead(ring) == ring)
+}
+
+/// A full ring loses its oldest key at the app's next rotation, which a cold launch runs before
+/// it drains the push inbox. The extension must not prove a message only that key opens: it gets
+/// the newest 511, in order, and never the last.
+@Test func extensionNeverGetsTheKeyAFullRingDropsNext() {
+    let ring = taggedRing(Transport.ratchetCount)
+    let read = extensionRead(ring)
+    #expect(read == Array(ring.prefix(Transport.ratchetCount - 1)))
+    #expect(read?.contains(ring[Transport.ratchetCount - 1]) == false)
+}
+
+/// The store writes what it is given, so an over-long item can exist (e.g. a damaged write). The
+/// app loads only the first 512 (`.enableRatchets` cuts the ring) and its next rotation drops the
+/// 512th: the extension gets the first 511 and nothing from the tail.
+@Test func extensionNeverGetsTheTailOfAnOverlongRing() {
+    let ring = taggedRing(Transport.ratchetCount + 3)
+    let read = extensionRead(ring)
+    #expect(read == Array(ring.prefix(Transport.ratchetCount - 1)))
+    for dropped in ring.suffix(4) {
+        #expect(read?.contains(dropped) == false)
+    }
+}
+
+/// An item too short to hold one key reads as an empty ring: the extension attributes with the
+/// identity key only, as for no item at all.
+@Test func extensionTreatsAnEmptyRingAsNone() {
+    let keychain = InMemoryKeychain()
+    let hash = Data(repeating: 0x5A, count: 16)
+    let location = OwnRatchetRing.location(destinationHash: hash, accessGroup: SharedIdentityLocation.accessGroup)
+    #expect(keychain.ops.add(location, Data(repeating: 1, count: 31)) == .added)
+    let reader = OwnRatchetRing.reader(accessGroup: SharedIdentityLocation.accessGroup, ops: keychain.ops)
+    #expect(reader(hash) == nil)
+}

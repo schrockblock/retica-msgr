@@ -13,6 +13,10 @@ import ReTiCAKeychain
 /// damaged item cannot trap the read. At ReTiCA's cap of 512 keys the item is 16 KiB.
 public enum OwnRatchetRing {
     public static let keyLength = 32
+    /// How many keys the app's ring holds: ReTiCA's `Transport.ratchetCount`. A copy, because this
+    /// target links no TCA and `ReTiCATransport` does; a test in ReTiCAMsgrCoreTests holds the two
+    /// equal (`extensionRingCapacityIsTheLibrarys`).
+    public static let ringCapacity = 512
 
     /// One item per destination, in `accessGroup` (the app passes the identity's group, which both
     /// the app's and the extension's entitlements list). The service names the destination, so it
@@ -39,15 +43,32 @@ public enum OwnRatchetRing {
         }
     }
 
-    /// The extension's reader: the ring for a delivery hash, or nil when there is none or it can't
-    /// be read (both mean "attribute with the identity key only").
+    /// The extension's reader: the keys the app will still hold when it drains the push inbox, for
+    /// a delivery hash, or nil when there is no ring or it can't be read (both mean "attribute with
+    /// the identity key only").
+    ///
+    /// Whatever the extension opens it proves to the sender, who then shows "delivered". A full
+    /// ring loses its oldest key at the app's next rotation, and a cold launch rotates (the last
+    /// rotation time is not saved, so one is due at once) with the first announce, BEFORE it drains
+    /// the inbox. A message only that key opens would be proved, then undecryptable, then dropped.
+    /// So at the cap the oldest key is withheld; below it no key is about to go, and the ring is
+    /// handed over whole. A longer item than the cap (never written by the app) is cut the same way
+    /// the app cuts it on load, then the key its rotation drops is withheld too.
+    ///
+    /// One key, because one rotation can come between this read and the drain on the paths that
+    /// drain: a suspended app runs nothing; a cold launch rotates once (announce) then drains; a
+    /// resume or a push wake drains at once, beside a re-dial whose announce may rotate once.
+    /// Rotations are at least 30 minutes apart (`Transport.ratchetInterval`), so a burst of
+    /// interface-ups adds none. NOT covered: an app that stays running in the background with its hub sockets closed
+    /// (a radio keeps it alive) and announces or answers path requests for over 30 minutes before
+    /// its next drain rotates once per 30 minutes; no fixed number of withheld keys bounds that.
     public static func reader(accessGroup: String?, ops: KeychainOps = .live)
         -> @Sendable (_ deliveryHash: Data) -> [Data]? {
         { hash in
             guard let ring = read(location(destinationHash: hash, accessGroup: accessGroup), ops: ops),
                   !ring.isEmpty
             else { return nil }
-            return ring
+            return ring.count < ringCapacity ? ring : Array(ring.prefix(ringCapacity - 1))
         }
     }
 }
