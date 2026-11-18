@@ -235,14 +235,32 @@ struct AppPushSeamEdgeTests {
             }
             await bob.deliverWaitingPushes()
             try await world.advance(upTo: 30) { try await alice.status(of: hello) == MessageStatus.delivered }
+            // The notification has been handled, the app has not opened it: Bob's phone cannot read
+            // the message, so Alice's phone must not say delivered.
+            let aliceAtPush = try await alice.status(of: hello)
+            let bobAtPush = try await bob.rows(with: alice)
+            #expect(!(aliceAtPush == MessageStatus.delivered && bobAtPush.isEmpty),
+                    "alice's row is \(aliceAtPush ?? "nil") and bob has \(bobAtPush.count) rows")
 
             await bob.foreground()
             await world.advance(upTo: 30) { bob.inboxCount == 0 }
+            #expect(bob.inboxCount == 0)
+            // Bob's phone gets the message another way (Alice's next try, or the node) and Alice's
+            // row ends delivered. Stuck at "stored" while Bob holds the message is a finding.
+            try await world.advance(upTo: 300) {
+                let delivered = try await alice.status(of: hello) == MessageStatus.delivered
+                let bobRows = try await bob.rows(with: alice)
+                return delivered && bobRows.count == 1
+            }
             let aliceSees = try await alice.status(of: hello)
             let bobHas = try await bob.rows(with: alice)
             #expect(!(aliceSees == MessageStatus.delivered && bobHas.isEmpty),
                     "alice's row is \(aliceSees ?? "nil") and bob has \(bobHas.count) rows")
-            #expect(bob.inboxCount == 0)
+            #expect(aliceSees == MessageStatus.delivered,
+                    aliceSees == MessageStatus.propagated && !bobHas.isEmpty
+                        ? "alice's row stayed stored although bob holds the message"
+                        : "alice's row ended \(aliceSees ?? "nil"), not delivered")
+            #expect(bobHas.map(\.body) == ["can you read this"])
 
             await world.advance(seconds: 90, step: 10)
             #expect(try await alice.status(of: hello) == aliceSees)
