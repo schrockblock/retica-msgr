@@ -139,7 +139,11 @@ final class AppRuntime {
         initialState.inBackground = launchedInBackground
         #endif
         let store = Store(initialState: initialState) {
-            AppFeature()
+            // Times each reduce; an action that holds the main thread for 8 ms or more lands in
+            // the send trace with the routing table sizes (2026-11-18).
+            SlowReduceTrace(fileURL: sendTraceURL) {
+                AppFeature()
+            }
             // After AppFeature, so it reads the state each action left.
             SendTrace(fileURL: sendTraceURL)
         } withDependencies: {
