@@ -371,3 +371,99 @@ private func pass(_ duration: Duration, _ clock: TestClock<Duration>, _ store: T
     await disconnect(store, tcpID)
     await store.finish()
 }
+
+// MARK: - A wake over a radio or BLE (no TCP node down)
+
+/// The library reports the last sync ended, so the next wake is judged on its interfaces alone.
+@MainActor
+private func settled(_ store: TestStoreOf<AppFeature>) async {
+    await store.send(.node(.client(.delegate(.propagationTransferStateChanged(.complete, lastResult: 0)))))
+}
+
+@MainActor
+private func wake(_ store: TestStoreOf<AppFeature>, _ action: AppFeature.Action) async {
+    await store.send(action)
+    await store.skipReceivedActions(strict: false)
+}
+
+/// No TCP node at all, a LoRa radio or a BLE peer connected: a foreground syncs once and a push
+/// wake syncs once, over whatever is up (nothing else would: no redial connects). The periodic
+/// timer stays off. Mutation: back to round 1's fast-interface-only rule → neither syncs.
+@MainActor @Test(arguments: [radioID, bleID])
+func withOnlyARadioOrBLEUpAWakeSyncsOnce(link: InterfaceID) async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let store = try makeStore(clock: clock, log: log) { $0.$nodes.withLock { $0 = [] } }
+    await connect(store, link, .ble)
+    #expect(store.state.node.client.endpoint.tcpClients.isEmpty)
+    #expect(!store.state.periodicSyncArmed, "the timer runs over a slow link")
+    await settled(store)
+    log.setValue([])
+    await wake(store, .foregrounded)
+    #expect(log.value == ["sync"], "the foreground did not sync over \(link.rawValue)")
+    await settled(store)
+    log.setValue([])
+    await wake(store, .pushWake)
+    #expect(log.value == ["sync"], "the push wake did not sync over \(link.rawValue)")
+    await disconnect(store, link)
+    await store.finish()
+}
+
+/// A radio up and the TCP node down: a wake leaves the sync to the redial's connect, which syncs.
+/// Mutation: sync whenever anything is connected (drop the TCP-down clause) → a wake syncs.
+@MainActor @Test func withARadioUpAndTheTCPNodeDownAWakeLeavesTheSyncToTheConnect() async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let store = try makeStore(clock: clock, log: log)
+    await store.send(.connectTapped)
+    await store.skipReceivedActions(strict: false)
+    await connect(store, radioID, .ble)
+    await settled(store)
+    log.setValue([])
+    await wake(store, .pushWake)
+    await wake(store, .foregrounded)
+    #expect(log.value.isEmpty, "a wake synced over the radio while the TCP node redials")
+    await connect(store, tcpID)
+    #expect(log.value == ["sync"], "the TCP node's connect")
+    await disconnect(store, tcpID)
+    await disconnect(store, radioID)
+    await store.finish()
+}
+
+/// Nothing connected and no TCP node: a wake sends nothing (there is nothing to send it over).
+/// Mutation: drop the "something connected" clause → a sync is requested.
+@MainActor @Test func withNothingConnectedAWakeSendsNothing() async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let store = try makeStore(clock: clock, log: log) { $0.$nodes.withLock { $0 = [] } }
+    await wake(store, .foregrounded)
+    await wake(store, .pushWake)
+    #expect(log.value.isEmpty)
+    await store.finish()
+}
+
+/// A sync under way: no wake starts a second one, over a radio alone or with TCP up.
+/// Mutation: drop the busy clause → the foreground syncs on top of it.
+@MainActor @Test(arguments: [false, true])
+func aWakeDuringASyncDoesNotStartAnother(tcpUp: Bool) async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let store = try makeStore(clock: clock, log: log) {
+        if !tcpUp { $0.$nodes.withLock { $0 = [] } }
+    }
+    if tcpUp {
+        await store.send(.connectTapped)
+        await store.skipReceivedActions(strict: false)
+        await connect(store, tcpID)
+    } else {
+        await connect(store, radioID, .ble)
+    }
+    await store.send(.node(.client(.delegate(.propagationTransferStateChanged(.requestSent, lastResult: nil)))))
+    log.setValue([])
+    await wake(store, .foregrounded)
+    #expect(log.value.isEmpty, "the foreground synced on top of a sync under way")
+    await wake(store, .pushWake)
+    #expect(log.value.isEmpty, "the push wake synced on top of a sync under way")
+    await disconnect(store, tcpUp ? tcpID : radioID)
+    await store.finish()
+}

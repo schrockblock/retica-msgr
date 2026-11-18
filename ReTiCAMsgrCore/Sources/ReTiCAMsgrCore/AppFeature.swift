@@ -232,7 +232,7 @@ public struct AppFeature {
         /// Session-only.
         public var inBackground = false
         /// The periodic sync runs at all. Always on in the app; stored so a test can turn it off.
-        public var periodicSyncEnabled = true
+        var periodicSyncEnabled = true
         /// The periodic sync timer runs (`periodicSyncEffect`), under `periodicSyncGeneration`.
         var periodicSyncArmed = false
         /// Bumped at each start of the periodic sync timer; a tick from an older timer is stale.
@@ -260,11 +260,21 @@ public struct AppFeature {
             connectedInterfaces.contains { AppFeature.carriesPeriodicSync($0) }
         }
 
-        /// A foreground or a push wake asks the node now when a fast interface is already up and no
-        /// sync is under way. Not "every TCP node is up": with several nodes, one unreachable is
-        /// the normal state (`redialDownNodes`), and its redial never connects, so no
-        /// `interfaceConnected` would sync. When nothing fast is up, the redial's connect syncs.
-        var syncsOnWake: Bool { fastInterfaceUp && !propagationSyncInProgress }
+        /// A foreground or a push wake asks the node now, unless a sync is under way, when:
+        ///  - a fast interface is already up. Not "every TCP node is up": with several nodes, one
+        ///    unreachable is the normal state (`redialDownNodes`), and its redial never connects,
+        ///    so no `interfaceConnected` would sync; or
+        ///  - no TCP node is down and something is connected: a BLE peer or a radio, with no TCP
+        ///    node at all (or every one up). That user has nothing else that syncs on a wake; iOS
+        ///    can keep such a link up across a background period.
+        /// When a TCP node is down and nothing fast is up, the redial's connect syncs instead. Only
+        /// the periodic TIMER is limited to fast interfaces (`periodicSyncWanted`).
+        var syncsOnWake: Bool {
+            guard !propagationSyncInProgress else { return false }
+            if fastInterfaceUp { return true }
+            let tcpNodeDown = node.client.endpoint.tcpClients.ids.contains { !connectedInterfaces.contains($0) }
+            return !tcpNodeDown && !connectedInterfaces.isEmpty
+        }
         /// Retried one-to-one sends still in flight, by hash, with their conversation: when one is
         /// stored or delivered, that conversation's "Message not sent" notification is withdrawn.
         /// Session-only.
