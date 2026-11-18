@@ -19,12 +19,21 @@ private func makeStore(_ db: any DatabaseWriter, identity: Identity,
                        attachmentStore: AttachmentStore? = nil,
                        clock: TestClock<Duration>? = nil,
                        configure: ((inout AppFeature.State) -> Void)? = nil) -> TestStoreOf<AppFeature> {
-    var initial = AppFeature.State(identity: identity)
+    // This test's own process memory (`@Shared(.inMemory)`), for its state and its effects alike.
+    // `refreshBadge` writes the shared unread counts at the end of many effects; with the default,
+    // process-wide storage an effect a test left running wrote into the NEXT test's store, which
+    // recorded it as an unasserted change (seen 2026-11-18: closeConversationClearsReactions failed
+    // on another test's count).
+    let memory = InMemoryStorage()
+    var initial = withDependencies { $0.defaultInMemoryStorage = memory } operation: {
+        AppFeature.State(identity: identity)
+    }
     initial.autoInterfaceAvailable = false   // hermetic: no AutoInterface slot
     configure?(&initial)
     let store = TestStore(initialState: initial) {
         AppFeature()
     } withDependencies: {
+        $0.defaultInMemoryStorage = memory
         $0.badge = .ignored
         $0.defaultDatabase = db
         $0.attachmentStore = attachmentStore ?? AttachmentStore.testValue
@@ -381,6 +390,8 @@ private func isRemove(_ id: InterfaceID, _ action: AppFeature.Action) -> Bool {
     #expect(store.state.threadMessages.count == 2)
     #expect(store.state.threadMessages.allSatisfy { $0.peerHex == peerA })
     #expect(store.state.threadMessages.map(\.body) == ["a1", "a2"])   // timestamp order
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 @MainActor
@@ -432,6 +443,8 @@ private func isRemove(_ id: InterfaceID, _ action: AppFeature.Action) -> Bool {
     await store.receive { if case .conversationsLoaded = $0 { return true }; return false }
     await store.receive { if case .threadLoaded = $0 { return true }; return false }
     #expect(store.state.threadMessages.contains { $0.body == "hi" })
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 @MainActor
@@ -501,6 +514,8 @@ private func isRemove(_ id: InterfaceID, _ action: AppFeature.Action) -> Bool {
     await store.send(.startConversation(peerA))
     await store.receive { if case .threadLoaded = $0 { return true }; return false }
     #expect(store.state.openPeerHex == peerA)
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
@@ -1291,6 +1306,8 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     try await Task.sleep(nanoseconds: 50_000_000)
     let tidCount = try await db.read { try DownloadedTransientIdRow.all.fetchAll($0) }.count
     #expect(tidCount == 3, "Transient-ID table must NOT be pruned")
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 /// Propagated messages our own node delivered locally are recorded in the same table launch
@@ -2291,6 +2308,8 @@ private func reactionMessage(from sender: Identity, to me: Identity, target: Dat
     await store.receive { if case .conversationsLoaded = $0 { return true }; return false }
     let rows = try! await db.read { try Message.all.fetchAll($0) }
     #expect(rows.map(\.messageHash) == [m.hash.hexString])
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 @MainActor @Test func incomingReactionIsStoredAndNotABubble() async {
@@ -2449,6 +2468,8 @@ private func sentReaction(_ store: TestStoreOf<AppFeature>) async -> (target: Da
     await store.receive { if case .threadLoaded = $0 { return true }; return false }
     #expect(store.state.threadReactions.isEmpty)
     #expect(store.state.threadReactionRows.isEmpty)
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 /// Review Focus 3.
@@ -2466,6 +2487,8 @@ private func sentReaction(_ store: TestStoreOf<AppFeature>) async -> (target: Da
     await store.send(.node(.client(.delegate(.messageReceived(message: m, signatureValidated: true, method: .opportunistic)))))
     await store.receive { if case .threadLoaded = $0 { return true }; return false }
     #expect(store.state.threadReactions[hash] == [.init(emoji: "👍", count: 1, includesMe: false)])
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 /// Review Focus 2.
@@ -2485,6 +2508,8 @@ private func sentReaction(_ store: TestStoreOf<AppFeature>) async -> (target: Da
     await store.receive { if case .threadLoaded = $0 { return true }; return false }
     #expect(store.state.threadMessages.map(\.body) == ["late"])
     #expect(store.state.threadReactions[text.hash.hexString] == [.init(emoji: "😮", count: 1, includesMe: false)])
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 @MainActor @Test func closeConversationClearsReactions() async {
@@ -2494,7 +2519,8 @@ private func sentReaction(_ store: TestStoreOf<AppFeature>) async -> (target: Da
     let store = makeStore(db, identity: Identity()) { $0.openPeerHex = peerA }
     await store.send(.reactionSelected(messageHash: hash, emoji: "❤️"))
     _ = await sentReaction(store)
-    await store.receive { if case .threadLoaded = $0 { return true }; return false }
+    // The reload's last action, so nothing of the reaction's effect lands after the close.
+    await store.receive { if case .conversationExpiryLoaded = $0 { return true }; return false }
     await store.send(.closeConversation)
     #expect(store.state.threadReactions.isEmpty)
     #expect(store.state.threadReactionRows.isEmpty)
@@ -3238,6 +3264,8 @@ private func attachReceiveAndFetch(_ m: LXMessage, me: Identity, store attachmen
     // Closing the conversation clears the map.
     await store.send(.closeConversation)
     #expect(store.state.attachmentsByMessageId.isEmpty)
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 /// A reply to a photo quotes the placeholder, not an empty line.
@@ -4014,6 +4042,8 @@ private func expirySendAndFetch(_ db: any DatabaseWriter, draft: String, expiry:
     }
     await store.send(.closeConversation)
     #expect(store.state.openConversationExpiry == nil)
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 /// `reloadThread` carries the conversation's stored timer into state, and only for the open peer.
@@ -4031,6 +4061,8 @@ private func expirySendAndFetch(_ db: any DatabaseWriter, draft: String, expiry:
     await store.send(.closeConversation)
     await store.send(.conversationExpiryLoaded(peerHex: peerA, seconds: 600))
     #expect(store.state.openConversationExpiry == nil)
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 // MARK: - Disappearing messages: receive path (spec 2026-10-05 §3)
@@ -4279,6 +4311,8 @@ private func expiryTimerRow(_ id: Int, _ peer: String, seconds: Int?, expiresAt:
     #expect(rows[2].expiresAt == nil)
     #expect(rows[3].expiresAt == nil)
     #expect(store.state.threadMessages.map(\.expiresAt) == [infoT0.addingTimeInterval(60), infoT0.addingTimeInterval(10), nil])
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 /// `startConversation` is the other way into a thread and stamps too.
@@ -4492,6 +4526,8 @@ private func expiryTimerRow(_ id: Int, _ peer: String, seconds: Int?, expiresAt:
     let row = try #require(try await db.read { try Message.all.fetchAll($0) }.first)
     #expect(row.expirySeconds == 600)
     #expect(row.expiresAt == nil)
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 /// macOS port F2: becoming active again is a view of the open thread's unstamped rows, as
@@ -4760,6 +4796,8 @@ private func expiryFixReceive(_ store: TestStoreOf<AppFeature>, _ m: LXMessage) 
     await store.send(.expirySelected(seconds: 3_600))
     #expect(try await db.read { try Message.all.fetchAll($0) }.isEmpty)
     #expect(try await db.read { try ConversationSetting.all.fetchAll($0) }.isEmpty)
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 /// A14: a change message is only a line, so an attachment riding on it is not stored.
@@ -5044,9 +5082,23 @@ private func groupStore(_ db: any DatabaseWriter, identity: Identity, name: Stri
 }
 
 /// The LXMessages handed to the node after `action`: exactly `count` sendMessage actions are
-/// awaited, then the rest are drained. Never `finish()` here (Global Constraints).
+/// awaited, then the `.conversationsLoaded` that ends the effect which sent them, then the rest
+/// are drained. Never `finish()` here (Global Constraints): the node's send path leaves its own
+/// long-lived retry effects running.
+///
+/// The final receive is what makes state reads after this helper sound. A group change or post
+/// (`groupChange`, `sendGroupPost`) writes, hands its copies over, then reloads the thread
+/// (`groupLoaded`, `threadLoaded`, `conversationExpiryLoaded`) and last the list
+/// (`conversationsLoaded`); a creator's re-issued roster (`groupDispatchEffect`) likewise ends
+/// with the list. `skipReceivedActions` alone only discards what has ALREADY arrived, so a test
+/// reading `threadMessages` or `openGroup` right after the sends raced those reloads.
+/// `final` is that last action when it is not the list reload: a reaction's effect reloads only
+/// the thread, so it ends with `conversationExpiryLoaded`.
 @MainActor
-private func groupSends(_ store: TestStoreOf<AppFeature>, _ action: AppFeature.Action, count: Int) async -> [LXMessage] {
+private func groupSends(_ store: TestStoreOf<AppFeature>, _ action: AppFeature.Action, count: Int,
+                        final: @escaping (AppFeature.Action) -> Bool = {
+                            if case .conversationsLoaded = $0 { return true }; return false
+                        }) async -> [LXMessage] {
     var sent: [LXMessage] = []
     await store.send(action)
     for _ in 0..<count {
@@ -5055,6 +5107,7 @@ private func groupSends(_ store: TestStoreOf<AppFeature>, _ action: AppFeature.A
             return false
         }
     }
+    await store.receive(final)
     await store.skipReceivedActions(strict: false)
     return sent
 }
@@ -5103,6 +5156,8 @@ private func groupSends(_ store: TestStoreOf<AppFeature>, _ action: AppFeature.A
     #expect(store.state.openGroupMembers.isEmpty)
     #expect(store.state.threadMessages.map(\.body) == ["just to me"])
     await store.skipReceivedActions(strict: false)
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 /// Spec §3: a group thread asks for the paths of the members it cannot reach, so Send unlocks
@@ -5120,6 +5175,8 @@ private func groupSends(_ store: TestStoreOf<AppFeature>, _ action: AppFeature.A
     #expect(store.state.node.client.endpoint.transport.pathRequests[Data(hexString: memberD)!] != nil)
     #expect(store.state.node.client.endpoint.transport.pathRequests[Data(hexString: memberC)!] == nil)
     #expect(store.state.anyGroupMemberReachable == true)
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 /// Reactions in a group thread are kept for me and current members only (spec §2).
@@ -5143,6 +5200,8 @@ private func groupSends(_ store: TestStoreOf<AppFeature>, _ action: AppFeature.A
     await store.receive { if case .threadLoaded = $0 { return true }; return false }
     #expect(store.state.threadReactions[postId]?.map(\.emoji) == ["👍", "❤️"])
     await store.skipReceivedActions(strict: false)
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 @MainActor @Test func groupConvCloseResetsGroupState() async throws {
@@ -5154,6 +5213,8 @@ private func groupSends(_ store: TestStoreOf<AppFeature>, _ action: AppFeature.A
     #expect(store.state.openGroup == nil)
     #expect(store.state.openGroupMembers.isEmpty)
     #expect(store.state.deliveriesByMessageId.isEmpty)
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 /// Names: me is "You", an announced member its display name, anyone else a short hex. The
@@ -5286,6 +5347,8 @@ private func groupSends(_ store: TestStoreOf<AppFeature>, _ action: AppFeature.A
     #expect(store.state.conversations.first?.title == "Mutual Aid")
     #expect(store.state.conversations.first?.kind == .group)
     #expect(store.state.threadMessages.map(\.body) == ["You created the group Mutual Aid"])
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 /// The library's record of a peer whose delivery announce was heard, with no stamp cost.
@@ -5514,7 +5577,9 @@ let heardAnnounce = LXMFNode.LearnedPeer(displayName: nil, stampCost: nil, suppo
                        status: MessageStatus.sending, validated: false, messageHash: postId,
                        groupHex: groupHexA, groupPostId: postId)
     try await db.write { try Message.insert { post }.execute($0) }
-    let sent = await groupSends(store, .reactionSelected(messageHash: postId, emoji: "👍"), count: 2)
+    let sent = await groupSends(store, .reactionSelected(messageHash: postId, emoji: "👍"), count: 2) {
+        if case .conversationExpiryLoaded = $0 { return true }; return false
+    }
     #expect(Set(sent.map(\.destinationHash)) == [Data(hexString: memberC)!, Data(hexString: memberD)!])
     for wire in sent {
         #expect(wire.fields.map(\.key) == [0x40, 0xFD])
@@ -5667,11 +5732,17 @@ private func groupPostWire(from sender: Identity, to me: Identity, postId: Data 
                 fields: extra + GroupWire.encodePost(groupId: Data(hexString: groupHexA)!, postId: postId))
 }
 
-/// Delivers `m` to the open group store and drains the effects.
+/// Delivers `m` to the open group store and waits until every effect it started has finished.
+///
+/// Not the first `.conversationsLoaded`: on the receive paths the list reloads first and the
+/// open thread after it (`threadLoaded`, which sets `threadMessages` and, through `groupLoaded`,
+/// `openGroup`), and the last step writes the badge's shared counts (`refreshBadge`), which sends
+/// no action at all. A receive starts no long-lived effect (its path request goes out at once),
+/// so `finish()` is the exact wait.
 @MainActor
 private func groupReceive(_ store: TestStoreOf<AppFeature>, _ m: LXMessage, validated: Bool = true) async {
     await store.send(.node(.client(.delegate(.messageReceived(message: m, signatureValidated: validated, method: .opportunistic)))))
-    await store.receive { if case .conversationsLoaded = $0 { return true }; return false }
+    await store.finish()
     await store.skipReceivedActions(strict: false)
 }
 
@@ -5719,6 +5790,8 @@ private func groupReceive(_ store: TestStoreOf<AppFeature>, _ m: LXMessage, vali
     let rows = try await db.read { try Message.all.fetchAll($0) }
     #expect(rows.map(\.body) == ["sandbags at 6"])
     #expect(try await db.read { try SeenHashRow.all.fetchAll($0) }.count == 2)
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 /// Review Focus 1: a post from someone not on the roster (a removed member, say) is an ordinary
@@ -5802,7 +5875,7 @@ private func groupReceive(_ store: TestStoreOf<AppFeature>, _ m: LXMessage, vali
                                 title: Data(), content: Data(),
                                 fields: ReactionWire.encode(target: groupReceivePid, emoji: "👍") + marker)
     await store.send(.node(.client(.delegate(.messageReceived(message: good, signatureValidated: true, method: .opportunistic)))))
-    await store.receive { if case .threadLoaded = $0 { return true }; return false }
+    await store.finish()
     await store.skipReceivedActions(strict: false)
     #expect(try await db.read { try Reaction.all.fetchAll($0) }
             == [Reaction(messageHash: groupReceivePid.hexString, reactorHex: memberHex, emoji: "👍", sentAt: 1700000001)])
@@ -5810,6 +5883,8 @@ private func groupReceive(_ store: TestStoreOf<AppFeature>, _ m: LXMessage, vali
                                title: Data(), content: Data(),
                                fields: ReactionWire.encode(target: groupReceivePid, emoji: "😂") + marker)
     await store.send(.node(.client(.delegate(.messageReceived(message: bad, signatureValidated: true, method: .opportunistic)))))
+    // A dropped reaction reloads nothing, so no action marks the end of its write: wait for it.
+    await store.finish()
     await store.skipReceivedActions(strict: false)
     #expect(try await db.read { try Reaction.all.fetchAll($0) }.count == 1)
     #expect(try await db.read { try SeenHashRow.all.fetchAll($0) }.count == 2)
@@ -5926,6 +6001,8 @@ private func groupEventBodies(_ db: any DatabaseWriter) async throws -> [String]
     #expect(try await db.read { try Message.all.fetchAll($0) }.isEmpty)
     #expect(try await db.read { try GroupMember.members(of: groupHexA, $0) } == [senderHex, myHex, memberD].sorted())
     #expect(try await db.read { try SeenHashRow.all.fetchAll($0) }.map(\.hashHex) == [m.hash.hexString])
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 /// A roster from anyone but the creator of a known group is the plain message its body is.
@@ -5977,6 +6054,8 @@ private func groupEventBodies(_ db: any DatabaseWriter) async throws -> [String]
     #expect(row.groupHex == nil)
     #expect(row.expirySeconds == 600)
     #expect(row.expiresAt == infoT0.addingTimeInterval(600))
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await store.finish()
 }
 
 /// Review Focus 2: a roster that does not list its own sender does not apply.
@@ -6020,6 +6099,8 @@ private func groupEventBodies(_ db: any DatabaseWriter) async throws -> [String]
     await dissolved.skipReceivedActions(strict: false)
     #expect(try await dissolvedDb.read { try ChatGroup.fetch(groupHexA, $0) }?.state == GroupState.dissolved)
     #expect(try await dissolvedDb.read { try Message.all.fetchAll($0) }.count == 1)
+    // Let the last effect end here (its last step writes the badge's shared counts).
+    await dissolved.finish()
 }
 
 /// Review Focus 5: a roster listing me again after I left brings the group back as `invited`.
@@ -6151,18 +6232,15 @@ private func groupEventBodies(_ db: any DatabaseWriter) async throws -> [String]
     let db = try AppDatabase.makeInMemory()
     let me = Identity()
     let store = await groupStore(db, identity: me, members: [memberC], reachable: [memberC]) { $0.$displayName.withLock { $0 = "Ada" } }
+    // `groupSends` waits for the rename effect's last action (its list reload), so the state
+    // below is the reloaded one.
     let renamed = await groupSends(store, .renameGroup("  Block 4  "), count: 1)
-    // groupSends's drain races the rename effect's later reloadThread/reloadConversations steps
-    // (several await boundaries past the one sendMessage it explicitly waits for); settle fully
-    // before reading state or sending the next action.
-    await store.skipReceivedActions(strict: false)
     #expect(GroupWire.decode(try #require(renamed.first).fields)
             == .roster(groupId: Data(hexString: groupHexA)!, name: "Block 4",
                        members: [memberC, lxmfAddressHex(me)].sorted().map { Data(hexString: $0)! }, revision: 2))
     #expect(try await db.read { try ChatGroup.fetch(groupHexA, $0) }?.name == "Block 4")
     #expect(store.state.openGroup?.name == "Block 4")
     let deleted = await groupSends(store, .deleteGroup, count: 1)
-    await store.skipReceivedActions(strict: false)
     let wire = try #require(deleted.first)
     #expect(wire.content == Data("Ada deleted the group Block 4".utf8))
     #expect(GroupWire.decode(wire.fields) == .roster(groupId: Data(hexString: groupHexA)!, name: "Block 4", members: [], revision: 3))
@@ -7426,10 +7504,14 @@ private func answerUnregister(_ store: TestStoreOf<AppFeature>, hub: Data) async
     #expect(store.state.drafts[peerA]?.text == "half a thought")
     await store.send(.closeConversation)
     #expect(store.state.draft == "")
+    // Every open's effect (mark read, which writes the badge's shared counts; the thread load)
+    // runs to its end before the next step: none is long-lived.
+    await store.finish()
     await store.skipReceivedActions(strict: false)
     #expect(store.state.conversationRows.first { $0.peerHex == peerA }?.preview == "Draft: half a thought")
     await store.send(.openConversation(peerA))
     #expect(store.state.draft == "half a thought")
+    await store.finish()
     await store.skipReceivedActions(strict: false)
 }
 
@@ -7449,6 +7531,7 @@ private func answerUnregister(_ store: TestStoreOf<AppFeature>, hub: Data) async
     await store.send(.closeConversation)
     await store.send(.openConversation(peerB))
     #expect(store.state.draft == "for B")
+    await store.finish()
     await store.skipReceivedActions(strict: false)
 }
 
@@ -7458,6 +7541,7 @@ private func answerUnregister(_ store: TestStoreOf<AppFeature>, hub: Data) async
     let store = makeStore(db, identity: Identity())
     await store.send(.openConversation(peerA))
     await store.send(.binding(.set(\.draft, "keep me")))
+    await store.finish()
     await store.skipReceivedActions(strict: false)
     let relaunched = AppFeature.State(identity: Identity())
     #expect(relaunched.drafts[peerA]?.text == "keep me")
@@ -7487,6 +7571,7 @@ private func answerUnregister(_ store: TestStoreOf<AppFeature>, hub: Data) async
     await store.send(.binding(.set(\.draft, "to the group")))
     #expect(store.state.drafts[groupHex]?.isGroup == true)
     #expect(store.state.conversationRows.isEmpty)
+    await store.finish()
     await store.skipReceivedActions(strict: false)
 }
 
