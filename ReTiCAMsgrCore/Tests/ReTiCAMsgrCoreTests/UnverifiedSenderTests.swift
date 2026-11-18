@@ -87,13 +87,15 @@ private func makeUnverifiedStore(_ db: any DatabaseWriter, identity: Identity, b
                                  clock: TestClock<Duration> = TestClock(),
                                  configure: (inout AppFeature.State) -> Void = { _ in }) -> TestStoreOf<AppFeature> {
     // Registered, as at runtime: the re-check compares each message's destination with this.
-    var initial = AppFeature.State(identity: identity)
+    let memory = TestMemory()
+    var initial = memory.state { AppFeature.State(identity: identity) }
     initial.autoInterfaceAvailable = false   // hermetic: no AutoInterface slot
     initial.node.client.deliveryDestinationHash = LXMessage.deliveryHash(identityHash: identity.hash)
     configure(&initial)
     let store = TestStore(initialState: initial) {
         AppFeature()
     } withDependencies: {
+        memory.apply(to: &$0)
         $0.defaultDatabase = db
         $0.attachmentStore = unverifiedFiles()
         $0.date = .constant(unverifiedT0)
@@ -351,6 +353,13 @@ private func onlyRow(_ db: any DatabaseWriter) async throws -> Message {
     }
     #expect(row.validated == true)
     #expect(try await storedBytes(db, row.id) == nil)
+    // The re-check's last step writes the badge's shared counts and sends no action; wait for
+    // that write too (the verified row now counts), so it does not land after the test ends.
+    let badgeDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+    while store.state.unreadCounts[senderHex] != 1, ContinuousClock.now < badgeDeadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(store.state.unreadCounts[senderHex] == 1)
     await store.skipReceivedActions(strict: false)
 }
 

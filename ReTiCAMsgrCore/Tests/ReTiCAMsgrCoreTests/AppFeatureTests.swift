@@ -19,21 +19,15 @@ private func makeStore(_ db: any DatabaseWriter, identity: Identity,
                        attachmentStore: AttachmentStore? = nil,
                        clock: TestClock<Duration>? = nil,
                        configure: ((inout AppFeature.State) -> Void)? = nil) -> TestStoreOf<AppFeature> {
-    // This test's own process memory (`@Shared(.inMemory)`), for its state and its effects alike.
-    // `refreshBadge` writes the shared unread counts at the end of many effects; with the default,
-    // process-wide storage an effect a test left running wrote into the NEXT test's store, which
-    // recorded it as an unasserted change (seen 2026-11-18: closeConversationClearsReactions failed
-    // on another test's count).
-    let memory = InMemoryStorage()
-    var initial = withDependencies { $0.defaultInMemoryStorage = memory } operation: {
-        AppFeature.State(identity: identity)
-    }
+    // This test's own process memory (see `TestMemory`).
+    let memory = TestMemory()
+    var initial = memory.state { AppFeature.State(identity: identity) }
     initial.autoInterfaceAvailable = false   // hermetic: no AutoInterface slot
     configure?(&initial)
     let store = TestStore(initialState: initial) {
         AppFeature()
     } withDependencies: {
-        $0.defaultInMemoryStorage = memory
+        memory.apply(to: &$0)
         $0.badge = .ignored
         $0.defaultDatabase = db
         $0.attachmentStore = attachmentStore ?? AttachmentStore.testValue
@@ -1370,7 +1364,8 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     let stampCost = 8.0    // low cost — fast generation, well below the 20-round ceiling
 
     // --- Session 1: simulate an announce from peer (writes LearnedPeerRow) ---
-    let store1 = makeStore(db, identity: me)
+    let store1Clock = TestClock()
+    let store1 = makeStore(db, identity: me, clock: store1Clock)
     // Prime the LXMFNode state with the peer's stamp cost by sending the library action first
     // (this does NOT write to the DB — it only updates in-memory state), then fire `pathLearned`
     // so the AppFeature handler reads the entry and writes it to the DB.
@@ -1382,7 +1377,10 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     )
     await store1.send(.node(.client(.rehydrateLearnedPeers([peerDeliveryHash: learnedPeer]))))
     await store1.send(.node(.client(.endpoint(.delegate(.pathLearned(destinationHash: peerDeliveryHash, hops: 1))))))
-    try await Task.sleep(nanoseconds: 50_000_000)
+    // `pathLearned` arms the learned-destination debounce on the clock; let it fire, then wait
+    // for every effect (the `LearnedPeerRow` write among them) to end before reading the row.
+    await store1Clock.advance(by: .seconds(30))
+    await store1.finish()
     await store1.skipReceivedActions(strict: false)
 
     // Clause 1: verify the row was written.
@@ -1411,14 +1409,17 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     // → `.sendOpportunistic` delegate fires.
     await store2.send(.sendTapped)
     var opportunisticPayload: Data?
-    await store2.receive { action in
+    // The stamp is a real proof-of-work search, bounded by its cost (8: a few hundred hashes on
+    // average). It usually ends in milliseconds, but on a loaded machine it outran the default 1 s
+    // (seen 2026-11-18), so the wait is for the work itself, up to 30 s.
+    await store2.receive({ action in
         if case let .node(.client(.router(.delegate(.sendOpportunistic(dest, payload, _))))) = action,
            dest == peerDeliveryHash {
             opportunisticPayload = payload
             return true
         }
         return false
-    }
+    }, timeout: .seconds(30))
     await store2.finish()
     await store2.skipReceivedActions(strict: false)
 

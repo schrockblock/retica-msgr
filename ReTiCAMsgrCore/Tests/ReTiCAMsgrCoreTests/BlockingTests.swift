@@ -20,12 +20,14 @@ let blockT0 = Date(timeIntervalSince1970: 1_700_000_000)
 @MainActor
 func makeBlockStore(_ db: any DatabaseWriter, identity: Identity = Identity(),
                     configure: ((inout AppFeature.State) -> Void)? = nil) -> TestStoreOf<AppFeature> {
-    var initial = AppFeature.State(identity: identity, pushStorage: .temporary())
+    let memory = TestMemory()
+    var initial = memory.state { AppFeature.State(identity: identity, pushStorage: .temporary()) }
     initial.autoInterfaceAvailable = false   // hermetic: no AutoInterface slot
     configure?(&initial)
     let store = TestStore(initialState: initial) {
         AppFeature()
     } withDependencies: {
+        memory.apply(to: &$0)
         $0.badge = .ignored
         $0.defaultDatabase = db
         $0.attachmentStore = AttachmentStore.testValue
