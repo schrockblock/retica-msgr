@@ -1,0 +1,413 @@
+import Testing
+import Foundation
+import CryptoKit
+import ComposableArchitecture
+import ReTiCA
+import ReTiCATransport
+import ReTiCAPushCore
+import ReTiCAMsgrPushService
+@testable import ReTiCAMsgrCore
+
+// The push seam at its edges. Bob's phone is put away (the app backgrounded or killed, its
+// connection to the hub closed); the hub pushes what Alice sends, the notification extension
+// stashes and proves it. Whatever Alice's phone ends up showing, Bob's must agree with it.
+
+@MainActor
+@Suite(.serialized)
+struct AppPushSeamEdgeTests {
+    /// Alice and Bob, both launched, Alice in her chat with Bob.
+    private func twoPhones() async -> (AppWorld, Phone, Phone) {
+        let world = AppWorld()
+        let alice = world.phone("alice")
+        let bob = world.phone("bob")
+        let node = world.propagationNode()
+        let hub = world.hub()
+        await hub.start()
+        await node.start()
+        await alice.launch()
+        await bob.launch()
+        await alice.openChat(with: bob)
+        return (world, alice, bob)
+    }
+
+    /// The hub has pushed something for `phone`.
+    private func waitForPush(for phone: Phone, in world: AppWorld) async {
+        let pushed = await world.run(until: { !world.pushesWaiting(for: phone).isEmpty })
+        #expect(pushed, "the hub pushed nothing for \(phone.name)")
+    }
+
+    /// Let up to `seconds` pass, a second at a time; every push the hub sends for `phone` reaches
+    /// its extension as it is sent. Stops once `done` holds.
+    @discardableResult
+    private func advanceDeliveringPushes(to phone: Phone, in world: AppWorld, upTo seconds: Int,
+                                         until done: () async throws -> Bool) async rethrows -> Bool {
+        for _ in 0...seconds {
+            await phone.deliverWaitingPushes()
+            if try await done() { return true }
+            await world.advance(seconds: 1)
+        }
+        return false
+    }
+
+    // MARK: Task 3, test 5
+
+    /// Bob's phone shows the notification, Alice's message is delivered, and then the app is killed
+    /// before Bob ever opens it. When he opens it, the message is there once.
+    @Test func aPushedMessageSurvivesTheAppBeingKilledBeforeItDrains() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await twoPhones()
+            await bob.background()
+            let hello = try await alice.send("hello bob", to: bob)
+            await waitForPush(for: bob, in: world)
+            await bob.deliverWaitingPushes()
+            try await world.advance(upTo: 30) { try await alice.status(of: hello) == MessageStatus.delivered }
+            #expect(try await alice.status(of: hello) == MessageStatus.delivered)
+            #expect(bob.inboxCount == 1)
+
+            await bob.quit()
+            await bob.relaunch()
+            try await world.advance(upTo: 30) {
+                try await bob.rows(with: alice).count == 1 && bob.inboxCount == 0
+            }
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body) == ["hello bob"])
+            #expect(atBob.first?.status == MessageStatus.received)
+            #expect(bob.inboxCount == 0)
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await alice.status(of: hello) == MessageStatus.delivered)
+            #expect(try await bob.rows(with: alice) == atBob)
+            #expect(bob.inboxCount == 0)
+            await world.shutDown()
+        }
+    }
+
+    // MARK: Task 3, test 6
+
+    /// The notification reaches Bob's phone, but its "received" never gets back to Alice, so her
+    /// phone keeps trying. Bob opens the app: the message comes from the notification, and then
+    /// again from Alice's next try over the open connection. Bob sees it once, and Alice's phone
+    /// ends up showing it delivered.
+    @Test func aPushedMessageThatAlsoArrivesOverTheSocketIsShownOnce() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await twoPhones()
+            await bob.background()
+            let hello = try await alice.send("hello twice", to: bob)
+            await waitForPush(for: bob, in: world)
+            await bob.deliverPush(world.pushesWaiting(for: bob), proofsLost: true)
+            #expect(bob.inboxCount == 1)
+            #expect(try await alice.status(of: hello) == MessageStatus.sending)
+
+            await bob.foreground()
+            try await world.run(until: { try await bob.rows(with: alice).count == 1 && bob.inboxCount == 0 })
+            #expect(try await bob.rows(with: alice).count == 1, "the pushed copy was not shown")
+            #expect(bob.inboxCount == 0)
+            let carriedAfterDrain = world.dataPacketsCarried(to: bob).count
+
+            try await world.advance(upTo: 60) { try await alice.status(of: hello) == MessageStatus.delivered }
+            #expect(try await alice.status(of: hello) == MessageStatus.delivered)
+            // Both copies really reached Bob's app: after the inbox copy was shown, Alice's retry of
+            // the same message came over the socket.
+            let ring = bob.savedRatchetRing
+            let later = world.dataPacketsCarried(to: bob).dropFirst(carriedAfterDrain)
+            let retried = later.contains {
+                PushSender.openMessage($0, identity: bob.identity, deliveryHash: bob.address, ratchets: ring)?
+                    .hash.hexString == hello
+            }
+            #expect(retried, "no second copy of the message reached bob over the socket")
+
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body) == ["hello twice"])
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await alice.status(of: hello) == MessageStatus.delivered)
+            #expect(try await bob.rows(with: alice) == atBob)
+            await world.shutDown()
+        }
+    }
+
+    // MARK: Task 3, test 7
+
+    /// A push carries a message encrypted to a key Bob's phone never had. Opening the app shows
+    /// nothing, does not crash, and the inbox is cleared.
+    @Test func aPushTheAppCannotOpenIsDroppedFromTheInboxAndShowsNothing() async throws {
+        try await withMainSerialExecutor { () async throws in
+            let (world, alice, bob) = await twoPhones()
+            await bob.background()
+            let stranger = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let raw = packet(from: alice, to: bob, text: "to a key bob never had", ratchet: stranger)
+            await bob.deliverPush([raw])
+            #expect(bob.inboxCount == 1)
+
+            await bob.foreground()
+            await world.advance(upTo: 30) { bob.inboxCount == 0 }
+            #expect(bob.inboxCount == 0)
+            #expect(try await bob.rows(with: alice).isEmpty)
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(bob.inboxCount == 0)
+            #expect(try await bob.rows(with: alice).isEmpty)
+            await world.shutDown()
+        }
+    }
+
+    /// A HEADER_1 DATA packet with an opportunistic LXMF message from `sender` to `recipient`,
+    /// encrypted to `ratchet` (a public key), as `PushAppTests` builds one.
+    private func packet(from sender: Phone, to recipient: Phone, text: String, ratchet: Data) -> Data {
+        let message = LXMessage.create(source: sender.identity, destinationHash: recipient.address,
+                                       timestamp: AppWorld.base.timeIntervalSince1970, title: Data(),
+                                       content: Data(text.utf8))
+        let key = Identity(publicKey: recipient.identity.publicKey)!
+        let packet = Packet(headerType: .header1, packetType: .data, transportType: .broadcast,
+                            destinationType: .single, context: .none, contextFlag: false, hops: 0,
+                            destinationHash: recipient.address, transportId: nil,
+                            payload: key.encrypt(Data(message.packed.dropFirst(16)), ratchet: ratchet))
+        return try! packet.packed()
+    }
+
+    // MARK: Task 3, test 8
+
+    /// Alice writes ten messages while Bob's phone is in his pocket; each notification arrives as
+    /// it is sent. All ten show delivered on Alice's phone, and when Bob opens the app he has those
+    /// ten, once each, in the order she wrote them.
+    @Test func everyDeliveredMessageHasARowOnTheRecipient() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await twoPhones()
+            await bob.background()
+            let bodies = (1...10).map { "message \($0)" }
+            var hashes: [String] = []
+            for body in bodies {
+                let hash = try await alice.send(body, to: bob)
+                hashes.append(hash)
+                await waitForPush(for: bob, in: world)
+                try await advanceDeliveringPushes(to: bob, in: world, upTo: 30) {
+                    try await alice.status(of: hash) == MessageStatus.delivered
+                }
+                await world.advance(seconds: 1)
+            }
+            for (body, hash) in zip(bodies, hashes) {
+                #expect(try await alice.status(of: hash) == MessageStatus.delivered, "\(body) is not delivered")
+            }
+
+            await bob.foreground()
+            try await world.advance(upTo: 30) {
+                try await bob.rows(with: alice).count >= 10 && bob.inboxCount == 0
+            }
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body) == bodies)
+            #expect(bob.inboxCount == 0)
+
+            await world.advance(seconds: 90, step: 10)
+            for hash in hashes { #expect(try await alice.status(of: hash) == MessageStatus.delivered) }
+            #expect(try await bob.rows(with: alice).map(\.body) == atBob.map(\.body))
+            await world.shutDown()
+        }
+    }
+
+    // MARK: G1
+
+    /// Bob restores his phone from a backup that did not keep the app's message keys: same
+    /// identity, but the key Alice's phone holds for him is gone. Alice, who was out of range while
+    /// that happened, writes to the old key. Bob's phone gets the notification. Alice's phone must
+    /// not show "delivered" for a message Bob's phone can never show.
+    @Test func aMessageTheRecipientCanNeverOpenIsNotReportedDelivered() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await twoPhones()
+            let heard = try #require(alice.knownRatchet(of: bob), "alice holds no ratchet of bob's")
+
+            alice.loseSocket()
+            await bob.quit()
+            bob.loseRatchetRing()
+            await bob.relaunch()
+            let ring = bob.savedRatchetRing
+            #expect(!ring.isEmpty)
+            #expect(!ring.contains { Identity.ratchetPublicKey(privateKey: $0) == heard },
+                    "bob's new ring still holds the key alice has")
+            await bob.background()
+            alice.restoreSocket()
+            #expect(alice.knownRatchet(of: bob) == heard, "alice learned bob's new key")
+
+            let hello = try await alice.send("can you read this", to: bob)
+            await waitForPush(for: bob, in: world)
+            for raw in world.pushesWaiting(for: bob) {
+                let opened = PushSender.openMessage(raw, identity: bob.identity, deliveryHash: bob.address,
+                                                    ratchets: ring)
+                #expect(opened == nil, "the pushed packet opens with a key bob still has")
+            }
+            await bob.deliverWaitingPushes()
+            try await world.advance(upTo: 30) { try await alice.status(of: hello) == MessageStatus.delivered }
+
+            await bob.foreground()
+            await world.advance(upTo: 30) { bob.inboxCount == 0 }
+            let aliceSees = try await alice.status(of: hello)
+            let bobHas = try await bob.rows(with: alice)
+            withKnownIssue("the extension proves a pushed packet it cannot decrypt, so the sender sees delivered for a message the recipient can never show") {
+                #expect(!(aliceSees == MessageStatus.delivered && bobHas.isEmpty),
+                        "alice's row is \(aliceSees ?? "nil") and bob has \(bobHas.count) rows")
+            }
+            #expect(bob.inboxCount == 0)
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await alice.status(of: hello) == aliceSees)
+            #expect(try await bob.rows(with: alice) == bobHas)
+            #expect(bob.inboxCount == 0)
+            await world.shutDown()
+        }
+    }
+
+    // MARK: G3
+
+    /// Bob has blocked Alice. His app is killed; Alice writes. The notification is suppressed, and
+    /// when Bob opens the app, nothing from Alice is there.
+    @Test func aBlockedSendersPushShowsNothingAfterRelaunch() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await twoPhones()
+            let aliceHex = alice.address.hexString
+            await bob.store.send(.blockPeer(aliceHex))
+            let saved = await world.run(until: { bob.pushStorage.blockedSenders.load().contains(aliceHex) })
+            #expect(saved, "bob's block never reached the extension's block list")
+            await bob.quit()
+
+            let hello = try await alice.send("let me in", to: bob)
+            await waitForPush(for: bob, in: world)
+            let outcomes = await bob.deliverWaitingPushes()
+            #expect(!outcomes.isEmpty)
+            #expect(outcomes.allSatisfy { $0.verdict == .suppress }, "the notification of a blocked sender shows")
+            #expect(outcomes.allSatisfy { $0.sender == nil })
+            // The extension proves what it stashed whatever the verdict (PushServiceHandler.swift:221-225),
+            // so Alice's phone shows delivered: she is not told she is blocked.
+            try await world.advance(upTo: 30) { try await alice.status(of: hello) == MessageStatus.delivered }
+            #expect(try await alice.status(of: hello) == MessageStatus.delivered)
+            #expect(bob.inboxCount >= 1)
+
+            await bob.relaunch()
+            await world.advance(upTo: 30) { bob.inboxCount == 0 }
+            #expect(try await bob.rows(with: alice).isEmpty)
+            #expect(bob.inboxCount == 0)
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await bob.rows(with: alice).isEmpty)
+            #expect(bob.inboxCount == 0)
+            await world.shutDown()
+        }
+    }
+
+    // MARK: G4
+
+    enum LongPayload: String, CaseIterable, CustomTestStringConvertible {
+        case longText, photo
+        var testDescription: String { rawValue }
+    }
+
+    /// Alice sends a long message, or a photo, while Bob's phone is in his pocket. That cannot go
+    /// in one packet: her phone tries to open a link, and what the hub pushes is the link request,
+    /// not the message. Her phone hands the message to the propagation node instead. When Bob
+    /// opens the app it fetches it from the node: one message, and for a photo one picture.
+    @Test(arguments: LongPayload.allCases)
+    func aLongMessageOrPhotoToABackgroundedPhoneArrivesOnceFromTheNode(payload: LongPayload) async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await twoPhones()
+            await bob.background()
+            let text: String
+            switch payload {
+            case .longText:
+                text = String(repeating: "All the way down the long road. ", count: 59)
+            case .photo:
+                text = "a photo for you"
+                await alice.attach(TestImages.jpeg(width: 64, height: 48), kind: AttachmentKind.image)
+            }
+
+            var pushedTypes: [PacketType] = []
+            let hello = try await alice.send(text, to: bob)
+            try await advanceDeliveringPushesRecording(to: bob, in: world, upTo: 600, types: &pushedTypes) {
+                try await alice.status(of: hello) == MessageStatus.propagated
+            }
+            #expect(try await alice.status(of: hello) == MessageStatus.propagated)
+            #expect(!pushedTypes.isEmpty, "the hub pushed nothing for bob")
+            #expect(pushedTypes.allSatisfy { $0 == .linkRequest }, "pushed: \(pushedTypes)")
+            #expect(try await bob.rows(with: alice).isEmpty, "a row appeared from a pushed link request")
+
+            await bob.foreground()
+            try await world.advance(upTo: 120) { try await bob.rows(with: alice).count >= 1 }
+            let atBob = try await bob.rows(with: alice)
+            withKnownIssue("after the pushed link requests are injected, bob's TCP writer wedges (isWriting stays true) and his app sends nothing, so it never fetches the message from the node") {
+                #expect(atBob.map(\.body) == [text])
+            }
+            if payload == .photo {
+                let paths = try await bob.attachmentPaths(of: atBob)
+                withKnownIssue("no message row, so no attachment row (same wedged writer)") {
+                    #expect(paths.count == 1)
+                }
+                if let path = paths.first {
+                    #expect(!path.isEmpty && bob.attachmentStore.exists(path), "the photo's file is missing")
+                }
+            }
+            withKnownIssue("a pushed LINKREQUEST's inbox entry is never removed: Transport reports neither .received nor .undecryptable for it") {
+                #expect(bob.inboxCount == 0)
+            }
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await bob.rows(with: alice) == atBob)
+            // Stored for pickup, or delivered once Bob's phone has it: never back to sending or failed.
+            let finalStatus = try await alice.status(of: hello)
+            #expect(finalStatus == MessageStatus.propagated || finalStatus == MessageStatus.delivered,
+                    "alice's row ended \(finalStatus ?? "nil")")
+            await world.shutDown()
+        }
+    }
+
+    /// As `advanceDeliveringPushes`, also noting the type of every packet pushed.
+    @discardableResult
+    private func advanceDeliveringPushesRecording(to phone: Phone, in world: AppWorld, upTo seconds: Int,
+                                                  types: inout [PacketType],
+                                                  until done: () async throws -> Bool) async rethrows -> Bool {
+        for _ in 0...seconds {
+            let waiting = world.pushesWaiting(for: phone)
+            types += waiting.compactMap { Packet(raw: $0)?.packetType }
+            await phone.deliverWaitingPushes()
+            if try await done() { return true }
+            await world.advance(seconds: 1)
+        }
+        return false
+    }
+
+    // MARK: G7
+
+    /// The notification reaches Bob's phone late: Alice's phone had already given up on its first
+    /// try and sent the message again. The extension proves both tries; Alice's phone takes the
+    /// proof of the try it is still waiting on. Bob sees the message once.
+    @Test func aPushThatArrivesAfterTheSendersReceiptExpiredLeavesNoDuplicateAndNoStuckRow() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await twoPhones()
+            await bob.background()
+            let hello = try await alice.send("better late", to: bob)
+            await waitForPush(for: bob, in: world)
+            // A single-packet receipt lives 6 s plus 6 s per hop (two hops here: 18 s at most).
+            // Alice retries every 10 s, so 19 s on her first try's receipt is gone and her second
+            // try's (sent at 10 s) is not.
+            await world.advance(seconds: 19)
+            #expect(try await alice.status(of: hello) == MessageStatus.sending)
+            let waiting = world.pushesWaiting(for: bob)
+            #expect(waiting.count >= 2, "alice did not try again before the push arrived (\(waiting.count) pushed)")
+
+            await bob.deliverWaitingPushes()
+            try await advanceDeliveringPushes(to: bob, in: world, upTo: 120) {
+                try await alice.status(of: hello) != MessageStatus.sending
+            }
+            // Delivered: the proof of her second try reached her while she still held its receipt.
+            #expect(try await alice.status(of: hello) == MessageStatus.delivered)
+
+            await bob.foreground()
+            try await world.advance(upTo: 30) {
+                try await bob.rows(with: alice).count >= 1 && bob.inboxCount == 0
+            }
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body) == ["better late"])
+            #expect(bob.inboxCount == 0)
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await alice.status(of: hello) == MessageStatus.delivered)
+            #expect(try await bob.rows(with: alice) == atBob)
+            await world.shutDown()
+        }
+    }
+}

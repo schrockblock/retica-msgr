@@ -208,6 +208,8 @@ final class AppWorld {
     private let draws = LockIsolated<UInt64>(0)
     /// Raw packets the hub pushed for each phone (by name) and no push has carried yet, oldest first.
     private var pushes: [String: [Data]] = [:]
+    /// DATA packets for each phone's delivery destination carried to it over its open socket.
+    private var socketArrivals: [String: [Data]] = [:]
     /// The propagation node's identity, fixed when the world is made, so a phone made before the
     /// node can already be pointed at it.
     let propagationNodeIdentity = Identity()
@@ -334,9 +336,11 @@ final class AppWorld {
                     moved = true
                     guard sender.reachable, !socket.down.value else { continue }
                     recordPush(frame, writtenTo: socket)
-                    for destination in destinations(of: socket, from: sender) {
+                    let reached = destinations(of: socket, from: sender)
+                    for destination in reached {
                         destination.input.yield(.data(frame))
                     }
+                    if !reached.isEmpty { recordSocketArrival(frame, writtenTo: socket) }
                     await Task.megaYield()
                 }
             }
@@ -366,6 +370,25 @@ final class AppWorld {
             pushes[client, default: []].append(raw)
         }
     }
+
+    /// A frame the hub wrote reached the phone's open socket: remember each DATA packet in it for
+    /// the phone's delivery destination.
+    private func recordSocketArrival(_ frame: Data, writtenTo socket: WorldSocket) {
+        guard case let .downlink(client) = socket.role,
+              let phone = phones.first(where: { $0.name == client })
+        else { return }
+        var deframer = HDLCDeframer()
+        for raw in deframer.ingest(frame) {
+            guard let packet = Packet(raw: raw), packet.packetType == .data,
+                  packet.destinationHash == phone.address
+            else { continue }
+            socketArrivals[client, default: []].append(raw)
+        }
+    }
+
+    /// DATA packets for `phone`'s delivery destination that reached its app over the open socket
+    /// to the hub (not by push), oldest first.
+    func dataPacketsCarried(to phone: Phone) -> [Data] { socketArrivals[phone.name] ?? [] }
 
     /// DATA and LINKREQUEST packets the hub wrote for `phone`'s delivery destination while its
     /// socket was closed, oldest first, that no `deliverPush` has carried yet.
@@ -844,8 +867,11 @@ final class Phone {
     ///  - left out of `NotificationService`: the banner (`PushBanner.content`, the sender's name and
     ///    picture), the extension's badge count in the app-group defaults, and the 30 s
     ///    `serviceExtensionTimeWillExpire` path. The handler's own 20 s deadline is real time.
+    ///
+    /// `proofsLost`: the extension's connection to the hub fails (a fault), so none of its proofs
+    /// arrive; the packets are still stashed.
     @discardableResult
-    func deliverPush(_ packets: [Data]) async -> PushOutcome {
+    func deliverPush(_ packets: [Data], proofsLost: Bool = false) async -> PushOutcome {
         #expect(!packets.isEmpty && packets.count <= PushPayload.maxPackets,
                 "a push carries 1 to \(PushPayload.maxPackets) packets, not \(packets.count)")
         world.pushed(packets, to: self)
@@ -853,7 +879,7 @@ final class Phone {
         let settings = storage.settings.load()
         let identity = identity
         let downlink = world.hubDownlink(for: self)
-        let carried = world.hubIsOnline && port.plugged
+        let carried = world.hubIsOnline && port.plugged && !proofsLost
         let dialed = LockIsolated<[String]>([])
         let handler = PushServiceHandler(
             inbox: storage.inbox,
@@ -905,6 +931,25 @@ final class Phone {
             let rotated = await world.run(until: { self.savedRatchetRing.first != before })
             #expect(rotated, "\(name)'s announce did not move the app to a new ratchet")
         }
+    }
+
+    /// The phone is restored from a backup that did not carry the app's ratchet Keychain item:
+    /// same identity, no saved ring. The app must not be running; its next launch starts a new ring.
+    func loseRatchetRing() {
+        precondition(running == nil, "quit \(name)'s app first")
+        keychain.set(nil, at: OwnRatchetStore.location(destinationHash: address))
+    }
+
+    /// The person picks a photo or file for the open chat (what the attachment picker sends) and
+    /// waits for it to be ready to send.
+    func attach(_ data: Data, kind: String, name: String = "") async {
+        guard let peer = store.state.openPeerHex else {
+            Issue.record("\(name) has no chat open to attach to")
+            return
+        }
+        await store.send(.attachmentPicked(PickedItem(kind: kind, name: name, data: data, peerHex: peer)))
+        let ready = await world.advance(upTo: 10) { self.store.state.pendingAttachment != nil }
+        #expect(ready, "\(self.name)'s attachment never became ready to send")
     }
 
     /// The ratchet public key this phone's app holds for `other`'s delivery destination, from
@@ -978,6 +1023,15 @@ final class Phone {
         let hex = other.address.hexString
         return try await database.read { db in
             try Message.where { $0.peerHex.eq(hex) }.order(by: \.timestamp).fetchAll(db)
+        }
+    }
+
+    /// The attachments of these message rows, as the chat shows them under each bubble: each
+    /// one's file path relative to the attachment store ("" when its bytes were never written).
+    func attachmentPaths(of rows: [Message]) async throws -> [String] {
+        let ids = rows.map(\.id)
+        return try await database.read { db in
+            try Attachment.where { $0.messageId.in(ids) }.fetchAll(db).map(\.path)
         }
     }
 
