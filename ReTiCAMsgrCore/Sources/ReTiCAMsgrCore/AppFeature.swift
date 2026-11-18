@@ -1004,12 +1004,19 @@ public struct AppFeature {
     /// Xcode is development-signed, so going by `#if DEBUG` alone registered a sandbox token as
     /// production and APNs rejected it with BadDeviceToken.
     public static var defaultPushEnvironment: PushEnvironment {
-        if let granted = PushEnvironment.fromProvisioningProfile() { return granted }
         #if DEBUG
-        return .sandbox
+        let isDebugBuild = true
         #else
-        return .production
+        let isDebugBuild = false
         #endif
+        return pushEnvironment(profile: PushEnvironment.fromProvisioningProfile(), isDebugBuild: isDebugBuild)
+    }
+
+    /// `defaultPushEnvironment`'s choice: the profile's `aps-environment` when there is one, else
+    /// sandbox for a Debug build and production otherwise.
+    public static func pushEnvironment(profile: PushEnvironment?, isDebugBuild: Bool) -> PushEnvironment {
+        if let profile { return profile }
+        return isDebugBuild ? .sandbox : .production
     }
 
     /// Where pushed packets are injected when the push node has no slot.
