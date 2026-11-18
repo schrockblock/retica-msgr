@@ -32,8 +32,10 @@ import ReTiCAMsgrPushService
 // The hub's "propagated" push (modelled). The real push hub watches its propagation node's
 // message store and, for every message stored for a registered destination, sends an alert push
 // marked `"kind": "propagated"` with no packets (and `content-available`, `mutable-content`),
-// whether or not the phone is connected (pods' rns-push `store_watch.py`, `interface.py:396-399`,
-// `dispatcher.py` `build_propagated_payload` / `_push_propagated`). Here: after every pass of the
+// whether or not the phone is connected (/Users/ell/development/python/rns-push/rns_push/:
+// `store_watch.py`, `interface.py:396-399`, `dispatcher.py` `build_propagated_payload` /
+// `_push_propagated`). The store watcher is optional hub configuration (`propagation_store`);
+// the world's hub is modelled with it on. Here: after every pass of the
 // network, the world compares the transient ids the propagation node holds for each phone made
 // with `pushRegistered` (`pn.store.entries(forDestination:)`) with those it has already seen, and
 // for each new one hands the phone the push (`Phone.receivePropagatedPush`), outside any reducer.
@@ -47,9 +49,17 @@ import ReTiCAMsgrPushService
 //    `didReceiveRemoteNotification` sends `.pushWake` only, which does not sync while the
 //    interface is up. A frontmost Mac app behaves like an active iPhone; not modelled separately.
 //  - App not running (`quit()`): the banner shows, nothing runs (the extension has no packets).
+//    This holds only for a user's force-quit, which is all `quit()` models: an app iOS itself
+//    terminated is relaunched in the background for a `content-available` push (`pushWake` →
+//    build → launch → connect → sync); not modelled.
+// Push registration gates BOTH kinds of push, as one registry does on the real hub: a phone made
+// with `pushRegistered: false` gets neither the packet pushes of the dormant-interface rule
+// (`recordPush`, `pushesWaiting`) nor "propagated" pushes.
 // Not modelled: the watcher's 3 s poll and APNs latency (the push is immediate), the dispatcher's
-// rate limit and batching, and the registration handshake (no phone ever registers with the
-// world's hub; `pushRegistered` stands for "registered").
+// rate limit and batching, the registration handshake (no phone ever registers with the world's
+// hub; `pushRegistered` stands for "registered"), and the real background wake's limits: it holds
+// the process about 20 s (`AppRuntime` `wakeHold`) and iOS throttles wakes, while here the sync
+// runs at once and the store is never suspended.
 //
 // What this does NOT model:
 //  - A "backgrounded" phone's store keeps running its timers on the shared clock; a suspended iOS
@@ -282,9 +292,10 @@ final class AppWorld {
     /// has none. `ratchets`: the app keeps its own ratchet ring in its Keychain, as the iOS app does;
     /// false, the ring cannot be read and ratchets stay off for the run.
     /// `platform`: an iPhone, or a Mac app running but not frontmost (it differs only in what a
-    /// "propagated" push makes it do; see the top of this file). `pushRegistered`: the hub sends
-    /// this phone "propagated" pushes, as it does for every phone registered with it (the default,
-    /// as in production); false, it sends none.
+    /// "propagated" push makes it do; see the top of this file). `pushRegistered`: the phone is
+    /// registered with the hub (the default, as in production), so the hub pushes it the packets
+    /// it writes while the phone's socket is closed and a "propagated" push for each message the
+    /// node stores for it; false, the hub pushes it nothing at all.
     func phone(_ name: String, usesPropagationNode: Bool = true, ratchets: Bool = true,
                platform: Phone.Platform = .iOS, pushRegistered: Bool = true) -> Phone {
         precondition(hubs.isEmpty, "make every phone before the hub: the hub gets a connection per client")
@@ -420,10 +431,11 @@ final class AppWorld {
     /// merely out of range (`loseSocket`, socket still open) gets no push: the hub still believes
     /// the socket is live and writes into it, and the frame is lost. A socket the phone closes
     /// while out of range is push-waiting: once the socket is gone the hub cannot tell a dormant
-    /// client from an unreachable one.
+    /// client from an unreachable one. A phone without a push registration gets nothing pushed.
     private func recordPush(_ frame: Data, writtenTo socket: WorldSocket) {
         guard case let .downlink(client) = socket.role,
               let phone = phones.first(where: { $0.name == client }),
+              phone.pushRegistered,
               phone.port.uplink?.down.value == true
         else { return }
         var deframer = HDLCDeframer()
@@ -985,9 +997,6 @@ final class Phone {
     /// refused) and not yet dialed again.
     var hubSocketIsClosed: Bool { port.uplink?.down.value ?? true }
 
-    /// Frames the app has written to its connection to the hub so far, carried or not.
-    var framesWritten: Int { port.uplink?.out.value.count ?? 0 }
-
     // MARK: The hub's "propagated" push
 
     /// What kind of device the app runs on, as far as a "propagated" push is concerned.
@@ -1000,7 +1009,7 @@ final class Phone {
 
     /// Set by `AppWorld.phone`.
     fileprivate(set) var platform: Platform = .iOS
-    /// Whether the hub sends this phone "propagated" pushes. Set by `AppWorld.phone`.
+    /// Whether the phone is registered with the hub for pushes, both kinds. Set by `AppWorld.phone`.
     fileprivate(set) var pushRegistered = true
     /// "Propagated" pushes the hub has sent this phone, whether or not its app was running.
     private(set) var propagatedPushesReceived = 0

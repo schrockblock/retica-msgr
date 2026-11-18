@@ -15,13 +15,12 @@ import ReTiCAMsgrPushService
 @MainActor
 @Suite(.serialized)
 struct AppPushSeamEdgeTests {
-    /// Alice and Bob, both launched, Alice in her chat with Bob. `bobGetsPropagatedPushes`: the hub
-    /// sends Bob "propagated" pushes (see AppWorld); false where a scenario needs Bob's app to
-    /// fetch from the node only when he opens it.
-    private func twoPhones(bobGetsPropagatedPushes: Bool = true) async -> (AppWorld, Phone, Phone) {
+    /// Alice and Bob, both launched, Alice in her chat with Bob. `bobRegistered`: Bob's phone is
+    /// registered with the hub for pushes (see AppWorld), as in production.
+    private func twoPhones(bobRegistered: Bool = true) async -> (AppWorld, Phone, Phone) {
         let world = AppWorld()
         let alice = world.phone("alice")
-        let bob = world.phone("bob", pushRegistered: bobGetsPropagatedPushes)
+        let bob = world.phone("bob", pushRegistered: bobRegistered)
         let node = world.propagationNode()
         let hub = world.hub()
         await hub.start()
@@ -389,18 +388,26 @@ struct AppPushSeamEdgeTests {
         var testDescription: String { rawValue }
     }
 
+    enum Registration: String, CaseIterable, CustomTestStringConvertible {
+        case registered, unregistered
+        var testDescription: String { rawValue }
+    }
+
     /// Alice sends a long message, or a photo, while Bob's phone is in his pocket. That cannot go
     /// in one packet: her phone tries to open a link, and what the hub pushes is the link request,
-    /// not the message. Her phone hands the message to the propagation node instead. When Bob
-    /// opens the app it fetches it from the node: one message, and for a photo one picture.
+    /// not the message. Her phone hands the message to the propagation node instead. Bob ends
+    /// with it exactly once, fetched from the node: one message, and for a photo one picture.
     ///
-    /// The hub sends Bob no "propagated" push here: with one, iOS would wake his backgrounded app,
-    /// which redials and so fetches the message before he opens it, and the check that the pushed
-    /// link request made no row could no longer tell the two apart.
-    @Test(arguments: LongPayload.allCases)
-    func aLongMessageOrPhotoToABackgroundedPhoneArrivesOnceFromTheNode(payload: LongPayload) async throws {
+    /// Registered with the hub (production): the node's storing it sends Bob a "propagated" push,
+    /// whose background wake redials and fetches it, so it may arrive before he opens the app;
+    /// either way every row he has came from the node (a row made from the pushed link request
+    /// would not). Not registered: the hub pushes him nothing, and his app fetches it when he
+    /// opens it.
+    @Test(arguments: LongPayload.allCases, Registration.allCases)
+    func aLongMessageOrPhotoToABackgroundedPhoneArrivesOnceFromTheNode(payload: LongPayload,
+                                                                    registration: Registration) async throws {
         try await withMainSerialExecutor {
-            let (world, alice, bob) = await twoPhones(bobGetsPropagatedPushes: false)
+            let (world, alice, bob) = await twoPhones(bobRegistered: registration == .registered)
             await bob.background()
             let text: String
             switch payload {
@@ -417,9 +424,16 @@ struct AppPushSeamEdgeTests {
                 try await alice.status(of: hello) == MessageStatus.propagated
             }
             #expect(try await alice.status(of: hello) == MessageStatus.propagated)
-            #expect(!pushedTypes.isEmpty, "the hub pushed nothing for bob")
-            #expect(pushedTypes.allSatisfy { $0 == .linkRequest }, "pushed: \(pushedTypes)")
-            #expect(try await bob.rows(with: alice).isEmpty, "a row appeared from a pushed link request")
+            switch registration {
+            case .registered:
+                #expect(!pushedTypes.isEmpty, "the hub pushed nothing for bob")
+                #expect(pushedTypes.allSatisfy { $0 == .linkRequest }, "pushed: \(pushedTypes)")
+            case .unregistered:
+                #expect(pushedTypes.isEmpty, "the hub pushed to a phone with no registration: \(pushedTypes)")
+            }
+            let beforeForeground = try await bob.rows(with: alice)
+            #expect(beforeForeground.allSatisfy { $0.arrivalMethod == ArrivalMethod.propagated },
+                    "a row came from something other than the node: \(beforeForeground.map(\.arrivalMethod))")
 
             await bob.foreground()
             try await world.advance(upTo: 120) { try await bob.rows(with: alice).count >= 1 }
