@@ -369,15 +369,10 @@ struct AppMessagingScenarioTests {
             #expect(atCarol.count == 1)
             // Verified by now: what follows is about where the post is filed, not its signature.
             #expect(atCarol.first?.validated == true)
-            switch away {
-            case .offAfterJoining:
-                #expect(atCarol.first?.groupHex == groupHex)
-            case .neverOnlineYet:
-                #expect(try await carol.group(groupHex) == nil, "Carol's app now knows the group")
-                withKnownIssue("a post from a sender the member had never heard arrives unverified, so it is shown as a one-to-one message, not in the group, and stays there once verified") {
-                    #expect(atCarol.first?.groupHex == groupHex)
-                }
-            }
+            // `.neverOnlineYet`: the invitation and the post came from a sender Carol's app had
+            // never heard, so both arrived unverified; once verified, both took effect.
+            #expect(try await carol.group(groupHex) != nil, "Carol's app never got the group")
+            #expect(atCarol.first?.groupHex == groupHex)
 
             let copies = try await alice.groupDeliveries(of: post.id)
             #expect(Set(copies.map(\.memberHex)) == [bob.address.hexString, carolHex])
@@ -396,6 +391,133 @@ struct AppMessagingScenarioTests {
             #expect(try await bob.rows(withBody: text) == atBob)
             #expect(try await carol.rows(withBody: text) == atCarol)
             #expect(try await alice.groupDeliveries(of: post.id) == copies)
+
+            await world.shutDown()
+        }
+    }
+
+    // MARK: A group from a sender not yet heard
+
+    /// What happened to Carol's app between the messages arriving and Alice being verified.
+    enum UntilVerified: String, CaseIterable, Sendable {
+        /// It kept running.
+        case keptRunning
+        /// It was quit and opened again (a cold start over the same database).
+        case relaunched
+    }
+
+    /// Carol's phone is on. Alice's app launches after it, and the announce it makes at launch is
+    /// lost on the way to the hub, so neither the hub nor Carol's app knows Alice: Carol cannot
+    /// check her signatures. Alice makes a group "Dinner" with Carol typed in by address, posts in
+    /// it, and writes Carol a one-to-one message. All three reach Carol unverified, within the
+    /// first minute after Alice's app connected (her announce probe repairs the lost announce
+    /// about 90 s after it, see "Stepping virtual time"). Carol's app shows the three as
+    /// unverified one-to-one rows and has no group.
+    private func aGroupFromASenderNotYetHeard() async throws
+        -> (world: AppWorld, hub: Hub, alice: Phone, carol: Phone, groupHex: String, post: String, direct: String) {
+        let world = AppWorld()
+        let alice = world.phone("alice", usesPropagationNode: false)
+        let carol = world.phone("carol", usesPropagationNode: false)
+        let hub = world.hub()
+        await hub.start()
+        await carol.launch()
+        world.loseNextAnnounce(from: alice)
+        await alice.launch()
+        let connectedAt = world.elapsed
+        #expect(!hub.knowsPath(to: alice), "the hub heard Alice's launch announce after all")
+        #expect(world.framesLost(from: alice).count == 1)
+
+        let groupHex = await alice.createGroup(named: "Dinner", fromAnnounces: [], byAddress: [carol])
+        try await world.advance(upTo: 30) { try await !carol.rows(with: alice).isEmpty }
+        // People do not type in the same millisecond: rows are ordered by their times.
+        await world.advance(seconds: 2)
+        let post = "dinner at eight?"
+        _ = try #require(try await alice.post(post))
+        try await world.advance(upTo: 30) { try await !carol.rows(withBody: post).isEmpty }
+        await world.advance(seconds: 2)
+        await alice.openChat(with: carol)
+        let direct = "just us: bring the salad?"
+        try await alice.send(direct, to: carol)
+        try await world.advance(upTo: 30) { try await !carol.rows(withBody: direct).isEmpty }
+
+        // Before Alice is verified: nothing of the group takes effect on Carol's phone.
+        #expect(world.elapsed - connectedAt < .seconds(75), "Alice's announce probe may already have run")
+        #expect(!hub.knowsPath(to: alice))
+        #expect(carol.store.state.node.client.endpoint.learned[alice.address] == nil)
+        let atCarol = try await carol.rows(with: alice)
+        #expect(atCarol.count == 3, "Carol has \(atCarol.map(\.body))")
+        #expect(atCarol.allSatisfy { !$0.validated && $0.groupHex == nil && !$0.isGroupEvent })
+        #expect(try await carol.group(groupHex) == nil, "an unverified invitation created the group")
+        #expect(try await carol.groupRows(groupHex).isEmpty)
+        #expect(!carol.store.state.conversations.contains { $0.kind == .group })
+        return (world, hub, alice, carol, groupHex, post, direct)
+    }
+
+    /// Alice is verified once Carol's app hears her: Alice's announce probe finds the hub does not
+    /// know her and announces again. Waits for that.
+    private func untilCarolHearsAlice(_ world: AppWorld, _ hub: Hub, _ alice: Phone, _ carol: Phone) async {
+        let heard = await world.advance(upTo: 180, step: 5) {
+            carol.store.state.node.client.endpoint.learned[alice.address] != nil
+        }
+        #expect(heard, "Carol's app never heard Alice")
+        #expect(hub.knowsPath(to: alice))
+        await world.advance(seconds: 5)
+    }
+
+    /// The group's first post (and its invitation) from a sender Carol's app had never heard:
+    /// unverified on arrival, so filed one-to-one with no group; once Alice announces and her
+    /// signatures check, Carol has the group and the post is in it, verified. With a quit and
+    /// relaunch in between, the same: what the re-check needs is in the database.
+    @Test(arguments: UntilVerified.allCases)
+    func aNewGroupsFirstPostFromASenderNotYetHeardEndsInTheGroupOnceTheSenderAnnounces(
+        until: UntilVerified) async throws {
+        try await withMainSerialExecutor {
+            let (world, hub, alice, carol, groupHex, post, _) = try await aGroupFromASenderNotYetHeard()
+            if until == .relaunched {
+                await carol.relaunch()
+                #expect(try await carol.rows(with: alice).allSatisfy { !$0.validated && $0.groupHex == nil })
+                #expect(try await carol.group(groupHex) == nil)
+            }
+            await untilCarolHearsAlice(world, hub, alice, carol)
+
+            let group = try #require(try await carol.group(groupHex), "Carol never got the group")
+            #expect(group.name == "Dinner")
+            #expect(group.creatorHex == alice.address.hexString)
+            #expect(group.state == GroupState.invited)
+            let inGroup = try await carol.groupRows(groupHex)
+            // Alice has no display name: the line names her by her address.
+            let inviter = GroupEventText.fallbackName(alice.address.hexString)
+            #expect(inGroup.map(\.body) == [GroupEventText.invited(by: inviter, name: "Dinner"), post])
+            #expect(inGroup.allSatisfy { $0.validated })
+            let atCarol = try await carol.rows(withBody: post)
+            #expect(atCarol.count == 1)
+            #expect(atCarol.first?.groupHex == groupHex)
+            #expect(carol.store.state.conversations.contains { $0.kind == .group && $0.peerHex == groupHex })
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await carol.rows(withBody: post) == atCarol)
+            #expect(try await carol.groupRows(groupHex) == inGroup)
+
+            await world.shutDown()
+        }
+    }
+
+    /// Beside the group's invitation and post, Alice wrote Carol a one-to-one message, also
+    /// unverified on arrival. Once Alice is verified it stays in their one-to-one chat (verified),
+    /// and that chat holds nothing of the group: the invitation's plain copy is gone.
+    @Test func aOneToOneMessageFromASenderNotYetHeardStaysOneToOneOnceTheSenderAnnounces() async throws {
+        try await withMainSerialExecutor {
+            let (world, hub, alice, carol, groupHex, post, direct) = try await aGroupFromASenderNotYetHeard()
+            await untilCarolHearsAlice(world, hub, alice, carol)
+
+            let oneToOne = try await carol.rows(with: alice).filter { $0.groupHex == nil }
+            #expect(oneToOne.map(\.body) == [direct])
+            #expect(oneToOne.first?.validated == true)
+            #expect(oneToOne.first?.groupPostId == nil)
+            #expect(try await carol.rows(withBody: post).first?.groupHex == groupHex)
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await carol.rows(with: alice).filter { $0.groupHex == nil } == oneToOne)
 
             await world.shutDown()
         }
@@ -475,14 +597,10 @@ struct AppMessagingScenarioTests {
             #expect(atCarol.count == 1)
             #expect(atCarol.first?.arrivalMethod == ArrivalMethod.propagated)
             #expect(atCarol.first?.validated == true)
-            switch ending {
-            case .diedWithoutBackgrounding:
-                withKnownIssue("a sender's identity learned less than 30 s before the app dies without backgrounding is never saved, so their later posts arrive unverified and are filed outside the group") {
-                    #expect(atCarol.first?.groupHex == groupHex)
-                }
-            case .backgroundedThenKilled:
-                #expect(atCarol.first?.groupHex == groupHex)
-            }
+            // `.diedWithoutBackgrounding`: Alice's identity was never saved (checked above), so the
+            // post arrived unverified; it joins the group once her identity is learned again and
+            // its signature checks.
+            #expect(atCarol.first?.groupHex == groupHex)
 
             await world.advance(seconds: 90, step: 10)
             #expect(try await carol.rows(withBody: text) == atCarol)

@@ -2549,7 +2549,10 @@ public struct AppFeature {
                 let decodedExpiry = validated ? ExpiryWire.decode(m.fields) : nil
                 // Group chats (spec §3 "Receiving"): only a validated sender's group entry counts.
                 // `.post` is handled in the write below; `.roster` and `.leave` in their own
-                // branches; `.marker` on a non-reaction is ignored (an ordinary message).
+                // branches; `.marker` on a non-reaction is ignored (an ordinary message). An
+                // unverified message is stored as a one-to-one row with its packed bytes, and its
+                // group entry takes effect only if those bytes verify later
+                // (`UnverifiedRecheck.applyGroupFields`).
                 let groupDecoded = validated ? GroupWire.decode(m.fields) : nil
                 switch groupDecoded {
                 case .roster?, .leave?:
@@ -3561,19 +3564,31 @@ public struct AppFeature {
         // `registerDelivery` (which runs at `interfaceConnected`, after the launch pass).
         let deliveryHash: Data? = LXMessage.deliveryHash(identityHash: state.identity.hash)
         let openPeer = state.openPeerHex
+        // The names group lines show, as `receiveGroupControl` resolves them on arrival.
+        // A copy of this action's state, never mutated, read only for names: unchecked because
+        // `State` is not `Sendable`.
+        let nameSnapshot = UncheckedSendable(state)
+        let names: @Sendable (String) -> String? = { hex in nameSnapshot.value.peerDisplayName(hex) }
+        let signalsDirectory = senderDirectoryWriter.isEnabled
         return .run { [database, attachmentStore, attachmentCacheEvictor] send in
             let pending = Set(try await UnverifiedRecheck.pendingPeers(database))
             var changed = false
             var removed: [UUID] = []
+            var groups = UnverifiedRecheck.GroupChanges()
             for check in checks where pending.contains(check.hex) {
                 // Every stored row is either verified or removed, so a pending sender always changes.
                 let result = try await UnverifiedRecheck.run(database, attachmentStore: attachmentStore,
                                                             sourceHex: check.hex, identity: check.identity,
-                                                            deliveryHash: deliveryHash)
+                                                            deliveryHash: deliveryHash, names: names)
                 changed = true
                 removed += result.removed
+                groups.rostersChanged.formUnion(result.groups.rostersChanged)
+                groups.creatorResends.formUnion(result.groups.creatorResends)
             }
             guard changed else { return }
+            // As `receiveGroupControl` does for a control message verified on arrival.
+            for groupHex in groups.creatorResends.sorted() { await send(.groupRosterChanged(groupHex: groupHex)) }
+            if signalsDirectory, !groups.rostersChanged.isEmpty { await send(.senderDirectoryGroupsChanged) }
             if !removed.isEmpty { await attachmentCacheEvictor.evict(removed) }
             try await reloadConversations(database, send)
             if let openPeer { try await reloadThread(database, openPeer, send) }

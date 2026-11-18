@@ -198,6 +198,9 @@ final class WorldPort {
     fileprivate var framesToLose = 0
     /// The frames lost that way, oldest first.
     fileprivate(set) var lostFrames: [Data] = []
+    /// The next frame this store writes to the hub that holds an announce of this destination is
+    /// lost on the way (`loseNextAnnounce`); nil once it was.
+    fileprivate var announceToLose: Data?
     /// The hub reads nothing this store writes to it during this span of the world clock
     /// (`Hub.deaf`); judged by each frame's write time.
     fileprivate var deafWindow: Range<TestClock<Duration>.Instant>?
@@ -453,8 +456,24 @@ final class AppWorld {
         phone.port.framesToLose = count
     }
 
-    /// The frames `loseNextFrames` lost for `phone`, oldest first.
+    /// The frames `loseNextFrames` (and `loseNextAnnounce`) lost for `phone`, oldest first.
     func framesLost(from phone: Phone) -> [Data] { phone.port.lostFrames }
+
+    /// The next announce of `phone`'s delivery destination that `phone` writes to the hub is lost
+    /// on the way, with whatever else its frame holds; every other frame goes through. The app
+    /// believes it announced; the hub, and so every other phone, never hears it.
+    func loseNextAnnounce(from phone: Phone) {
+        phone.port.announceToLose = phone.address
+    }
+
+    /// Whether `frame` holds an announce of `destination`.
+    private static func holdsAnnounce(of destination: Data, _ frame: Data) -> Bool {
+        var deframer = HDLCDeframer()
+        return deframer.ingest(frame).contains { raw in
+            guard let packet = Packet(raw: raw) else { return false }
+            return packet.packetType == .announce && packet.destinationHash == destination
+        }
+    }
 
     // MARK: Running
 
@@ -485,6 +504,12 @@ final class AppWorld {
                     guard sender.reachable, !socket.down.value else { continue }
                     if socket.role == .uplink, sender.framesToLose > 0 {
                         sender.framesToLose -= 1
+                        sender.lostFrames.append(written)
+                        continue
+                    }
+                    if socket.role == .uplink, let destination = sender.announceToLose,
+                       AppWorld.holdsAnnounce(of: destination, written) {
+                        sender.announceToLose = nil
                         sender.lostFrames.append(written)
                         continue
                     }
