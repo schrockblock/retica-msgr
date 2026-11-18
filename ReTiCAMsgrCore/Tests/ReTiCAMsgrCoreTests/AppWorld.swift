@@ -63,11 +63,23 @@ import ReTiCAMsgrPushService
 //
 // Hub faults (`Hub`): `refuse` / `drop` (dials refused, a reset socket); `restart()` (a new
 // process, same identity, empty memory; see it for what a real rnsd restart does that it does
-// not); `deaf(to:forSeconds:)` (rnsd's deaf first minute); and the optional
-// `forgetsUnusedPaths(after:)`, which models reference RNS 1.6's unused-path linger on top of
-// ReTiCA's relay, which has none — read in reference, not reproduced against a real rnsd.
+// not); `deaf(to:forSeconds:)` (inbound frames lost for a while; see it for when reference does
+// that); and the optional `forgetsUnusedPaths(after:)`, which models reference RNS 1.6's
+// unused-path linger on top of ReTiCA's relay, which has none — read in reference, not
+// reproduced against a real rnsd.
 //
 // What this does NOT model:
+//  - The push hub's path keeping. The real push hub (rns-push, /Users/ell/development/python/
+//    rns-push/rns_push/) gives every REGISTERED destination a "standby" interface as soon as
+//    Transport is ready, announce or not (interface.py `_start_service` → `ensure_standbys`,
+//    `standby`), so after a restart, or when a reconnect announce was lost, a registered phone's
+//    packets are pushed rather than dropped; and every 10 s it re-pins each bound destination's
+//    path and marks it used (`ensure_push_path`, `repin_paths`; service.py `MAINTENANCE_TICK`),
+//    which keeps RNS 1.6's unused-path cull off it. This hub has neither: the world's hub learns
+//    a phone only from its announces. So what a REGISTERED iPhone sees after a hub restart, a
+//    lost reconnect announce or a long idle is NOT covered here; the hub-fault scenarios use a
+//    device for which the hub really has nothing but announces (the Mac app, or any device not
+//    registered for pushes, with its socket open), or speak of a plain RNS 1.6 transport hub.
 //  - A "backgrounded" phone's store keeps running its timers on the shared clock; a suspended iOS
 //    app runs nothing.
 //  - The app-target delegate code (`AppDelegate`, `NotificationService`, `AppRuntime`) is mimicked
@@ -393,7 +405,14 @@ final class AppWorld {
     /// A real `LXMFServiceNode` that turns node mode on when started, connected to the hub. Its stamp
     /// cost is 1, so a propagated copy's proof-of-work takes no time worth noticing. Make it before
     /// the hub.
-    func propagationNode() -> NodeHost {
+    ///
+    /// `LXMFServiceNode` announces its propagation destination only when node mode is enabled
+    /// (`.setNodeMode(true)` → `.registerPropagation`, LXMFServiceNode.swift:595-600, 660-671):
+    /// not when its uplink reconnects, and not periodically. By default the host enables it once,
+    /// at `start()`, as a standalone ReTiCA-hosted node would. `reEnablesNodeModeOnReconnect`:
+    /// the host enables it again on every new hub connection, as the APP does for its own node
+    /// mode on every `interfaceConnected` (AppFeature.swift:1678-1680), so it re-announces.
+    func propagationNode(reEnablesNodeModeOnReconnect: Bool = false) -> NodeHost {
         precondition(hubs.isEmpty, "make the propagation node before the hub")
         precondition(nodeHosts.isEmpty, "one propagation node per world")
         let port = makePort("node", sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost, clock: clock)])
@@ -412,6 +431,7 @@ final class AppWorld {
         }
         store.exhaustivity = .off
         let host = NodeHost(identity: identity, store: store, port: port, world: self)
+        host.reEnablesNodeModeOnReconnect = reEnablesNodeModeOnReconnect
         nodeHosts.append(host)
         return host
     }
@@ -588,7 +608,9 @@ final class AppWorld {
             let carried = await carry()
             await drain()
             let pushed = await pushStoredArrivals()
-            if carried || pushed {
+            var reEnabled = false
+            for host in nodeHosts where await host.reEnableNodeModeIfReconnected() { reEnabled = true }
+            if carried || pushed || reEnabled {
                 idle = 0
             } else {
                 idle += 1
@@ -723,27 +745,39 @@ final class Hub {
     /// process takes every dial. Nobody is told to announce: what the hub learns again is what
     /// the clients send it on their own.
     ///
-    /// What a real rnsd restart does that this does not:
-    ///  - It takes time: while it is down, dials are refused (model that with `refuse`), and once
-    ///    it listens it drops everything until its transport identity has loaded, up to about a
-    ///    minute (model that with `deaf`).
-    ///  - It is not always empty. At a clean exit rnsd saves its path and tunnel tables and loads
-    ///    them at start (RNS 1.6 Transport.py:535-600, `persist_data` :4466). A path learned over a
-    ///    client's TCP connection is dropped at load (its interface is gone, :555-582), but a
-    ///    client that synthesizes its tunnel on reconnect, as ReTiCA does for a hub uplink
-    ///    (Transport.swift `tunnelSynthesisPayload`), gets the tunnel's saved paths restored
-    ///    (`handle_tunnel`, :3099-3155) — if the synthesis is not lost in the deaf minute. ReTiCA's
-    ///    relay, the model's hub, has no tunnel table, so the model is the worst case: nothing
-    ///    survives. A crash, or a hub that never exited cleanly, matches the model.
+    /// What a real hub restart does that this does not (RNS 1.6, `rns-latest` Transport.py; read,
+    /// not reproduced):
+    ///  - It takes time: while it is down, dials are refused (model that with `refuse`); once it
+    ///    listens, packets that arrive before Transport is ready are held, and dropped only after
+    ///    waiting `READY_WAIT` (60 s) (see `deaf`).
+    ///  - It is not always empty. Its path and tunnel tables are saved at a clean exit and every
+    ///    12 h (`persist_data` :4466, Reticulum.py `PERSIST_INTERVAL`) and loaded at start
+    ///    (:535-668). A path learned over a client's TCP connection is dropped at load (its
+    ///    interface is gone, :555-582), but a client that synthesizes its tunnel on reconnect, as
+    ///    ReTiCA does for a hub uplink, gets the tunnel's saved paths back without announcing
+    ///    (`handle_tunnel`, :3099-3155), if the tunnel path is under `TUNNEL_PATH_TIMEOUT` (8 h,
+    ///    :235, :1221) old; a restored path keeps its old timestamp and used mark. So an ordinary
+    ///    clean, fast restart is a non-event for such a client; a crash loses what changed since
+    ///    the last save. ReTiCA's relay has no tunnel table: the model is the worst case.
+    ///  - The push hub (rns-push) also gives every registered destination a standby path as soon
+    ///    as Transport is ready (see the top of this file); this model does not.
     func restart() async {
         await world.restart(self)
     }
 
     /// For `seconds` of world time from now, everything `phone` writes to the hub is lost while its
-    /// socket stays open and it believes it is connected: what rnsd does after accepting a
-    /// connection until its transport identity has loaded. What the hub writes to the phone still
+    /// socket stays open and it believes it is connected. What the hub writes to the phone still
     /// arrives. A frame is judged by the instant the app WROTE it, not the instant the world carried
     /// it. Modelled on ReTiCA's `MessagingWorld.hubIsDeaf(to:forSeconds:)`.
+    ///
+    /// When reference does this (RNS 1.6 Transport.py, read): `preprocess_inbound` (:1980-1987)
+    /// HOLDS a packet that arrives before `Transport.ready` and drops it only after it has waited
+    /// `READY_WAIT` (60 s, :241); `ready` is set once the path, tunnel and cache tables have loaded
+    /// (:534-668). A hub ready within 60 s of accepting the socket loses nothing. A packet written
+    /// `t` seconds after the listener came up is lost only if Transport becomes ready after
+    /// `t + 60` s. So a deaf window of `w` seconds stands for a Transport startup of about `w + 60`
+    /// seconds after the listener is up: a minute's window, two minutes; 200 s, about four and a
+    /// half minutes — an extreme for a hub with a large table on slow storage.
     func deaf(to phone: Phone, forSeconds seconds: Int) {
         let now = world.clock.now
         phone.port.deafWindow = now..<now.advanced(by: .seconds(seconds))
@@ -757,9 +791,9 @@ final class Hub {
     func knowsPath(to phone: Phone) -> Bool { knowsPath(toDestination: phone.address) }
 
     /// Whether the hub's process holds a path to `destination` (and has not forgotten it under
-    /// `forgetsUnusedPaths`).
+    /// `forgetsUnusedPaths`). A pure read: it records nothing.
     func knowsPath(toDestination destination: Data) -> Bool {
-        store.state.learned[destination] != nil && !forgotten(destination, now: world.now)
+        store.state.learned[destination] != nil && currentUse(of: destination, now: world.now)?.forgottenAt == nil
     }
 
     // MARK: A hub that forgets paths nobody uses (optional)
@@ -790,6 +824,14 @@ final class Hub {
     // Not modelled: the cull's 5 s period (forgetting is exact here); the pool-size cull of unused
     // paths (`PATH_POOL_UNUSED_TARGET`, :1150); `mark_path_responsive`'s other effect (it also
     // moves the path's timestamp and expiry).
+    //
+    // Whom it applies to: a plain RNS 1.6 transport hub, for every path. The push hub (rns-push)
+    // re-pins each BOUND client's path every 10 s and marks it used (`ensure_push_path`), so a
+    // push-registered phone on that hub is never culled there. It still applies on the push hub
+    // to a device not registered for pushes, and, on ANY hub, to the path a SENDER's hub holds to
+    // a remote recipient behind another hub that nobody there has routed to, whatever the
+    // recipient's registration (rns-push pins only its own bound clients). This one-hub world
+    // shows the first case only.
 
     /// How long a path nobody has routed along is kept; nil keeps every path (ReTiCA's relay).
     private(set) var unusedPathLinger: TimeInterval?
@@ -804,7 +846,9 @@ final class Hub {
 
     /// The hub forgets a path nobody has routed anything along `seconds` after it stored the
     /// path's announce (see "A hub that forgets paths nobody uses" above: models reference RNS 1.6
-    /// `UNUSED_PATH_LINGER`, 6 300 s, read, not reproduced).
+    /// `UNUSED_PATH_LINGER`, 6 300 s, read, not reproduced; a plain transport hub, not the push
+    /// hub's pinned paths for registered clients). Set it before `start()`: only routing the model
+    /// sees counts as use.
     func forgetsUnusedPaths(after seconds: TimeInterval) {
         unusedPathLinger = seconds
     }
@@ -812,12 +856,17 @@ final class Hub {
     /// Brings `pathUse` up to date with the hub's path table at `now` and says whether the path to
     /// `destination` is forgotten.
     private func forgotten(_ destination: Data, now: Date) -> Bool {
-        guard let linger = unusedPathLinger else { return false }
-        guard let entry = store.state.learned[destination] else {
-            // Expired from the relay itself: a later announce stores a fresh path.
-            pathUse[destination] = nil
-            return false
-        }
+        guard unusedPathLinger != nil else { return false }
+        let use = currentUse(of: destination, now: now)
+        // No entry: expired from the relay itself, so a later announce stores a fresh path.
+        pathUse[destination] = use
+        return use?.forgottenAt != nil
+    }
+
+    /// What the model holds for the path to `destination` at `now`, given the hub's path table:
+    /// nil when the fault is off or the hub holds no path. Records nothing.
+    private func currentUse(of destination: Data, now: Date) -> PathUse? {
+        guard let linger = unusedPathLinger, let entry = store.state.learned[destination] else { return nil }
         var use = pathUse[destination] ?? PathUse(storedAt: entry.learnedAt, used: false)
         while true {
             if let forgottenAt = use.forgottenAt {
@@ -836,8 +885,7 @@ final class Hub {
             use.storedAt = max(use.storedAt, entry.learnedAt)
             break
         }
-        pathUse[destination] = use
-        return use.forgottenAt != nil
+        return use
     }
 
     /// What of a frame the hub's process wrote leaves it, under `forgetsUnusedPaths`: nil when
@@ -920,7 +968,28 @@ final class NodeHost {
         world.connect(port)
         await world.settle()
         await store.send(.setNodeMode(true))
+        enabledForConnection = port.uplink?.connectedAt.value
         await world.settle()
+    }
+
+    /// Set by `AppWorld.propagationNode`: node mode is enabled again on every new hub connection.
+    fileprivate(set) var reEnablesNodeModeOnReconnect = false
+    /// The hub connection (by when it came up) node mode was last enabled on.
+    private var enabledForConnection: TestClock<Duration>.Instant?
+
+    /// With `reEnablesNodeModeOnReconnect`: once a new hub connection is up and the node's Transport
+    /// has its interface, enable node mode again, as the app does on `interfaceConnected`. Returns
+    /// whether it did.
+    fileprivate func reEnableNodeModeIfReconnected() async -> Bool {
+        // Not before `start()` has enabled it the first time.
+        guard reEnablesNodeModeOnReconnect, enabledForConnection != nil,
+              port.online, let uplink = port.uplink, !uplink.down.value,
+              let connected = uplink.connectedAt.value, connected != enabledForConnection,
+              store.state.client.endpoint.transport.interfaces[InterfaceID("tcp:\(AppWorld.hubHost)")] != nil
+        else { return false }
+        enabledForConnection = connected
+        await store.send(.setNodeMode(true))
+        return true
     }
 }
 
