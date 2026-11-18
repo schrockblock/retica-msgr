@@ -1384,6 +1384,13 @@ public struct AppFeature {
                 AppFeature.inbound.error("pushed packet \(String(packetHash.hexString.prefix(12)), privacy: .public) on \(interfaceID.rawValue, privacy: .public) decrypts with no key of ours; dropped")
                 return removePushEntry(&state, packetHash: packetHash)
 
+            case let .node(.client(.endpoint(.transport(.delegate(.pushedPacketIgnored(packetHash, _)))))):
+                // A pushed packet that is not a message (in practice a link request the hub pushed
+                // while someone tried to open a link to us, for a long message or a photo). Its
+                // sender gave up on that link long ago and went through the propagation node;
+                // Transport did nothing with it. Keeping the entry would replay it on every drain.
+                return removePushEntry(&state, packetHash: packetHash)
+
             case .push(.setHubHex):
                 // I3: the child has already reduced `setHubHex` (new hub text, old record forgotten).
                 // Enabling first and typing the hub second is the natural order: once the field

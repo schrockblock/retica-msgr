@@ -18,6 +18,7 @@ import ReTiCAPushCore
 private func makePushStore(_ db: any DatabaseWriter, identity: Identity,
                            clock: TestClock<Duration>? = nil,
                            storage: PushStorage = .temporary(),
+                           tcp: TCPConnection? = nil,
                            configure: ((inout AppFeature.State) -> Void)? = nil) -> TestStoreOf<AppFeature> {
     var initial = AppFeature.State(identity: identity, pushStorage: storage,
                                    bundleID: "co.example.app", pushEnvironment: .sandbox)
@@ -34,7 +35,7 @@ private func makePushStore(_ db: any DatabaseWriter, identity: Identity,
         $0.transportDate = .constant(Date(timeIntervalSince1970: 1700000000))
         $0.uuid = .incrementing
         $0.continuousClock = clock ?? TestClock()
-        $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+        $0.tcpConnection = tcp ?? TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
         $0.tcpListener = TCPListener(listen: { _ in AsyncStream { _ in } }, send: { _, _ in }, close: { _ in }, stop: { })
         $0.bleDriver = BLEDriver(start: { _ in AsyncStream { _ in } }, readIdentity: { _ in }, openChannel: { _ in },
                                  send: { _, _ in }, closeChannel: { _ in }, stop: { })
@@ -171,6 +172,49 @@ private let tcpID = DefaultNode.entry.interfaceID
     await store.skipReceivedActions(strict: false)
     #expect(try await db.read { try Message.all.fetchAll($0) }.isEmpty)
     #expect(try storage.inbox.count() == 0)
+}
+
+/// Someone tried to open a link to us while the phone slept (a long message or a photo), and the hub
+/// pushed their LINK REQUEST. By the time the app drains it, the sender has long given up on that
+/// link and gone through the propagation node, so the entry is dropped: no message, nothing sent back,
+/// and it is not replayed on every later drain.
+@MainActor @Test func pushAppDropsAPushedLinkRequestFromTheInbox() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity()
+    let storage = PushStorage.temporary()
+    let sent = LockIsolated<[Data]>([])
+    let socket = TCPConnection(open: { _, _ in
+                                   let (stream, input) = AsyncStream<TCPEvent>.makeStream()
+                                   input.yield(.connected)
+                                   return stream
+                               },
+                               send: { frame in sent.withValue { $0.append(frame) } },
+                               close: { })
+    let store = makePushStore(db, identity: me, storage: storage, tcp: socket)
+    await store.send(.connectTapped)
+    await store.receive { if case .node(.client(.endpoint(.transport(.interfaceConnected)))) = $0 { return true }; return false }
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.node.client.deliveryDestinationHash != nil)
+    let linkRequest = try Packet(headerType: .header1, packetType: .linkRequest, transportType: .broadcast,
+                                 destinationType: .single, context: .none, contextFlag: false, hops: 0,
+                                 destinationHash: LXMessage.deliveryHash(identityHash: me.hash), transportId: nil,
+                                 payload: Data((0..<64).map { UInt8($0) })).packed()
+    try storage.inbox.append(linkRequest)
+    let sentBefore = sent.value.count
+    #expect(sentBefore > 0, "the socket is up: connecting announced us over it")
+
+    await store.send(.push(.drainInbox))
+    await store.receive { action in
+        if case .node(.client(.endpoint(.transport(.delegate(.pushedPacketIgnored(let hash, _)))))) = action {
+            return hash == Packet(raw: linkRequest)?.packetHash
+        }
+        return false
+    }
+    await store.skipReceivedActions(strict: false)
+    for _ in 0..<50 { await Task.yield() }
+    #expect(try await db.read { try Message.all.fetchAll($0) }.isEmpty)
+    #expect(try storage.inbox.count() == 0)
+    #expect(sent.value.count == sentBefore, "nothing is sent in reply to a pushed link request")
 }
 
 /// A packet Transport neither decrypts nor reports (here: for a destination that is not ours) stays
