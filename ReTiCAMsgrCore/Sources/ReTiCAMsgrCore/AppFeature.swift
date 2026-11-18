@@ -2066,12 +2066,14 @@ public struct AppFeature {
             case .acceptInvite:
                 guard let group = state.openGroup, group.state == GroupState.invited else { return .none }
                 let groupHex = group.groupHex
-                let now = date.now
                 return .run { [database] send in
                     try await database.write { db in
                         guard var stored = try ChatGroup.fetch(groupHex, db) else { return }
                         stored.state = GroupState.active
-                        stored.updatedAt = now
+                        // `updatedAt` is left alone: it marks roster changes (an applied wire
+                        // roster, a creator-side leave, a local edit), which the late-leave guard
+                        // in `UnverifiedRecheck.applyGroupFields` compares a leave's arrival with.
+                        // Accepting changes no roster.
                         try ChatGroup.upsert(stored, db)
                     }
                     try await reloadThread(database, groupHex, send)
@@ -2791,15 +2793,16 @@ public struct AppFeature {
                             let known = try ChatGroup.fetch(gidHex, db)
                             let listed = try GroupMember.contains(gidHex, incomingPeer, db)
                             if known == nil || (known?.isOpen == true && !listed) {
-                                if try GroupPostFiling.isWaiting(groupHex: gidHex, postHex: pidHex, db) {
-                                    // A second copy of a post already waiting: as for a duplicate.
+                                if try GroupPostFiling.isWaiting(groupHex: gidHex, postHex: pidHex,
+                                                                 senderHex: incomingPeer, db) {
+                                    // A second copy, from the same sender, of a post already
+                                    // waiting: as for a duplicate.
                                     try recordSeenHash(seenHashHex, at: seenNow, db)
                                     return (nil, nil)
                                 }
                                 waitsFor = (gidHex, pidHex)
                             }
-                            if let group = known, group.isOpen,
-                               try GroupMember.contains(gidHex, incomingPeer, db) {
+                            if let group = known, group.isOpen, listed {
                                 let duplicate = try Message.where { $0.groupHex.eq(gidHex) && $0.groupPostId.eq(pidHex) }.fetchOne(db)
                                 if duplicate != nil {
                                     try recordSeenHash(seenHashHex, at: seenNow, db)
@@ -3370,13 +3373,13 @@ public struct AppFeature {
                 let now = date.now
                 let openPeer = state.openPeerHex
                 let retryWaiting: Effect<Action> = .run { [database, attachmentStore, attachmentCacheEvictor] send in
-                    let (filed, removed) = try await database.write { db -> ([UUID], [Attachment]) in
+                    let (changed, removed) = try await database.write { db -> (Bool, [Attachment]) in
                         let result = try GroupPostFiling.fileWaiting(senderHex: hex, now: now, db)
                         let removed = try MessagePurge.deleteRows(ids: result.redundant.map(\.id),
                                                                   hashes: result.redundant.map(\.hash), db)
-                        return (result.filed, removed)
+                        return (!result.filed.isEmpty || !result.redundant.isEmpty, removed)
                     }
-                    guard !filed.isEmpty || !removed.isEmpty else { return }
+                    guard changed else { return }
                     MessagePurge.deleteFiles(of: removed, attachmentStore: attachmentStore)
                     if !removed.isEmpty { await attachmentCacheEvictor.evict(removed.map(\.id)) }
                     try await reloadConversations(database, send)
@@ -3716,7 +3719,9 @@ public struct AppFeature {
             var removed: [UUID] = []
             var groups = UnverifiedRecheck.GroupChanges()
             for check in checks where pending.contains(check.hex) {
-                // Every stored row is either verified or removed, so a pending sender always changes.
+                // A pending sender's stored rows are verified or removed, so it usually changed;
+                // a blocked sender is skipped by `run` and changes nothing, and the reload below
+                // then only costs its reads.
                 let result = try await UnverifiedRecheck.run(database, attachmentStore: attachmentStore,
                                                             sourceHex: check.hex, identity: check.identity,
                                                             deliveryHash: deliveryHash, now: now, names: names)
@@ -4185,9 +4190,11 @@ public struct AppFeature {
             fieldKeys: MessageMetadata.fieldKeys(m.fields), stampState: MessageMetadata.stampState(m))
         return .run { [database] send in
             let (outcome, expiresAt, waited) = try await database.write {
-                db -> (GroupControlApply.Outcome, Date?, (filed: [UUID], removed: [Attachment])) in
+                db -> (GroupControlApply.Outcome, Date?, (moved: Bool, removed: [Attachment])) in
                 let outcome: GroupControlApply.Outcome
-                var waited: (filed: [UUID], removed: [Attachment]) = ([], [])
+                // `moved`: a waiting post was filed, or a redundant one deleted; either way a
+                // one-to-one thread lost a row.
+                var waited: (moved: Bool, removed: [Attachment]) = (false, [])
                 switch control {
                 case let .roster(gid, name, members, revision):
                     outcome = try GroupControlApply.applyRoster(
@@ -4198,7 +4205,7 @@ public struct AppFeature {
                         let result = try GroupPostFiling.fileWaiting(groupHex: groupHex, now: now, db)
                         let removed = try MessagePurge.deleteRows(ids: result.redundant.map(\.id),
                                                                   hashes: result.redundant.map(\.hash), db)
-                        waited = (result.filed, removed)
+                        waited = (!result.filed.isEmpty || !result.redundant.isEmpty, removed)
                     }
                 case let .leave(gid):
                     outcome = try GroupControlApply.applyLeave(
@@ -4242,11 +4249,12 @@ public struct AppFeature {
                 if creatorResends { await send(.groupRosterChanged(groupHex: groupHex)) }
                 if signalsDirectory { await send(.senderDirectoryGroupsChanged) }
                 try await reloadConversations(database, send)
-                // A filed waiting post leaves its sender's one-to-one chat, so whatever is open reloads.
-                if groupHex == openPeer || (!waited.filed.isEmpty && openPeer != nil) {
+                // A filed or deleted waiting post leaves its sender's one-to-one chat, so whatever
+                // is open reloads.
+                if groupHex == openPeer || (waited.moved && openPeer != nil) {
                     try await reloadThread(database, openPeer ?? groupHex, send)
                 }
-                if !waited.filed.isEmpty { try await refreshBadge(database) }
+                if waited.moved { try await refreshBadge(database) }
             }
         }
     }
@@ -4273,18 +4281,28 @@ public struct AppFeature {
         let imageAllowed = state.profilePhotoMayRide
         let avatarStore = self.avatarStore
         let signalsDirectory = senderDirectoryWriter.isEnabled
+        let attachmentStore = self.attachmentStore
         state.pendingHandOvers += 1
         let write: Effect<Action> = .run { [database] send in
             try await handingOver(send) {
-                try await database.write { db in
-                    guard var group = try ChatGroup.fetch(groupHex, db) else { return }
+                let (moved, removed) = try await database.write { db -> (Bool, [Attachment]) in
+                    guard var group = try ChatGroup.fetch(groupHex, db) else { return (false, []) }
                     try mutate(&group, db)
                     group.updatedAt = now
                     try ChatGroup.upsert(group, db)
                     try Message.insert { row }.execute(db)
                     for delivery in deliveries { try GroupDelivery.insert { delivery }.execute(db) }
                     try GroupDelivery.refreshDerivedStatus(messageId: row.id, db)
+                    // My own roster change may admit senders whose posts wait for this group
+                    // (I add Bob after his post arrived), exactly as an applied wire roster does.
+                    let waited = try GroupPostFiling.fileWaiting(groupHex: groupHex, now: now, db)
+                    let removed = try MessagePurge.deleteRows(ids: waited.redundant.map(\.id),
+                                                              hashes: waited.redundant.map(\.hash), db)
+                    return (!waited.filed.isEmpty || !waited.redundant.isEmpty, removed)
                 }
+                MessagePurge.deleteFiles(of: removed, attachmentStore: attachmentStore)
+                // A filed post moves out of its sender's chat and may count in the group's unread.
+                if moved { try await refreshBadge(database) }
                 // Right after the commit, so a failed dispatch below can't lose it.
                 if signalsDirectory { await send(.senderDirectoryGroupsChanged) }
                 _ = try await dispatchWaitingGroupCopies(database, members: reachable, identity: identity,

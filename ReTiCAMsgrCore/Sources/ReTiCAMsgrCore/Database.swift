@@ -390,6 +390,8 @@ public enum AppDatabase {
                 t.column("receivedAt", .datetime).notNull()
             }
             try db.create(index: "pendingGroupPosts_groupHex", on: "pendingGroupPosts", columns: ["groupHex"])
+            // The per-sender bound and the unblock retry look rows up by sender.
+            try db.create(index: "pendingGroupPosts_senderHex", on: "pendingGroupPosts", columns: ["senderHex"])
         }
         return m
     }

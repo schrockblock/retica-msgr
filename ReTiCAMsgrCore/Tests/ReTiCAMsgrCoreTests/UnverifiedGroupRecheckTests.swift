@@ -73,13 +73,17 @@ private func learned(_ identity: Identity) -> LearnedDestination {
 
 @MainActor
 private func makeGroupRecheckStore(_ db: any DatabaseWriter, identity: Identity,
-                                   clock: TestClock<Duration>, now: Date = groupRecheckT0) -> TestStoreOf<AppFeature> {
-    var initial = AppFeature.State(identity: identity)
+                                   clock: TestClock<Duration>, now: Date = groupRecheckT0,
+                                   configure: (inout AppFeature.State) -> Void = { _ in }) -> TestStoreOf<AppFeature> {
+    let memory = TestMemory()
+    var initial = memory.state { AppFeature.State(identity: identity) }
     initial.autoInterfaceAvailable = false   // hermetic: no AutoInterface slot
     initial.node.client.deliveryDestinationHash = LXMessage.deliveryHash(identityHash: identity.hash)
+    configure(&initial)
     let store = TestStore(initialState: initial) {
         AppFeature()
     } withDependencies: {
+        memory.apply(to: &$0)
         $0.defaultDatabase = db
         $0.attachmentStore = groupRecheckFiles()
         $0.date = .constant(now)
@@ -506,6 +510,50 @@ private func packetCount(_ db: any DatabaseWriter) async throws -> Int {
     #expect(try await allRows(db).allSatisfy { !$0.isGroupEvent })
 }
 
+/// The unverified store is full (`maxStoredMessages`) and one of its rows belongs to a sender I
+/// blocked. A genuine never-heard sender's invitation arrives: the blocked sender's bytes make
+/// room, so the invitation keeps its bytes and verifies later. The blocked sender's row stays
+/// (blocking deletes nothing the person sees), but it can no longer be verified: after unblocking
+/// and their announce it is still unverified and its group field never applies.
+@Test func aBlockedSendersStoredBytesMakeRoomWhenTheUnverifiedStoreIsFull() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), mallory = Identity(), cy = Identity()
+    let malloryHex = address(mallory)
+    let clock = TestClock()
+    let store = makeGroupRecheckStore(db, identity: me, clock: clock)
+    await receiveUnverified(store, roster(from: mallory, to: me, members: [malloryHex, address(me)], revision: 1))
+    await store.send(.blockPeer(malloryHex))
+    await settle(store)
+    // Fill the rest of the store with unverified rows of unknown senders.
+    try await db.write { db in
+        for i in 1..<UnverifiedRecheck.maxStoredMessages {
+            let message = Message(id: UUID(), peerHex: String(format: "%032x", 50_000 + i), isOutgoing: false,
+                                  body: "junk \(i)", timestamp: groupRecheckT0.addingTimeInterval(Double(i)),
+                                  status: MessageStatus.received, validated: false, messageHash: UUID().uuidString)
+            try Message.insert { message }.execute(db)
+            try UnverifiedPacket.insert { UnverifiedPacket(messageId: message.id, bytes: Data([1])) }.execute(db)
+        }
+    }
+    #expect(try await packetCount(db) == UnverifiedRecheck.maxStoredMessages)
+
+    let otherGroup = String(repeating: "c2", count: 16)
+    let invite = wire(from: cy, to: me, content: "someone invited you", fields:
+        GroupWire.encodeRoster(groupId: Data(hexString: otherGroup)!, name: "Supper",
+                               members: [address(cy), address(me)].map { Data(hexString: $0)! }, revision: 1))
+    await receiveUnverified(store, invite)
+    #expect(try await packetCount(db) == UnverifiedRecheck.maxStoredMessages)
+    await hearAnnounce(store, of: cy, clock: clock)
+    #expect(try await db.read { try ChatGroup.fetch(otherGroup, $0) } != nil, "the genuine invitation lost its bytes")
+
+    let malloryRow = try #require(try await allRows(db).first { $0.peerHex == malloryHex })
+    #expect(!malloryRow.validated, "the blocked sender's row is still there, unverified")
+    await store.send(.unblockPeer(malloryHex))
+    await settle(store)
+    await hearAnnounce(store, of: mallory, clock: clock)
+    #expect(try await allRows(db).first { $0.peerHex == malloryHex }?.validated == false)
+    #expect(try await group(db) == nil, "unblock restored what the dropped bytes held")
+}
+
 }
 
 // MARK: - Posts that wait for their group
@@ -639,43 +687,102 @@ private func row(_ db: any DatabaseWriter, body: String) async throws -> Message
     #expect(try await pendingCount(db) == 0)
 }
 
-/// The waiting room is bounded: at most `maxPerGroup` posts for one group and `maxTotal` in all,
-/// the oldest going first. An evicted post stays one-to-one.
-@Test func waitingPostsAreCappedPerGroupAndOverall() async throws {
-    let db = try AppDatabase.makeInMemory()
-    let bobHex = String(repeating: "b", count: 32)
-    func waitFor(_ groupHex: String, index: Int) async throws -> UUID {
-        let message = Message(id: UUID(), peerHex: bobHex, isOutgoing: false, body: "\(groupHex.prefix(4)) \(index)",
-                              timestamp: groupRecheckT0.addingTimeInterval(Double(index)), status: MessageStatus.received,
-                              validated: true, messageHash: UUID().uuidString)
-        try await db.write { db in
-            try Message.insert { message }.execute(db)
-            try GroupPostFiling.wait(message, groupHex: groupHex, postHex: String(format: "%032x", index),
-                                     now: groupRecheckT0.addingTimeInterval(Double(index)), db)
-        }
-        return message.id
+/// One waiting post from `senderHex` for `groupHex`, stored and recorded as `GroupPostFiling.wait`
+/// is called by the receive paths; `index` orders the arrivals.
+@discardableResult
+private func waitFor(_ db: any DatabaseWriter, sender senderHex: String, group groupHex: String,
+                     index: Int) async throws -> UUID {
+    let message = Message(id: UUID(), peerHex: senderHex, isOutgoing: false, body: "\(senderHex.prefix(4)) \(index)",
+                          timestamp: groupRecheckT0.addingTimeInterval(Double(index)), status: MessageStatus.received,
+                          validated: true, messageHash: UUID().uuidString)
+    try await db.write { db in
+        try Message.insert { message }.execute(db)
+        try GroupPostFiling.wait(message, groupHex: groupHex, postHex: String(format: "%032x", index),
+                                 now: groupRecheckT0.addingTimeInterval(Double(index)), db)
     }
+    return message.id
+}
+
+private func hex32(_ n: Int) -> String { String(format: "%032x", n) }
+
+private func waiting(_ db: any DatabaseWriter) async throws -> [PendingGroupPost] {
+    try await db.read { try PendingGroupPost.all.fetchAll($0) }
+}
+
+/// At most `maxPerGroup` posts wait for one group. With one post each from many senders, the
+/// oldest goes; an evicted post stays one-to-one.
+@Test func waitingPostsAreCappedPerGroupOldestFirst() async throws {
+    let db = try AppDatabase.makeInMemory()
     let groupA = String(repeating: "a1", count: 16)
     var first: UUID?
     for index in 0...GroupPostFiling.maxPerGroup {
-        let id = try await waitFor(groupA, index: index)
+        let id = try await waitFor(db, sender: hex32(10_000 + index), group: groupA, index: index)
         if index == 0 { first = id }
     }
-    let inA = try await db.read { try PendingGroupPost.where { $0.groupHex.eq(groupA) }.fetchAll($0) }
+    let inA = try await waiting(db).filter { $0.groupHex == groupA }
     #expect(inA.count == GroupPostFiling.maxPerGroup)
     #expect(!inA.contains { $0.messageId == first }, "the oldest was not the one evicted")
     #expect(try await db.read { try Message.fetchCount($0) } == GroupPostFiling.maxPerGroup + 1, "an evicted post stays")
+}
 
-    // Overall: fill to the total with other groups, then one more.
-    var index = 1000
-    while try await pendingCount(db) < GroupPostFiling.maxTotal {
-        _ = try await waitFor(String(format: "%032x", index / 40), index: index)
-        index += 1
+/// One sender cannot fill the waiting room: past `maxPerSender` (over any groups) that sender's
+/// own oldest post goes, and nobody else's.
+@Test func waitingPostsAreCappedPerSender() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let other = try await waitFor(db, sender: hex32(1), group: hex32(500), index: 0)
+    let spammer = hex32(2)
+    var firstOfSpammer: UUID?
+    for index in 1...(GroupPostFiling.maxPerSender + 1) {
+        let id = try await waitFor(db, sender: spammer, group: hex32(600 + index), index: index)
+        if index == 1 { firstOfSpammer = id }
     }
-    _ = try await waitFor(String(format: "%032x", 999_999), index: index)
-    #expect(try await pendingCount(db) == GroupPostFiling.maxTotal)
-    let oldest = try await db.read { try PendingGroupPost.all.fetchAll($0) }.map(\.receivedAt).min()
-    #expect(oldest == groupRecheckT0.addingTimeInterval(2), "the overall cap evicted out of order")
+    let rows = try await waiting(db)
+    #expect(rows.filter { $0.senderHex == spammer }.count == GroupPostFiling.maxPerSender)
+    #expect(!rows.contains { $0.messageId == firstOfSpammer })
+    #expect(rows.contains { $0.messageId == other }, "another sender's older post went")
+}
+
+/// Over the overall bound the victim is chosen from the sender with the most waiting posts, not
+/// simply the oldest post: a sender with fewer, older posts keeps them.
+@Test func overTheOverallBoundTheSenderWithTheMostPostsLosesOne() async throws {
+    let db = try AppDatabase.makeInMemory()
+    // The oldest posts, from a sender just under the per-sender bound.
+    let modest = hex32(1)
+    for index in 0..<(GroupPostFiling.maxPerSender - 1) {
+        try await waitFor(db, sender: modest, group: hex32(100 + index), index: index)
+    }
+    // Later, senders at the per-sender bound, until the store is one short of full.
+    var index = 1000
+    var sender = 10
+    while try await waiting(db).count < GroupPostFiling.maxTotal - 1 {
+        try await waitFor(db, sender: hex32(sender), group: hex32(index), index: index)
+        index += 1
+        if index % GroupPostFiling.maxPerSender == 0 { sender += 1 }
+    }
+    try await waitFor(db, sender: hex32(9_999), group: hex32(index), index: index)
+    #expect(try await waiting(db).count == GroupPostFiling.maxTotal)
+    try await waitFor(db, sender: hex32(9_998), group: hex32(index + 1), index: index + 1)
+    let rows = try await waiting(db)
+    #expect(rows.count == GroupPostFiling.maxTotal)
+    #expect(rows.filter { $0.senderHex == modest }.count == GroupPostFiling.maxPerSender - 1,
+            "the oldest posts went although their sender has fewer than the others")
+}
+
+/// Over a bound, a blocked sender's waiting post goes first, before any older one.
+@Test func overABoundABlockedSendersPostGoesFirst() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let groupA = String(repeating: "a1", count: 16)
+    let blocked = hex32(77_777)
+    for index in 0..<GroupPostFiling.maxPerGroup {
+        let sender = index == 10 ? blocked : hex32(10_000 + index)
+        try await waitFor(db, sender: sender, group: groupA, index: index)
+    }
+    try await db.write { try BlockedPeer.insertIfAbsent(BlockedPeer(peerHex: blocked, blockedAt: groupRecheckT0), $0) }
+    try await waitFor(db, sender: hex32(20_000), group: groupA, index: 100)
+    let rows = try await waiting(db)
+    #expect(rows.count == GroupPostFiling.maxPerGroup)
+    #expect(!rows.contains { $0.senderHex == blocked })
+    #expect(rows.contains { $0.senderHex == hex32(10_000) }, "the oldest went instead of the blocked sender's")
 }
 
 /// It was read while it sat in the one-to-one chat, so it is not unread in the group.
@@ -770,6 +877,222 @@ private func row(_ db: any DatabaseWriter, body: String) async throws -> Message
     #expect(try await allRows(db).contains { $0.body == GroupEventText.left(who: GroupEventText.fallbackName(aliceHex)) } == false)
     #expect(try await allRows(db).contains { $0.body == "someone left the group Dinner" } == false,
             "the dropped leave's plain row stays behind")
+}
+
+// MARK: - Round 2: the final roster, the read mark, accepts, sender-keyed waiting
+
+/// Cy's revision 1 lists Bob, revision 2 removes him; both arrive before Cy is verified. Bob,
+/// already verified, posts meanwhile: the post waits. When Cy is verified the replay applies
+/// both rosters, and the waiting post is tried against the roster as it ends, not revision 1:
+/// Bob is not a member, so the post stays one-to-one.
+@Test func aWaitingPostIsFiledAgainstTheFinalRosterNotAnIntermediateOne() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), cy = Identity(), bob = Identity()
+    let clock = TestClock()
+    let store = makeGroupRecheckStore(db, identity: me, clock: clock)
+    await receiveUnverified(store, roster(from: cy, to: me, members: [address(cy), address(bob), address(me)], revision: 1))
+    await receiveUnverified(store, roster(from: cy, to: me, members: [address(cy), address(me)], revision: 2, at: 1699999998))
+    await receiveVerified(store, post(from: bob, to: me, text: "after my removal"))
+    await hearAnnounce(store, of: cy, clock: clock)
+    #expect(try await group(db)?.revision == 2)
+    #expect(try await members(db) == [address(cy), address(me)].sorted())
+    #expect(try await row(db, body: "after my removal")?.groupHex == nil, "filed against revision 1")
+    #expect(try await pendingCount(db) == 1)
+}
+
+/// The mirror: revision 1 does not list Bob, revision 2 adds him; his waiting post files.
+@Test func aWaitingPostFilesWhenTheFinalRosterAddsItsSender() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), cy = Identity(), bob = Identity()
+    let clock = TestClock()
+    let store = makeGroupRecheckStore(db, identity: me, clock: clock)
+    await receiveUnverified(store, roster(from: cy, to: me, members: [address(cy), address(me)], revision: 1))
+    await receiveUnverified(store, roster(from: cy, to: me, members: [address(cy), address(bob), address(me)], revision: 2, at: 1699999998))
+    await receiveVerified(store, post(from: bob, to: me, text: "bob here"))
+    await hearAnnounce(store, of: cy, clock: clock)
+    #expect(try await row(db, body: "bob here")?.groupHex == dinnerHex)
+    #expect(try await pendingCount(db) == 0)
+}
+
+/// The group was read after Bob's post arrived (it waited, one-to-one, unread). Filed, it must
+/// still be unread: no other post lies between it and the mark, so the mark moves back to just
+/// before it, and the post keeps its arrival time.
+@Test func anUnreadPostFiledBehindTheGroupsReadMarkStaysUnread() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), cy = Identity(), bob = Identity()
+    let cyHex = address(cy)
+    try await seedGroup(db, creatorHex: cyHex, members: [cyHex, address(me)])
+    let store = makeGroupRecheckStore(db, identity: me, clock: TestClock())
+    await receiveVerified(store, post(from: bob, to: me, text: "bob here"))
+    try await db.write { try ConversationRead.markRead(dinnerHex, at: groupRecheckT0.addingTimeInterval(5), $0) }
+    let later = makeGroupRecheckStore(db, identity: me, clock: TestClock(), now: groupRecheckT0.addingTimeInterval(10))
+    await receiveVerified(later, roster(from: cy, to: me, members: [cyHex, address(bob), address(me)], revision: 2))
+    let filed = try #require(try await row(db, body: "bob here"))
+    #expect(filed.groupHex == dinnerHex)
+    #expect(filed.timestamp == groupRecheckT0)
+    #expect(try await db.read { try UnreadCount.perConversation($0) }[dinnerHex] == 1)
+}
+
+/// As above, but a post Cy wrote after Bob's has already been read in the group. Moving the
+/// mark back would make that one unread again, so Bob's post is re-timed to the filing time
+/// instead: it is the newest in the group and unread, and Cy's stays read.
+@Test func anUnreadPostFiledBehindAReadPostIsRetimedAndStaysUnread() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), cy = Identity(), bob = Identity()
+    let cyHex = address(cy)
+    try await seedGroup(db, creatorHex: cyHex, members: [cyHex, address(me)])
+    let store = makeGroupRecheckStore(db, identity: me, clock: TestClock())
+    await receiveVerified(store, post(from: bob, to: me, text: "bob here"))
+    let read = Message(id: UUID(), peerHex: cyHex, isOutgoing: false, body: "cy, already read",
+                       timestamp: groupRecheckT0.addingTimeInterval(2), status: MessageStatus.received,
+                       validated: true, messageHash: String(repeating: "66", count: 16), groupHex: dinnerHex,
+                       groupPostId: String(repeating: "66", count: 16))
+    try await db.write { db in
+        try Message.insert { read }.execute(db)
+        try ConversationRead.markRead(dinnerHex, at: groupRecheckT0.addingTimeInterval(5), db)
+    }
+    let filingTime = groupRecheckT0.addingTimeInterval(10)
+    let later = makeGroupRecheckStore(db, identity: me, clock: TestClock(), now: filingTime)
+    await receiveVerified(later, roster(from: cy, to: me, members: [cyHex, address(bob), address(me)], revision: 2))
+    let filed = try #require(try await row(db, body: "bob here"))
+    #expect(filed.groupHex == dinnerHex)
+    #expect(filed.timestamp == filingTime)
+    #expect(try await db.read { try UnreadCount.perConversation($0) }[dinnerHex] == 1, "only Bob's post is unread")
+}
+
+/// I accept the invitation after a member's leave arrived unverified: accepting is not a roster
+/// change, so when the member is verified their leave still applies.
+@Test func aQueuedLeaveStillAppliesAfterIAcceptTheInvitation() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), cy = Identity(), alice = Identity()
+    let cyHex = address(cy), aliceHex = address(alice), myHex = address(me)
+    try await seedGroup(db, creatorHex: cyHex, members: [cyHex, aliceHex, myHex], state: GroupState.invited)
+    let early = makeGroupRecheckStore(db, identity: me, clock: TestClock())
+    await receiveUnverified(early, leave(from: alice, to: me))
+
+    let clock = TestClock()
+    let later = makeGroupRecheckStore(db, identity: me, clock: clock, now: groupRecheckT0.addingTimeInterval(10))
+    await later.send(.openGroupConversation(dinnerHex))
+    await settle(later)
+    await later.send(.acceptInvite)
+    await settle(later)
+    #expect(try await group(db)?.state == GroupState.active)
+    await hearAnnounce(later, of: alice, clock: clock)
+    #expect(try await members(db) == [cyHex, myHex].sorted(), "the leave was dropped")
+}
+
+/// Mallory, verified, sends a post claiming the id of Bob's post before Bob's copy arrives;
+/// both wait (the waiting dedup is per sender). The roster lists Bob, not Mallory: Bob's post
+/// files, Mallory's stays one-to-one.
+@Test func aWaitingPostIdClaimedByAnotherSenderDoesNotShutOutTheGenuineCopy() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), cy = Identity(), bob = Identity(), mallory = Identity()
+    let store = makeGroupRecheckStore(db, identity: me, clock: TestClock())
+    await receiveVerified(store, post(from: mallory, to: me, text: "pre-empted", at: 1699999990))
+    await receiveVerified(store, post(from: bob, to: me, text: "bob here", at: 1699999991))
+    #expect(try await pendingCount(db) == 2)
+    await receiveVerified(store, roster(from: cy, to: me, members: [address(cy), address(bob), address(me)], revision: 1))
+    #expect(try await row(db, body: "bob here")?.groupHex == dinnerHex)
+    #expect(try await row(db, body: "pre-empted")?.groupHex == nil)
+}
+
+/// Re-check: a second copy of a post already waiting from the same sender is not kept.
+@Test func theRecheckDropsASecondCopyOfAWaitingPost() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), bob = Identity()
+    let clock = TestClock()
+    let store = makeGroupRecheckStore(db, identity: me, clock: clock)
+    await receiveUnverified(store, post(from: bob, to: me, text: "bob here", at: 1699999990))
+    await receiveUnverified(store, post(from: bob, to: me, text: "bob here (copy)", at: 1699999991))
+    await hearAnnounce(store, of: bob, clock: clock)
+    #expect(try await allRows(db).map(\.body) == ["bob here"])
+    #expect(try await pendingCount(db) == 1)
+}
+
+/// A post for a group I left does not wait; and a waiting post whose group closes (a roster
+/// that drops me) stops waiting, staying one-to-one.
+@Test func aClosedGroupNeitherWaitsNorKeepsWaitingPosts() async throws {
+    let me = Identity(), cy = Identity(), bob = Identity()
+    let cyHex = address(cy)
+    let leftDb = try AppDatabase.makeInMemory()
+    try await seedGroup(leftDb, creatorHex: cyHex, members: [cyHex], state: GroupState.left)
+    let left = makeGroupRecheckStore(leftDb, identity: me, clock: TestClock())
+    await receiveVerified(left, post(from: bob, to: me, text: "too late"))
+    #expect(try await row(leftDb, body: "too late")?.groupHex == nil)
+    #expect(try await pendingCount(leftDb) == 0)
+
+    let db = try AppDatabase.makeInMemory()
+    let store = makeGroupRecheckStore(db, identity: me, clock: TestClock())
+    await receiveVerified(store, post(from: bob, to: me, text: "bob here"))
+    await receiveVerified(store, roster(from: cy, to: me, members: [cyHex, address(me)], revision: 1))
+    #expect(try await pendingCount(db) == 1, "precondition: still waiting, Bob not listed")
+    await receiveVerified(store, roster(from: cy, to: me, members: [cyHex], revision: 2, at: 1700000005))
+    #expect(try await group(db)?.state == GroupState.left)
+    #expect(try await pendingCount(db) == 0)
+    #expect(try await row(db, body: "bob here")?.groupHex == nil)
+}
+
+/// Retention from below: a post that has waited 29 days still files.
+@Test func aPostThatWaitedTwentyNineDaysStillFiles() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), cy = Identity(), bob = Identity()
+    let early = makeGroupRecheckStore(db, identity: me, clock: TestClock())
+    await receiveVerified(early, post(from: bob, to: me, text: "bob here"))
+    let later = makeGroupRecheckStore(db, identity: me, clock: TestClock(),
+                                      now: groupRecheckT0.addingTimeInterval(29 * 24 * 60 * 60))
+    await receiveVerified(later, roster(from: cy, to: me, members: [address(cy), address(bob), address(me)], revision: 1))
+    #expect(try await row(db, body: "bob here")?.groupHex == dinnerHex)
+}
+
+/// A reaction already keyed on the post id (it came in the group) wins over the one moved from
+/// the old hash.
+@Test func aReactionAlreadyOnThePostIdWinsOverTheMovedOne() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), cy = Identity(), bob = Identity()
+    let store = makeGroupRecheckStore(db, identity: me, clock: TestClock())
+    let m = post(from: bob, to: me, text: "bob here")
+    await receiveVerified(store, m)
+    try await db.write { db in
+        try Reaction.apply(Reaction(messageHash: m.hash.hexString, reactorHex: address(me), emoji: "👍", sentAt: 1700000001), db)
+        try Reaction.apply(Reaction(messageHash: postId1.hexString, reactorHex: address(me), emoji: "❤️", sentAt: 1700000002), db)
+    }
+    await receiveVerified(store, roster(from: cy, to: me, members: [address(cy), address(bob), address(me)], revision: 1))
+    let reactions = try await db.read { try Reaction.all.fetchAll($0) }
+    #expect(reactions.map(\.messageHash) == [postId1.hexString])
+    #expect(reactions.map(\.emoji) == ["❤️"])
+}
+
+/// Bob's one-to-one chat is open when his waiting post moves into the group: the open thread
+/// reloads, and the person no longer sees it there.
+@Test func theOpenOneToOneThreadReloadsWhenAPostMovesOut() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), cy = Identity(), bob = Identity()
+    let bobHex = address(bob)
+    let store = makeGroupRecheckStore(db, identity: me, clock: TestClock()) { $0.openPeerHex = bobHex }
+    await receiveVerified(store, post(from: bob, to: me, text: "bob here"))
+    #expect(store.state.threadMessages.map(\.body) == ["bob here"], "precondition: on screen one-to-one")
+    await receiveVerified(store, roster(from: cy, to: me, members: [address(cy), bobHex, address(me)], revision: 1))
+    #expect(try await row(db, body: "bob here")?.groupHex == dinnerHex)
+    #expect(store.state.threadMessages.isEmpty, "the open one-to-one thread still shows the moved post")
+}
+
+/// I made the group; Bob's post for it waits because he is not on my roster. When I add him
+/// (a local roster change), his post files.
+@Test func addingAMemberMyselfFilesTheirWaitingPost() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), cy = Identity(), bob = Identity()
+    let myHex = address(me), bobHex = address(bob)
+    try await seedGroup(db, creatorHex: myHex, members: [myHex, address(cy)])
+    let store = makeGroupRecheckStore(db, identity: me, clock: TestClock())
+    await receiveVerified(store, post(from: bob, to: me, text: "bob here"))
+    #expect(try await pendingCount(db) == 1)
+    await store.send(.openGroupConversation(dinnerHex))
+    await settle(store)
+    await store.send(.addGroupMembers([bobHex]))
+    await settle(store)
+    #expect(try await members(db).contains(bobHex))
+    #expect(try await row(db, body: "bob here")?.groupHex == dinnerHex)
+    #expect(try await pendingCount(db) == 0)
 }
 
 // MARK: - Migration

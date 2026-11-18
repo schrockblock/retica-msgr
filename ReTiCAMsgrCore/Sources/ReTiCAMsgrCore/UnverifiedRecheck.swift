@@ -29,7 +29,22 @@ public enum UnverifiedRecheck {
 
     /// Keeps `bytes` for the re-check, unless `maxStoredMessages` rows already hold bytes. Runs in
     /// the transaction that inserts the message row.
+    ///
+    /// At the cap, the bytes of a BLOCKED sender's row make room first (oldest first): the re-check
+    /// skips a blocked sender, so their bytes would otherwise hold a slot for ever that a genuine
+    /// never-heard sender needs. Blocking still deletes nothing the person sees: the row stays,
+    /// unverified. What is lost is the later check: if that sender is unblocked, the row can no
+    /// longer be verified, so it stays unverified and its group field never applies.
     static func storeBytes(_ bytes: Data, messageId: UUID, _ db: GRDB.Database) throws {
+        if try UnverifiedPacket.fetchCount(db) >= maxStoredMessages {
+            try #sql("""
+                DELETE FROM unverifiedPackets WHERE messageId IN (
+                    SELECT u.messageId FROM unverifiedPackets u
+                    JOIN messages m ON m.id = u.messageId
+                    JOIN blockedPeers b ON b.peerHex = lower(m.peerHex)
+                    ORDER BY m.timestamp, m.rowid LIMIT 1)
+                """).execute(db)
+        }
         guard try UnverifiedPacket.fetchCount(db) < maxStoredMessages else {
             log.notice("unverified bytes cap reached: storing a message without bytes")
             return
@@ -138,8 +153,9 @@ public enum UnverifiedRecheck {
     ///   post id already there means the row goes). Otherwise, while the group is unknown or does
     ///   not list the sender, it waits (`GroupPostFiling.wait`) for a roster that admits it.
     /// - a roster or leave runs through `GroupControlApply`; an applied or stale one replaces its
-    ///   plain row, an invalid one stays the plain message it is. An applied roster then files the
-    ///   posts waiting for its group, from any sender (`GroupPostFiling.fileWaiting`).
+    ///   plain row, an invalid one stays the plain message it is. Each group whose roster applied
+    ///   then files the posts waiting for it, from any sender (`GroupPostFiling.fileWaiting`),
+    ///   once, after the whole replay, against the final roster.
     /// - a leave verified late is dropped when this device applied a later roster change to the
     ///   group after the leave arrived and I am not its creator: replayed in arrival order, that
     ///   later roster would have replaced the member list anyway (the leave first, then a roster
@@ -151,6 +167,7 @@ public enum UnverifiedRecheck {
                                  _ db: GRDB.Database) throws -> (GroupChanges, [(id: UUID, hash: String)]) {
         var changes = GroupChanges()
         var superseded: [(id: UUID, hash: String)] = []
+        var rosterApplied: Set<String> = []
         let senderName = names(senderHex) ?? GroupEventText.fallbackName(senderHex)
 
         for (stale, message) in verified {
@@ -161,13 +178,13 @@ public enum UnverifiedRecheck {
             switch GroupWire.decode(message.fields) {
             case let .post(gid, pid)?:
                 let groupHex = gid.hexString, postHex = pid.hexString
-                switch try GroupPostFiling.file(row, groupHex: groupHex, postHex: postHex, db) {
+                switch try GroupPostFiling.file(row, groupHex: groupHex, postHex: postHex, now: now, db) {
                 case .filed:
                     break
                 case .duplicate:
                     superseded.append((row.id, row.messageHash))
                 case .notFiled(waits: true):
-                    if try GroupPostFiling.isWaiting(groupHex: groupHex, postHex: postHex, db) {
+                    if try GroupPostFiling.isWaiting(groupHex: groupHex, postHex: postHex, senderHex: senderHex, db) {
                         superseded.append((row.id, row.messageHash))
                     } else {
                         try GroupPostFiling.wait(row, groupHex: groupHex, postHex: postHex, now: now, db)
@@ -206,11 +223,15 @@ public enum UnverifiedRecheck {
                 superseded.append((row.id, row.messageHash))
                 changes.rostersChanged.insert(groupHex)
                 if creatorResends { changes.creatorResends.insert(groupHex) }
-                if case .roster? = GroupWire.decode(message.fields) {
-                    let waited = try GroupPostFiling.fileWaiting(groupHex: groupHex, now: now, db)
-                    superseded += waited.redundant
-                }
+                if case .roster? = GroupWire.decode(message.fields) { rosterApplied.insert(groupHex) }
             }
+        }
+        // Once per group, after the whole replay: a waiting post is filed against the roster as it
+        // ends, never an intermediate one (rev 1 listing Bob, then rev 2 removing him, must not
+        // file a post Bob sent after his removal).
+        for groupHex in rosterApplied.sorted() {
+            let waited = try GroupPostFiling.fileWaiting(groupHex: groupHex, now: now, db)
+            superseded += waited.redundant
         }
         return (changes, superseded)
     }
