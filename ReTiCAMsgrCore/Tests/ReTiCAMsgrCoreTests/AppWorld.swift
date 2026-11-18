@@ -11,9 +11,13 @@ import ReTiCANode
 import ReTiCATransport
 import ReTiCAPush
 import ReTiCAPushCore
+import ReTiCAMsgrPushService
 @testable import ReTiCAMsgrCore
 
 // MARK: - Two real apps on a simulated hub
+//
+// Copies the pattern of ReTiCA's `Tests/ReTiCANodeTests/MessagingWorld.swift` (a test target that
+// cannot be imported), one layer up: app stores instead of library nodes.
 //
 // Each phone is a REAL `AppFeature` store: its own in-memory database, identity, Keychain, settings
 // storage, push storage and attachment folders. Phones reach each other only through the world's
@@ -320,7 +324,7 @@ final class AppWorld {
 
     /// Let every store take what it was sent; a `.off` TestStore keeps received actions until skipped.
     private func drain() async {
-        for phone in phones { await phone.store.skipReceivedActions(strict: false) }
+        for phone in phones { await phone.running?.skipReceivedActions(strict: false) }
         for host in nodeHosts { await host.store.skipReceivedActions(strict: false) }
         for hub in hubs { await hub.store.skipReceivedActions(strict: false) }
     }
@@ -379,16 +383,18 @@ final class AppWorld {
         return false
     }
 
-    /// Stop every store's endpoint (phones, propagation node, hub). The app's ten-hour re-announce
-    /// ticker has no teardown action and stays suspended on this world's clock.
+    /// Stop every store's endpoint (phones, propagation node, hub) and remove what the phones left on
+    /// disk (`Phone.cleanUp`). The app's ten-hour re-announce ticker has no teardown action and stays
+    /// suspended on this world's clock.
     func shutDown() async {
         for phone in phones where phone.port.online {
-            await phone.store.send(.node(.client(.endpoint(.stop))))
+            await phone.running?.send(.node(.client(.endpoint(.stop))))
         }
         for host in nodeHosts where host.port.online { await host.store.send(.client(.endpoint(.stop))) }
         for hub in hubs where hub.port.online { await hub.store.send(.stop) }
         await settle()
         for port in ports { port.online = false }
+        for phone in phones { phone.cleanUp() }
     }
 }
 
@@ -489,11 +495,19 @@ final class Phone {
     private let wiring: Wiring
     /// `\.uuid` draws across every process of this phone, so a relaunch never reuses a row id.
     private let uuidDraws = LockIsolated<Int>(0)
+    /// The temporary folder that holds the attachment and avatar folders; removed by `cleanUp()`.
+    private let folder: URL
     private unowned let world: AppWorld
     private var current: TestStoreOf<AppFeature>?
 
-    /// The running app. Replaced on relaunch.
-    var store: TestStoreOf<AppFeature> { current! }
+    /// The running app. Replaced on relaunch; there is none between `quit()` and `relaunch()`.
+    var store: TestStoreOf<AppFeature> {
+        guard let current else { preconditionFailure("\(name)'s app is not running") }
+        return current
+    }
+
+    /// The running app, nil between `quit()` and `relaunch()`.
+    var running: TestStoreOf<AppFeature>? { current }
 
     /// This phone's `lxmf.delivery` address.
     var address: Data { LXMessage.deliveryHash(identityHash: identity.hash) }
@@ -513,6 +527,7 @@ final class Phone {
         let folder = FileManager.default.temporaryDirectory.appending(path: "AppWorld-\(name)-\(UUID().uuidString)")
         self.attachmentStore = AttachmentStore(baseDirectory: folder.appending(path: "Attachments"))
         self.avatarStore = AvatarStore(baseDirectory: folder.appending(path: "Avatars"))
+        self.folder = folder
         self.appStorage = .inMemory
         self.fileStorage = .inMemory
         self.propagationHex = propagationHex
@@ -629,6 +644,8 @@ final class Phone {
 
     /// The person opens the app: `.onLaunch`, as `AppRuntime` sends it. The socket to the hub comes
     /// up and the app registers its delivery destination (which announces). Launch after the hub.
+    /// With `ratchets`, the app's own ratchet ring must then be in the Keychain, read the way the
+    /// Notification Service Extension reads it.
     func launch() async {
         #expect(world.hubIsOnline, "\(name) launched before the hub was online")
         world.connect(port)
@@ -637,13 +654,97 @@ final class Phone {
             self.store.state.node.client.deliveryDestinationHash != nil
         }
         #expect(registered, "\(name)'s app never registered its delivery destination")
+        if ratchets {
+            let saved = await world.advance(upTo: 30) { !self.savedRatchetRing.isEmpty }
+            #expect(saved, "\(name)'s app saved no ratchet ring to its Keychain")
+        }
+    }
+
+    /// The own ratchet ring of the delivery destination as the Keychain holds it, `[]` when none
+    /// (or unreadable). Read through `OwnRatchetRing.reader`, the extension's read.
+    var savedRatchetRing: [Data] {
+        let read = OwnRatchetRing.reader(accessGroup: SharedIdentityLocation.accessGroup, ops: keychain.ops)
+        return read(address) ?? []
+    }
+
+    /// The app's process ends (iOS kills it). Its endpoint stops, as the process's sockets close with
+    /// it; nothing else is told. The database, settings, Keychain, push storage and folders survive.
+    /// Proves the old process is gone: the old store must be deallocated, or its effects would keep
+    /// writing to the database the relaunched store shares.
+    func quit() async {
+        weak var released: TestStoreOf<AppFeature>?
+        do {
+            guard let old = current else {
+                Issue.record("\(name)'s app is not running")
+                return
+            }
+            await old.send(.node(.client(.endpoint(.stop))))
+            await world.settle()
+            released = old        }
+        port.online = false
+        current = nil
+        await Task.megaYield()
+        // Each TestStore restores the executor flag it found when it is released (B.8).
+        uncheckedUseMainSerialExecutor = true
+        #expect(released == nil, "\(name)'s old app process is still alive after quit()")
+    }
+
+    /// A new process over everything the phone keeps, not yet launched: a fresh `AppFeature` store
+    /// with fresh process memory (`\.defaultInMemoryStorage`). `relaunch()` is this plus `launch()`.
+    func startNewProcess() {
+        precondition(current == nil, "quit \(name)'s app first")
+        current = makeStore()
+        uncheckedUseMainSerialExecutor = true
+    }
+
+    /// The person opens the app again after it was killed: a cold start over the same database and
+    /// storages (`quit()` first if it is still running).
+    func relaunch() async {
+        if current != nil { await quit() }
+        startNewProcess()
+        await launch()
+    }
+
+    /// The phone goes out of range of the hub: its socket stays open and both ends believe they are
+    /// connected, but nothing is carried either way until `restoreSocket()`. What the hub writes for
+    /// the phone meanwhile is dropped — it is NOT push-waiting: a push hub only pushes for a socket
+    /// the phone CLOSED (the dormant-interface rule), which `background()` does.
+    func loseSocket() { port.plugged = false }
+
+    /// Back in range: the same socket carries again.
+    func restoreSocket() { port.plugged = true }
+
+    /// The app leaves the screen (`.backgrounded`): with nothing in flight it closes its hub socket at
+    /// once; otherwise it borrows background time (`backgroundTimeGranted`). The store keeps running
+    /// its timers on the world clock, which a suspended iOS app would not.
+    func background() async {
+        await store.send(.backgrounded)
+        await world.settle()
+    }
+
+    /// The app returns (`.foregrounded`): it redials what is down and drains the push inbox.
+    func foreground() async {
+        await store.send(.foregrounded)
+        await world.settle()
+    }
+
+    /// Removes what the phone left on disk: the attachment and avatar folders, the push storage's
+    /// inbox and sender directory and its settings suite. The `UserDefaults.inMemory` suite of
+    /// `appStorage` cannot be removed: swift-sharing does not expose its name.
+    fileprivate func cleanUp() {
+        try? FileManager.default.removeItem(at: folder)
+        try? FileManager.default.removeItem(at: pushStorage.inboxDirectory.deletingLastPathComponent())
+        if let suite = pushStorage.settingsSuiteName {
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
     }
 
     /// What tapping the conversation does. With no conversation yet, the person picks the other
     /// phone from the Announces sheet ("new chat with a heard peer"), which lists it only once its
     /// announce was heard. Either way the chat appears on screen, and the person waits (up to 30 s)
-    /// for its Send button.
-    func openChat(with other: Phone) async {
+    /// for its Send button, which must enable unless `requireSend` is false (the peer is out of reach
+    /// on purpose).
+    func openChat(with other: Phone, requireSend: Bool = true) async {
         let hex = other.address.hexString
         if store.state.conversations.contains(where: { $0.peerHex == hex }) {
             await store.send(.openConversation(hex))
@@ -655,7 +756,8 @@ final class Phone {
             await store.send(.startConversation(hex))
         }
         await store.send(.chatAppeared)
-        await world.advance(upTo: 30) { self.store.state.reachablePeers.contains(hex) }
+        let sendable = await world.advance(upTo: 30) { self.store.state.reachablePeers.contains(hex) }
+        #expect(sendable || !requireSend, "\(name)'s chat with \(other.name) opened, but Send stayed disabled for 30 s")
     }
 
     /// Types `text` into the open chat's composer and taps Send. Returns the hash (hex) of the row
@@ -663,18 +765,18 @@ final class Phone {
     /// enabled (the view's `canSend`: the peer routes now), so no scenario sends what a person could
     /// not.
     @discardableResult
-    func send(_ text: String, to other: Phone, sendEnabled: Bool = true) async -> String {
+    func send(_ text: String, to other: Phone, sendEnabled: Bool = true) async throws -> String {
         let hex = other.address.hexString
         #expect(store.state.openPeerHex == hex, "\(name) is not in the chat with \(other.name)")
         if sendEnabled {
             #expect(store.state.reachablePeers.contains(hex), "\(name)'s Send button is disabled for \(other.name)")
         }
-        let earlier = Set(((try? await rows(with: other)) ?? []).map(\.id))
+        let earlier = Set(try await rows(with: other).map(\.id))
         await store.send(.binding(.set(\.draft, text)))
         await store.send(.sendTapped)
         var stored: Message?
-        await world.run(until: {
-            stored = try? await self.rows(with: other).last { $0.isOutgoing && $0.body == text && !earlier.contains($0.id) }
+        try await world.run(until: {
+            stored = try await self.rows(with: other).last { $0.isOutgoing && $0.body == text && !earlier.contains($0.id) }
             return stored != nil
         })
         guard let stored else {
