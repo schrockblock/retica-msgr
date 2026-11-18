@@ -52,6 +52,11 @@ private final class WorldSocket: Sendable {
     let out = LockIsolated<[Data]>([])
     /// Closed by its owner: nothing written to it arrives, nothing reaches it, until the next open.
     let down = LockIsolated(false)
+    /// The far end refuses a dial made before this instant of the world clock (`Hub.refuse`).
+    let refusedUntil = LockIsolated<TestClock<Duration>.Instant?>(nil)
+    /// Dials the far end refused.
+    let refusedDials = LockIsolated(0)
+    private let clock: TestClock<Duration>
 
     private struct Channel {
         var stream: AsyncStream<TCPEvent>
@@ -60,9 +65,10 @@ private final class WorldSocket: Sendable {
     }
     private let channel: LockIsolated<Channel>
 
-    init(role: Role, host: String) {
+    init(role: Role, host: String, clock: TestClock<Duration>) {
         self.role = role
         self.host = host
+        self.clock = clock
         let (stream, input) = AsyncStream<TCPEvent>.makeStream()
         channel = LockIsolated(Channel(stream: stream, input: input))
     }
@@ -72,10 +78,23 @@ private final class WorldSocket: Sendable {
 
     /// The store dials. The first dial gets the stream the world has fed since the socket was made
     /// (it is told `.connected` when its owner comes online); every later dial is a fresh
-    /// connection, up as soon as it opens, so a stale stream can never be read again.
+    /// connection, up as soon as it opens, so a stale stream can never be read again. While the
+    /// far end refuses, a dial fails at once (`.disconnected`, then the stream ends) and the
+    /// socket stays down.
     func open() -> AsyncStream<TCPEvent> {
-        channel.withValue { channel in
+        let now = clock.now
+        return channel.withValue { channel in
             channel.opens += 1
+            if let until = refusedUntil.value, now < until {
+                let (stream, input) = AsyncStream<TCPEvent>.makeStream()
+                input.yield(.disconnected(reason: "connection refused"))
+                input.finish()
+                channel.stream = stream
+                channel.input = input
+                down.setValue(true)
+                refusedDials.withValue { $0 += 1 }
+                return stream
+            }
             if channel.opens == 1 { return channel.stream }
             let (stream, input) = AsyncStream<TCPEvent>.makeStream()
             input.yield(.connected)
@@ -187,6 +206,8 @@ final class AppWorld {
     private var hubs: [Hub] = []
     private var nodeHosts: [NodeHost] = []
     private let draws = LockIsolated<UInt64>(0)
+    /// Raw packets the hub pushed for each phone (by name) and no push has carried yet, oldest first.
+    private var pushes: [String: [Data]] = [:]
     /// The propagation node's identity, fixed when the world is made, so a phone made before the
     /// node can already be pointed at it.
     let propagationNodeIdentity = Identity()
@@ -220,7 +241,7 @@ final class AppWorld {
     /// false, the ring cannot be read and ratchets stay off for the run.
     func phone(_ name: String, usesPropagationNode: Bool = true, ratchets: Bool = true) -> Phone {
         precondition(hubs.isEmpty, "make every phone before the hub: the hub gets a connection per client")
-        let port = makePort(name, sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost)])
+        let port = makePort(name, sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost, clock: clock)])
         let phone = Phone(name: name, port: port, wiring: port.wiring,
                           propagationHex: usesPropagationNode ? propagationNodeAddress.hexString : nil,
                           ratchets: ratchets, world: self)
@@ -233,7 +254,7 @@ final class AppWorld {
     func hub() -> Hub {
         precondition(hubs.isEmpty, "one hub per world")
         let clients = ports.map(\.name)
-        let port = makePort(AppWorld.hubHost, sockets: clients.map { WorldSocket(role: .downlink($0), host: $0) },
+        let port = makePort(AppWorld.hubHost, sockets: clients.map { WorldSocket(role: .downlink($0), host: $0, clock: clock) },
                             isHub: true)
         let wiring = port.wiring
         let slots = IdentifiedArray(uniqueElements: clients.sorted().map {
@@ -258,7 +279,7 @@ final class AppWorld {
     func propagationNode() -> NodeHost {
         precondition(hubs.isEmpty, "make the propagation node before the hub")
         precondition(nodeHosts.isEmpty, "one propagation node per world")
-        let port = makePort("node", sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost)])
+        let port = makePort("node", sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost, clock: clock)])
         let wiring = port.wiring
         let identity = propagationNodeIdentity
         let endpoint = TransportEndpoint.State(tcpClients: [
@@ -312,6 +333,7 @@ final class AppWorld {
                     sender.carried[socket.key, default: 0] += 1
                     moved = true
                     guard sender.reachable, !socket.down.value else { continue }
+                    recordPush(frame, writtenTo: socket)
                     for destination in destinations(of: socket, from: sender) {
                         destination.input.yield(.data(frame))
                     }
@@ -320,6 +342,45 @@ final class AppWorld {
             }
         }
         return moved
+    }
+
+    /// The push hub's dormant-interface rule (pods/ReTiCAPush `docs/server-contract.md` §2): what
+    /// the hub writes to its connection for a phone whose socket the PHONE CLOSED (backgrounded,
+    /// killed, a dial refused) is pushed, if it is a DATA or LINKREQUEST packet to the phone's
+    /// delivery destination; anything else is dropped, as the dead socket would have. A phone
+    /// merely out of range (`loseSocket`, socket still open) gets no push: the hub still believes
+    /// the socket is live and writes into it, and the frame is lost. A socket the phone closes
+    /// while out of range is push-waiting: once the socket is gone the hub cannot tell a dormant
+    /// client from an unreachable one.
+    private func recordPush(_ frame: Data, writtenTo socket: WorldSocket) {
+        guard case let .downlink(client) = socket.role,
+              let phone = phones.first(where: { $0.name == client }),
+              phone.port.uplink?.down.value == true
+        else { return }
+        var deframer = HDLCDeframer()
+        for raw in deframer.ingest(frame) {
+            guard let packet = Packet(raw: raw),
+                  packet.packetType == .data || packet.packetType == .linkRequest,
+                  packet.destinationHash == phone.address
+            else { continue }
+            pushes[client, default: []].append(raw)
+        }
+    }
+
+    /// DATA and LINKREQUEST packets the hub wrote for `phone`'s delivery destination while its
+    /// socket was closed, oldest first, that no `deliverPush` has carried yet.
+    func pushesWaiting(for phone: Phone) -> [Data] { pushes[phone.name] ?? [] }
+
+    /// A push carried these: they are no longer waiting.
+    fileprivate func pushed(_ packets: [Data], to phone: Phone) {
+        for raw in packets {
+            if let index = pushes[phone.name]?.firstIndex(of: raw) { pushes[phone.name]?.remove(at: index) }
+        }
+    }
+
+    /// The hub's connection for `phone`, where the hub reads what arrives from it.
+    fileprivate func hubDownlink(for phone: Phone) -> WorldSocket? {
+        hubs.first?.port.wiring.sockets["\(phone.name):\(WorldSocket.port)"]
     }
 
     /// Let every store take what it was sent; a `.off` TestStore keeps received actions until skipped.
@@ -423,6 +484,13 @@ final class Hub {
         await store.send(.enableRelay(identity))
         await world.settle()
     }
+
+    /// The hub does not take `phone`'s connection for the next `seconds` of world time: each dial
+    /// fails at once (`.disconnected`) and the socket stays closed, so what the hub writes for the
+    /// phone meanwhile is pushed. The app redials 5 s after a failed dial.
+    func refuse(_ phone: Phone, forSeconds seconds: Int) {
+        phone.port.uplink?.refusedUntil.setValue(world.clock.now.advanced(by: .seconds(seconds)))
+    }
 }
 
 /// The LXMF propagation node beside the hub.
@@ -514,10 +582,14 @@ final class Phone {
     /// This phone's `lxmf.delivery` address.
     var address: Data { LXMessage.deliveryHash(identityHash: identity.hash) }
 
-    /// The node entry the person added for the hub.
+    /// The node entry the person added for the hub. It names a push hub destination, so the app has
+    /// a push node and saves the hub's host and port for its notification extension (push stays
+    /// unregistered: no APNs token ever arrives, and the world's hub has no registration
+    /// destination; it pushes by the dormant-interface rule, see `AppWorld.recordPush`).
     nonisolated static let hubEntry = NodeEntry(
         id: UUID(uuidString: "4855B000-0000-4000-8000-000000000001")!, name: "Hub",
-        host: AppWorld.hubHost, port: Int(WorldSocket.port), enabled: true)
+        host: AppWorld.hubHost, port: Int(WorldSocket.port), enabled: true,
+        pushHubHex: "a1b2c3d4e5f60718293a4b5c6d7e8f90")
 
     fileprivate init(name: String, port: WorldPort, wiring: Wiring, propagationHex: String?, ratchets: Bool,
                      world: AppWorld) {
@@ -734,6 +806,111 @@ final class Phone {
     func foreground() async {
         await store.send(.foregrounded)
         await world.settle()
+    }
+
+    /// The push woke the app in the background (`.pushWake`, as `AppDelegate` sends it for a
+    /// content-available push): it redials what is down and drains the push inbox.
+    func pushWake() async {
+        await store.send(.pushWake)
+        await world.settle()
+    }
+
+    /// Entries in the push inbox (written by the extension, removed by the app once Transport took
+    /// or refused the packet). 0 when the inbox folder does not exist yet.
+    var inboxCount: Int { (try? pushStorage.inbox.count()) ?? 0 }
+
+    /// Dials of this phone the hub refused (`Hub.refuse`).
+    var refusedDials: Int { port.uplink?.refusedDials.value ?? 0 }
+
+    // MARK: The notification extension
+
+    /// A push carrying `packets` (at most 8, as the hub batches) reaches the phone, and the
+    /// Notification Service Extension runs the real `PushServiceHandler` on it.
+    ///
+    /// The handler is built as `PushServiceHandler.live` builds it, from what a SEPARATE process
+    /// could read, at the moment the push arrives: the inbox, the shared settings the app saved
+    /// (hub host and port, Keychain access group), the blocklist and the sender directory, all
+    /// from the phone's `PushStorage`; the own ratchet ring read-only from the phone's Keychain
+    /// through `OwnRatchetRing.reader` with the saved access group. Nothing is read from the app's
+    /// store, which may not even be running.
+    ///
+    /// Modelled differently:
+    ///  - the identity is the phone's identity, not loaded from the Keychain
+    ///    (`KeychainIdentityLoader`; the app's identity is not in the in-memory Keychain);
+    ///  - proofs go into the hub's existing connection for this phone, as if read there: the push
+    ///    hub accepts proofs on a fresh connection and treats them as arriving on the dormant
+    ///    interface (server-contract §2 "Proof return"), which this stands in for. They are lost
+    ///    when the hub is down or the phone is out of range;
+    ///  - left out of `NotificationService`: the banner (`PushBanner.content`, the sender's name and
+    ///    picture), the extension's badge count in the app-group defaults, and the 30 s
+    ///    `serviceExtensionTimeWillExpire` path. The handler's own 20 s deadline is real time.
+    @discardableResult
+    func deliverPush(_ packets: [Data]) async -> PushOutcome {
+        #expect(!packets.isEmpty && packets.count <= PushPayload.maxPackets,
+                "a push carries 1 to \(PushPayload.maxPackets) packets, not \(packets.count)")
+        world.pushed(packets, to: self)
+        let storage = pushStorage
+        let settings = storage.settings.load()
+        let identity = identity
+        let downlink = world.hubDownlink(for: self)
+        let carried = world.hubIsOnline && port.plugged
+        let dialed = LockIsolated<[String]>([])
+        let handler = PushServiceHandler(
+            inbox: storage.inbox,
+            settings: settings,
+            blockedSenders: storage.blockedSenders.load(),
+            senders: storage.senderDirectory.load(),
+            sendersStore: storage.senderDirectory,
+            loadIdentity: { identity },
+            loadRatchets: OwnRatchetRing.reader(accessGroup: settings.keychainAccessGroup, ops: keychain.ops),
+            sendFrames: { host, port, frames in
+                dialed.withValue { $0.append("\(host):\(port)") }
+                guard carried, let downlink else { return }
+                for frame in frames { downlink.input.yield(.data(frame)) }
+            })
+        let userInfo: [AnyHashable: Any] = [
+            "rns": ["v": PushPayload.version, "packets": packets.map { $0.base64EncodedString() }] as [String: Any],
+        ]
+        let outcome = await handler.outcome(userInfo: userInfo)
+        for target in dialed.value {
+            #expect(target == "\(Phone.hubEntry.host):\(Phone.hubEntry.port)",
+                    "\(name)'s extension sent its proofs to \(target), not to the hub the app is set up with")
+        }
+        await world.settle()
+        return outcome
+    }
+
+    /// Every packet the hub has pushed for this phone and no push has carried yet, delivered as
+    /// the hub batches them: pushes of at most 8 packets, oldest first.
+    @discardableResult
+    func deliverWaitingPushes() async -> [PushOutcome] {
+        var outcomes: [PushOutcome] = []
+        while true {
+            let waiting = world.pushesWaiting(for: self)
+            guard !waiting.isEmpty else { return outcomes }
+            outcomes.append(await deliverPush(Array(waiting.prefix(PushPayload.maxPackets))))
+        }
+    }
+
+    // MARK: Ratchets
+
+    /// The person taps Announce `times` times, each after `Transport.ratchetInterval` and a minute
+    /// more has passed, so each announce moves the app on to a new ratchet (Transport rotates only
+    /// when an announce is built and the interval has passed). The app saves each new ring.
+    func announceAfterRatchetInterval(times: Int) async {
+        for _ in 0..<times {
+            let before = savedRatchetRing.first
+            await world.advance(seconds: Int(Transport.ratchetInterval) + 60, step: 600)
+            await store.send(.announceTapped)
+            let rotated = await world.run(until: { self.savedRatchetRing.first != before })
+            #expect(rotated, "\(name)'s announce did not move the app to a new ratchet")
+        }
+    }
+
+    /// The ratchet public key this phone's app holds for `other`'s delivery destination, from
+    /// `other`'s last announce it heard; nil when none.
+    func knownRatchet(of other: Phone) -> Data? {
+        store.state.node.client.endpoint.knownDestinations[other.address]?.ratchet
     }
 
     /// Removes what the phone left on disk: the attachment and avatar folders, the push storage's
