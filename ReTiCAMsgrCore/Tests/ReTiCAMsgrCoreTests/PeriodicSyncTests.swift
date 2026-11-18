@@ -1,0 +1,295 @@
+import Testing
+import Foundation
+import ComposableArchitecture
+import Sharing
+import SQLiteData
+import ReTiCA
+import ReTiCAInterfaces
+import ReTiCANode
+import ReTiCATransport
+import ReTiCAPush
+@testable import ReTiCAMsgrCore
+
+// The periodic sync from the propagation node while connected, and the push wake's sync: what
+// starts and stops the timer, the radio gate and the busy guard, at the reducer. The end-to-end
+// behaviour (stored mail reaching an online Mac or an unregistered iPhone) is in
+// `AppLifecycleScenarioTests`.
+
+/// `log` records every `syncFromPropagationNode` the store reduces, in order.
+@MainActor
+private func makeStore(clock: TestClock<Duration>, log: LockIsolated<[String]>,
+                       propagationNode: String = String(repeating: "c", count: 32)) throws -> TestStoreOf<AppFeature> {
+    var initial = AppFeature.State(identity: Identity())
+    initial.autoInterfaceAvailable = false   // hermetic: no AutoInterface slot
+    initial.$nodes.withLock { $0 = [DefaultNode.entry] }
+    initial.$propagationNodeHex.withLock { $0 = propagationNode }
+    let db = try AppDatabase.makeInMemory()
+    let store = TestStore(initialState: initial) {
+        CombineReducers {
+            AppFeature()
+            Reduce<AppFeature.State, AppFeature.Action> { _, action in
+                if case .node(.client(.syncFromPropagationNode)) = action { log.withValue { $0.append("sync") } }
+                return .none
+            }
+        }
+    } withDependencies: {
+        $0.badge = .ignored
+        $0.defaultDatabase = db
+        $0.date = .constant(Date(timeIntervalSince1970: 1700000000))
+        $0.transportDate = .constant(Date(timeIntervalSince1970: 1700000000))
+        $0.uuid = .incrementing
+        $0.continuousClock = clock
+        // No `defaultPropagationHex`: the stored node above is the one in effect.
+        $0.defaultPropagationHex = nil
+        $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+        $0.tcpListener = TCPListener(listen: { _ in AsyncStream { _ in } }, send: { _, _ in }, close: { _ in }, stop: { })
+        $0.bleDriver = BLEDriver(start: { _ in AsyncStream { _ in } }, readIdentity: { _ in }, openChannel: { _ in },
+                                 send: { _, _ in }, closeChannel: { _ in }, stop: { })
+        $0.pushPlatform = PushPlatform(requestAuthorization: { true }, registerForRemoteNotifications: {},
+                                       unregisterForRemoteNotifications: {})
+    }
+    store.exhaustivity = .off
+    return store
+}
+
+private let tcpID = DefaultNode.entry.interfaceID
+private let radioID = InterfaceID("meshtastic:" + UUID(uuidString: "00000000-0000-4000-8000-0000000000AA")!.uuidString)
+private let bleID = InterfaceID("ble:" + String(repeating: "ab", count: 16))
+private let interval = AppFeature.propagationSyncInterval
+
+@MainActor
+private func connect(_ store: TestStoreOf<AppFeature>, _ id: InterfaceID, _ profile: InterfaceProfile = .tcp) async {
+    await store.send(.node(.client(.endpoint(.transport(.interfaceConnected(id, profile))))))
+    await store.skipReceivedActions(strict: false)
+}
+
+@MainActor
+private func disconnect(_ store: TestStoreOf<AppFeature>, _ id: InterfaceID) async {
+    await store.send(.node(.client(.endpoint(.transport(.interfaceDisconnected(id))))))
+    await store.skipReceivedActions(strict: false)
+}
+
+/// Lets `duration` pass on `clock` and the store take what its effects sent.
+@MainActor
+private func pass(_ duration: Duration, _ clock: TestClock<Duration>, _ store: TestStoreOf<AppFeature>) async {
+    await clock.advance(by: duration)
+    await store.skipReceivedActions(strict: false)
+}
+
+/// The reference clients sync far less often (see the constant); this pins the choice and the
+/// reason for it: longer than the PN link's inactivity close, so every tick opens a fresh link.
+@Test func theIntervalOutlastsThePropagationLinksInactivityClose() {
+    #expect(AppFeature.propagationSyncInterval == .seconds(900))
+    #expect(AppFeature.propagationSyncInterval > .seconds(LXMFDelivery.linkMaxInactivitySeconds))
+}
+
+/// A TCP interface up and a node configured: one sync at the connect, then one every interval.
+/// Mutation: the timer never fires (no `periodicSyncDue` sent) → only the connect's sync.
+@MainActor @Test func aTCPConnectionSyncsEveryInterval() async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let store = try makeStore(clock: clock, log: log)
+    await connect(store, tcpID)
+    #expect(log.value == ["sync"], "the connect syncs")
+    await pass(interval - .seconds(1), clock, store)
+    #expect(log.value == ["sync"], "not before the interval")
+    await pass(.seconds(1), clock, store)
+    #expect(log.value == ["sync", "sync"])
+    await pass(interval, clock, store)
+    #expect(log.value == ["sync", "sync", "sync"])
+    await disconnect(store, tcpID)
+    await store.finish()
+}
+
+/// The radio gate: a LoRa radio or a BLE peer alone never syncs on a timer (each connect still
+/// syncs once, as before). TCP coming up starts the timer; TCP going down stops it although the
+/// radio is still up. Mutation: drop the radio gate (any interface counts) → the radio syncs.
+@MainActor @Test func aRadioOrBLEConnectionAloneDoesNotSyncPeriodically() async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let store = try makeStore(clock: clock, log: log)
+    await connect(store, radioID, .ble)
+    await connect(store, bleID, .ble)
+    log.setValue([])
+    await pass(interval * 3, clock, store)
+    #expect(log.value.isEmpty, "a slow radio synced on the timer")
+    #expect(!store.state.periodicSyncArmed)
+
+    await connect(store, tcpID)
+    log.setValue([])
+    await pass(interval, clock, store)
+    #expect(log.value == ["sync"], "TCP came up: the timer runs")
+
+    await disconnect(store, tcpID)
+    #expect(!store.state.periodicSyncArmed, "TCP went down: only the radio is left")
+    log.setValue([])
+    await pass(interval * 3, clock, store)
+    #expect(log.value.isEmpty, "the timer kept running on the radio after TCP went down")
+    await store.finish()
+}
+
+/// No propagation node: the connect sends nothing and no timer runs. Setting one starts it;
+/// clearing it stops it. Mutation: drop the node check → a timer runs with no node.
+@MainActor @Test func withNoNodeNoTimerRuns() async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let store = try makeStore(clock: clock, log: log, propagationNode: "")
+    await connect(store, tcpID)
+    #expect(!store.state.periodicSyncArmed)
+    await pass(interval * 2, clock, store)
+    #expect(log.value.isEmpty)
+
+    await store.send(.setPropagationNode(String(repeating: "d", count: 32)))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.periodicSyncArmed)
+    log.setValue([])
+    await pass(interval, clock, store)
+    #expect(log.value == ["sync"])
+
+    await store.send(.setPropagationNode(""))
+    await store.skipReceivedActions(strict: false)
+    #expect(!store.state.periodicSyncArmed)
+    log.setValue([])
+    await pass(interval * 2, clock, store)
+    #expect(log.value.isEmpty)
+    await disconnect(store, tcpID)
+    await store.finish()
+}
+
+/// The busy guard: a tick while a sync is under way (as the library last reported it) asks for
+/// nothing; once it ends, the next tick syncs. Mutation: drop the guard → a tick syncs mid-sync.
+@MainActor @Test func aTickDuringASyncDoesNotStartAnother() async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let store = try makeStore(clock: clock, log: log)
+    await connect(store, tcpID)
+    // The report is made just before each tick: the router's own reports (its connect sync finds
+    // no path here and fails) would otherwise replace it.
+    for busy: LXMFRouter.PropagationTransferState in [.pathRequested, .linkEstablishing, .linkEstablished,
+                                                      .requestSent, .receiving, .responseReceived] {
+        await pass(interval - .seconds(1), clock, store)
+        await store.send(.node(.client(.delegate(.propagationTransferStateChanged(busy, lastResult: nil)))))
+        log.setValue([])
+        await pass(.seconds(1), clock, store)
+        #expect(log.value.isEmpty, "a tick synced while the last report was \(busy)")
+    }
+    for settled: LXMFRouter.PropagationTransferState in [.complete, .idle, .linkFailed, .transferFailed] {
+        await pass(interval - .seconds(1), clock, store)
+        await store.send(.node(.client(.delegate(.propagationTransferStateChanged(settled, lastResult: nil)))))
+        log.setValue([])
+        await pass(.seconds(1), clock, store)
+        #expect(log.value == ["sync"], "no tick sync after \(settled)")
+    }
+    await disconnect(store, tcpID)
+    await store.finish()
+}
+
+/// A second interface coming up does not restart the armed timer (its next tick stays put), and
+/// the timer outlives the first interface going down while another fast one is up.
+/// Mutation: restart the timer on every connect → the tick moves to an interval after the second.
+@MainActor @Test func aSecondInterfaceDoesNotMoveTheTimer() async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let store = try makeStore(clock: clock, log: log)
+    let server = InterfaceID("tcpserver:7")
+    await connect(store, tcpID)
+    await pass(interval - .seconds(100), clock, store)
+    await connect(store, server)
+    log.setValue([])
+    await pass(.seconds(100), clock, store)
+    #expect(log.value == ["sync"], "the tick moved")
+    await disconnect(store, tcpID)
+    #expect(store.state.periodicSyncArmed, "the accepted connection is still up")
+    log.setValue([])
+    await pass(interval, clock, store)
+    #expect(log.value == ["sync"])
+    await disconnect(store, server)
+    await store.finish()
+}
+
+/// iOS background: the timer stops though an interface is still up (here an accepted TCP
+/// connection, which outlives the closing of the hub sockets); the foreground starts it again.
+/// Mutation: drop the background gate → the timer runs in the background.
+@MainActor @Test func theTimerStopsInTheBackgroundAndResumesInFront() async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let store = try makeStore(clock: clock, log: log)
+    let server = InterfaceID("tcpserver:7")
+    await connect(store, server)
+    await store.send(.backgrounded)
+    await store.skipReceivedActions(strict: false)
+    #expect(!store.state.periodicSyncArmed)
+    log.setValue([])
+    await pass(interval * 2, clock, store)
+    #expect(log.value.isEmpty, "a periodic sync ran in the background")
+
+    await store.send(.foregrounded)
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.periodicSyncArmed)
+    log.setValue([])
+    await pass(interval, clock, store)
+    #expect(log.value.contains("sync"))
+    await disconnect(store, server)
+    await store.finish()
+}
+
+/// A tick from a timer that was stopped is ignored, and ends that timer.
+/// Mutation: drop the generation check → the stale tick syncs.
+@MainActor @Test func aStaleTickIsIgnored() async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let store = try makeStore(clock: clock, log: log)
+    await connect(store, tcpID)
+    let stale = store.state.periodicSyncGeneration
+    await disconnect(store, tcpID)
+    await connect(store, tcpID)
+    #expect(store.state.periodicSyncGeneration == stale + 1)
+    log.setValue([])
+    await store.send(.periodicSyncDue(generation: stale))
+    await store.skipReceivedActions(strict: false)
+    #expect(log.value.isEmpty)
+    await disconnect(store, tcpID)
+    await store.finish()
+}
+
+/// The push wake with every TCP node up (the Mac app; an iPhone whose socket is still open) syncs,
+/// since no redial will. Busy, it does not. Mutation: no sync on the push wake → nothing logged.
+@MainActor @Test func aPushWakeWithTCPUpSyncsUnlessBusy() async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let store = try makeStore(clock: clock, log: log)
+    await store.send(.connectTapped)
+    await store.skipReceivedActions(strict: false)
+    await connect(store, tcpID)
+    // The connect's sync has ended (here the router finds no path; in the world it completes).
+    await store.send(.node(.client(.delegate(.propagationTransferStateChanged(.complete, lastResult: 0)))))
+    log.setValue([])
+    await store.send(.pushWake)
+    await store.skipReceivedActions(strict: false)
+    #expect(log.value == ["sync"])
+
+    await store.send(.node(.client(.delegate(.propagationTransferStateChanged(.requestSent, lastResult: nil)))))
+    log.setValue([])
+    await store.send(.pushWake)
+    await store.skipReceivedActions(strict: false)
+    #expect(log.value.isEmpty, "a push wake synced on top of a sync under way")
+    await disconnect(store, tcpID)
+    await store.finish()
+}
+
+/// With the TCP node down, the push wake redials and leaves the sync to that connect.
+/// Mutation: always sync on the push wake → a sync is logged before the connect.
+@MainActor @Test func aPushWakeWithTCPDownLeavesTheSyncToTheRedial() async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let store = try makeStore(clock: clock, log: log)
+    await store.send(.connectTapped)
+    await store.skipReceivedActions(strict: false)
+    await store.send(.pushWake)
+    await store.skipReceivedActions(strict: false)
+    #expect(log.value.isEmpty)
+    await connect(store, tcpID)
+    #expect(log.value == ["sync"])
+    await disconnect(store, tcpID)
+    await store.finish()
+}

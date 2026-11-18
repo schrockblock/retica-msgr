@@ -46,8 +46,12 @@ import ReTiCAMsgrPushService
 //  - iOS, app backgrounded: the banner shows; the `content-available` wake sends `.pushWake`
 //    (redial what is down, drain). iOS's throttling of background wakes is not modelled.
 //  - Mac (`Platform.mac`, an app that is running but not frontmost, as in the menu bar):
-//    `didReceiveRemoteNotification` sends `.pushWake` only, which does not sync while the
-//    interface is up. A frontmost Mac app behaves like an active iPhone; not modelled separately.
+//    `didReceiveRemoteNotification` sends `.pushWake` only, which syncs when every TCP node is
+//    already up (nothing redials, so no `interfaceConnected` would). A frontmost Mac app behaves
+//    like an active iPhone; not modelled separately.
+// Besides the pushes, the app syncs every `AppFeature.propagationSyncInterval` while a TCP or Auto
+// interface is up and it is not backgrounded (iOS); that timer runs on the world clock too, so a
+// long scenario sees a sync (a link to the node, ten minutes of keepalives on it) every interval.
 //  - App not running (`quit()`): the banner shows, nothing runs (the extension has no packets).
 //    This holds only for a user's force-quit, which is all `quit()` models: an app iOS itself
 //    terminated is relaunched in the background for a `content-available` push (`pushWake` →
@@ -578,6 +582,35 @@ final class AppWorld {
     /// to the hub (not by push), oldest first.
     func dataPacketsCarried(to phone: Phone) -> [Data] { socketArrivals[phone.name] ?? [] }
 
+    /// Every packet `phone`'s app wrote to its connection to the hub, oldest first, each with when
+    /// it was written (time since the world began): whether or not it arrived (a lost signal, a
+    /// closed socket), and across relaunches.
+    func packetsWritten(by phone: Phone) -> [(packet: Packet, at: Duration)] {
+        packets(in: phone.port.uplink)
+    }
+
+    /// Every packet the hub wrote to its connection for `phone`, oldest first, whether or not it
+    /// arrived.
+    func packetsWritten(to phone: Phone) -> [(packet: Packet, at: Duration)] {
+        packets(in: hubDownlink(for: phone))
+    }
+
+    private func packets(in socket: WorldSocket?) -> [(packet: Packet, at: Duration)] {
+        guard let socket else { return [] }
+        return socket.out.value.flatMap { frame, writtenAt in
+            var deframer = HDLCDeframer()
+            return deframer.ingest(frame).compactMap(Packet.init(raw:)).map { ($0, sinceStart(writtenAt)) }
+        }
+    }
+
+    /// Link requests `phone` wrote for the world's propagation node: one for every sync that had
+    /// to open a link (a sync on a link already open writes none).
+    func propagationLinkRequests(from phone: Phone) -> [Duration] {
+        packetsWritten(by: phone)
+            .filter { $0.packet.packetType == .linkRequest && $0.packet.destinationHash == propagationNodeAddress }
+            .map(\.at)
+    }
+
     /// DATA and LINKREQUEST packets the hub wrote for `phone`'s delivery destination while its
     /// socket was closed, oldest first, that no `deliverPush` has carried yet.
     func pushesWaiting(for phone: Phone) -> [Data] { pushes[phone.name] ?? [] }
@@ -987,6 +1020,19 @@ final class NodeHost {
         Destination.hash(identityHash: identity.hash, appName: LXMessage.appName, aspects: ["propagation"])
     }
 
+    /// Links the node holds that `phone` opened to it: the responder links whose remote end
+    /// identified as `phone` (a sync identifies its link before it asks for anything).
+    func openLinks(from phone: Phone) -> Int {
+        store.state.client.endpoint.links.filter {
+            $0.role == .responder && $0.status != .closed && $0.remoteIdentity?.hash == phone.identity.hash
+        }.count
+    }
+
+    /// Every link the node holds that someone else opened to it, identified or not.
+    var openResponderLinks: Int {
+        store.state.client.endpoint.links.filter { $0.role == .responder && $0.status != .closed }.count
+    }
+
     /// Starts with node mode on: registers and announces the propagation destination. Start the hub
     /// first.
     func start() async {
@@ -1317,6 +1363,13 @@ final class Phone {
     /// Entries in the push inbox (written by the extension, removed by the app once Transport took
     /// or refused the packet). 0 when the inbox folder does not exist yet.
     var inboxCount: Int { (try? pushStorage.inbox.count()) ?? 0 }
+
+    /// Links the app holds to the world's propagation node, whatever their state short of closed.
+    var openPropagationLinks: Int {
+        store.state.node.client.endpoint.links.filter {
+            $0.destinationHash == world.propagationNodeAddress && $0.status != .closed
+        }.count
+    }
 
     /// Dials of this phone the hub refused (`Hub.refuse`).
     var refusedDials: Int { port.uplink?.refusedDials.value ?? 0 }

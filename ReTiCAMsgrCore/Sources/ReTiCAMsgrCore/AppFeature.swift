@@ -89,6 +89,25 @@ public struct AppFeature {
     /// instances, the Mac app above all, never relaunch. Ten hours keeps well inside the week
     /// a path lives and costs nothing on the network.
     public static let reannounceInterval: Duration = .seconds(10 * 60 * 60)
+    /// How often the app syncs from its propagation node while connected (`periodicSyncDue`).
+    /// Without it, mail stored on the node for a device that stays online arrived only at its next
+    /// connect: the Mac app and an iPhone not registered for pushes stay connected for hours.
+    ///
+    /// Fifteen minutes, longer than ReTiCA's 10-minute PN link inactivity close
+    /// (`LXMFDelivery.linkMaxInactivitySeconds`), on purpose: that close is timed from the link's
+    /// establishment and a sync request on an open link does not move it, so a shorter interval
+    /// lands every other tick on an open link just as it closes and fails the sync. At fifteen
+    /// minutes every periodic sync opens a fresh link, which closes itself five minutes before
+    /// the next. Reference clients sync far less often (NomadNet every 6 h, Sideband every 12 h
+    /// when its periodic sync is turned on); they do not count on it for prompt delivery.
+    public static let propagationSyncInterval: Duration = .seconds(15 * 60)
+
+    /// An interface that is not a slow radio: a TCP client, an accepted TCP connection or an
+    /// AutoInterface peer. The periodic sync runs only while one of these is up: on a LoRa radio
+    /// or a BLE peer alone, a sync every `propagationSyncInterval` would keep the radio busy.
+    static func carriesPeriodicSync(_ id: InterfaceID) -> Bool {
+        id.rawValue.hasPrefix("tcp:") || id.rawValue.hasPrefix("tcpserver:") || id.rawValue.hasPrefix("auto:")
+    }
 
     /// The early deadline for `remaining` seconds of background time: the margin before it, at
     /// least zero, at most the cap.
@@ -206,6 +225,30 @@ public struct AppFeature {
         public var propagationSyncState: LXMFRouter.PropagationTransferState = .idle
         /// The message count the last completed sync reported, nil when none has.
         public var propagationSyncLastResult: Int? = nil
+        /// Set by `.backgrounded`, cleared by `.foregrounded`: the iOS app is in the background,
+        /// where its hub sockets are closed and a push wake covers what the periodic sync would.
+        /// The Mac app never sends either, so it stays false there. Session-only.
+        public var inBackground = false
+        /// The periodic sync timer runs (`periodicSyncEffect`), under `periodicSyncGeneration`.
+        var periodicSyncArmed = false
+        /// Bumped at each start of the periodic sync timer; a tick from an older timer is stale.
+        var periodicSyncGeneration = 0
+
+        /// A sync is under way, as the library last reported it: between the request and
+        /// `complete` or a failure.
+        public var propagationSyncInProgress: Bool {
+            let raw = propagationSyncState.rawValue
+            return raw > LXMFRouter.PropagationTransferState.idle.rawValue
+                && raw < LXMFRouter.PropagationTransferState.complete.rawValue
+        }
+
+        /// Whether the periodic sync should run: a propagation node is configured, an interface
+        /// that is not a slow radio is up, and the iOS app is not in the background.
+        var periodicSyncWanted: Bool {
+            guard !inBackground, let pn = Data(hexString: effectivePropagationNodeHex), pn.count == 16
+            else { return false }
+            return connectedInterfaces.contains { AppFeature.carriesPeriodicSync($0) }
+        }
         /// Retried one-to-one sends still in flight, by hash, with their conversation: when one is
         /// stored or delivered, that conversation's "Message not sent" notification is withdrawn.
         /// Session-only.
@@ -683,6 +726,9 @@ public struct AppFeature {
         /// `reannounceInterval` has passed since launch or the last tick: announce again, so a
         /// hub that lost an earlier announce gets another without a relaunch.
         case reannounceDue
+        /// `propagationSyncInterval` has passed on the periodic sync timer of `generation`: sync
+        /// from the propagation node unless a sync is already under way. Internal.
+        case periodicSyncDue(generation: Int)
         /// The app returned to the foreground. iOS tears the socket down while suspended, so this
         /// re-dials rather than trusting a reconnect timer that could not run while suspended.
         case foregrounded
@@ -961,6 +1007,9 @@ public struct AppFeature {
         case backgroundDeadline
         /// The periodic re-announce ticker, armed at launch for the life of the store.
         case reannounce
+        /// The periodic sync timer of one generation (`periodicSyncEffect`). Per generation, so a
+        /// stale timer can be cancelled by its own tick even if a stop raced its start.
+        case periodicSync(Int)
     }
 
     @Dependency(\.defaultDatabase) var database
@@ -1324,11 +1373,22 @@ public struct AppFeature {
                 // After the re-dial's slot sync, which may have just created the slot. Here, not in
                 // `redialDownNodes`: a push wake must not start AutoInterface (spec §8.5).
                 let autoStart = autoInterfaceForegroundStart(&state)
+                // Back in front: the periodic sync resumes if an interface it rides is still up
+                // (a redial's `interfaceConnected` starts it otherwise).
+                state.inBackground = false
+                let periodicSync = periodicSyncEffect(&state)
                 return .merge(redial, autoStart, .send(.push(.drainInbox)), expiryCatchUp,
-                              endBackgroundTask(&state), release, sync)
+                              endBackgroundTask(&state), release, sync, periodicSync)
 
             case .pushWake:
-                return .merge(redialDownNodes(&state, restartListener: false), .send(.push(.drainInbox)))
+                // A push may say mail is waiting at the node (a "propagated" push), and the Mac app
+                // and an iOS app with its socket still up get nothing else from it: with every TCP
+                // node up there is no redial, so no `interfaceConnected` to sync. Sync then, as a
+                // foreground does, unless a sync is under way (an active iPhone gets
+                // `.propagatedPush` for the same push, just before this). A redial's connect syncs.
+                let sync = tcpDownIDs(state).isEmpty && !state.propagationSyncInProgress
+                    ? propagationSyncEffect(state) : .none
+                return .merge(redialDownNodes(&state, restartListener: false), .send(.push(.drainInbox)), sync)
 
             case .propagatedPush:
                 return propagationSyncEffect(state)
@@ -1458,7 +1518,11 @@ public struct AppFeature {
                 // before then loses a key the announce already published. In the reducer, as the
                 // rotation's own save is, so the two can't be written out of order.
                 saveOwnRatchetRing(state)
+                // No periodic sync in the background: the sockets close, and a push wake syncs.
+                state.inBackground = true
+                let periodicSync = periodicSyncEffect(&state)
                 return .merge(
+                    periodicSync,
                     .cancel(id: CancelID.learnedDebounce),
                     closeOrFinishSending,
                     // iOS only: AutoInterface has no background mode (spec 2026-11-10 §8.5).
@@ -1685,6 +1749,8 @@ public struct AppFeature {
                     effects.append(.send(.node(.client(.endpoint(.enableRelay(state.identity))))))
                     effects.append(.send(.node(.client(.endpoint(.transport(.setRecursivePathRequests(true)))))))
                 }
+                // The connect synced just now (above); the timer's first tick is an interval later.
+                effects.append(periodicSyncEffect(&state))
                 return .merge(effects)
 
             case let .node(.client(.endpoint(.transport(.interfaceDisconnected(interfaceID))))):
@@ -1694,6 +1760,8 @@ public struct AppFeature {
                 // (the last interface departed) does the app become `.disconnected`.
                 state.connectedInterfaces.remove(interfaceID)
                 state.connection = state.connectedInterfaces.isEmpty ? .disconnected : .connected
+                // The last TCP or Auto interface gone: no periodic sync over what is left.
+                let periodicSync = periodicSyncEffect(&state)
                 // A radio going away re-announces us on every TCP interface still up. Peers that
                 // heard our radio-up announce route to us over the radio; a newer announce over TCP
                 // moves them off it now, instead of after a failed send. TCP and BLE departures
@@ -1701,14 +1769,14 @@ public struct AppFeature {
                 // and BLE sessions come and go per peer. Throttled, so a radio flapping at the edge
                 // of range does not trip a hub's announce rate limit.
                 let now = date.now
-                guard state.node.client.deliveryDestinationHash != nil else { return .none }
+                guard state.node.client.deliveryDestinationHash != nil else { return periodicSync }
                 let targets = AppFeature.radioDownAnnounceTargets(departing: interfaceID,
                                                                   connected: state.connectedInterfaces,
                                                                   lastAnnounceAt: state.lastRadioDownAnnounceAt,
                                                                   now: now)
-                guard !targets.isEmpty else { return .none }
+                guard !targets.isEmpty else { return periodicSync }
                 state.lastRadioDownAnnounceAt = now
-                return .merge(targets.map { .send(.node(.client(.announceDeliveryOnInterface($0)))) })
+                return .merge(targets.map { .send(.node(.client(.announceDeliveryOnInterface($0)))) } + [periodicSync])
 
             case let .node(.client(.endpoint(.ble(.delegate(.adapterUnavailable(cause)))))):
                 // A5: the BLE adapter is terminally unavailable. Map the cause to a user-facing alert.
@@ -2930,12 +2998,14 @@ public struct AppFeature {
                 let before = state.effectivePropagationNodeHex
                 state.$propagationNodeHex.withLock { $0 = hex }
                 // While the default is in effect the stored hex is kept for later but not applied.
-                return propagationChangeEffects(state, from: before)
+                let periodicSync = periodicSyncEffect(&state)
+                return .merge(propagationChangeEffects(state, from: before), periodicSync)
 
             case let .setUsePropagationDefault(on):
                 let before = state.effectivePropagationNodeHex
                 state.$usePropagationDefault.withLock { $0 = on }
-                return propagationChangeEffects(state, from: before)
+                let periodicSync = periodicSyncEffect(&state)
+                return .merge(propagationChangeEffects(state, from: before), periodicSync)
 
             case let .addNode(name, host, port, pushHubHex):
                 guard NodeRules.validationError(host: host, port: port, pushHubHex: pushHubHex,
@@ -3024,6 +3094,19 @@ public struct AppFeature {
 
             case .reannounceDue:
                 return .send(.node(.client(.announceDelivery)))
+
+            case let .periodicSyncDue(generation):
+                // A tick from a timer that was stopped (or replaced) ends that timer.
+                guard state.periodicSyncArmed, generation == state.periodicSyncGeneration else {
+                    return .cancel(id: CancelID.periodicSync(generation))
+                }
+                // Every path that changes what the timer depends on re-checks it, but not every
+                // way the effective node can change does: stop here if it is no longer wanted.
+                guard state.periodicSyncWanted else { return periodicSyncEffect(&state) }
+                // Never a second sync on top of one under way (a long download, a slow link): the
+                // router would send a second message-list request on the same link.
+                guard !state.propagationSyncInProgress else { return .none }
+                return .send(.node(.client(.syncFromPropagationNode)))
 
             case let .announceRowTapped(hex):
                 guard let hash = Data(hexString: hex), hash.count == 16 else { return .none }
@@ -3681,6 +3764,34 @@ public struct AppFeature {
                 try await reloadThread(database, openPeer, send)
             }
         })
+    }
+
+    /// Starts the periodic sync timer when it is wanted and not running, stops it when it runs
+    /// and is no longer wanted (`State.periodicSyncWanted`); otherwise nothing. Called wherever an
+    /// input changes: an interface up or down, the background and the foreground, a new
+    /// propagation node. Unlike the re-announce ticker, which runs for the life of the store,
+    /// this one runs only while it can do something, and an armed timer is never restarted, so a
+    /// second interface coming up does not move its next tick.
+    ///
+    /// Each start has its own generation and cancel ID: a `.run`'s cancel ID is registered only
+    /// when its task starts, so a stop that came before a just-started timer's task would miss
+    /// it. Such a timer's first tick finds a stale generation and cancels itself.
+    private func periodicSyncEffect(_ state: inout State) -> Effect<Action> {
+        if state.periodicSyncWanted {
+            guard !state.periodicSyncArmed else { return .none }
+            state.periodicSyncArmed = true
+            state.periodicSyncGeneration += 1
+            let generation = state.periodicSyncGeneration
+            return .run { [clock] send in
+                for await _ in clock.timer(interval: AppFeature.propagationSyncInterval) {
+                    await send(.periodicSyncDue(generation: generation))
+                }
+            }
+            .cancellable(id: CancelID.periodicSync(generation))
+        }
+        guard state.periodicSyncArmed else { return .none }
+        state.periodicSyncArmed = false
+        return .cancel(id: CancelID.periodicSync(state.periodicSyncGeneration))
     }
 
     /// Disconnects every TCP client: the hub's side of a suspended app's socket never goes
