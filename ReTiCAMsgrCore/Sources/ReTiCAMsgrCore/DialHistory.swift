@@ -1,0 +1,263 @@
+import Foundation
+import ComposableArchitecture
+import Network
+import ReTiCAInterfaces
+import ReTiCANode
+import ReTiCATransport
+
+// MARK: - The network the device is on
+
+/// The kind of network the device's default route goes over, as the dial history records it.
+public enum NetworkType: String, Codable, Equatable, Sendable {
+    case wifi, cellular, wired, other
+    /// No usable route at all.
+    case noNetwork = "none"
+
+    /// `path` as one of the five: unsatisfied is `none`; otherwise the first of Wi-Fi, cellular,
+    /// wired Ethernet the path uses, else `other` (a VPN alone, loopback, …).
+    init(path: NWPath) {
+        guard path.status == .satisfied else {
+            self = .noNetwork
+            return
+        }
+        if path.usesInterfaceType(.wifi) {
+            self = .wifi
+        } else if path.usesInterfaceType(.cellular) {
+            self = .cellular
+        } else if path.usesInterfaceType(.wiredEthernet) {
+            self = .wired
+        } else {
+            self = .other
+        }
+    }
+}
+
+/// Reads the network the device is on now. The live value runs one `NWPathMonitor` for the life of
+/// the process; tests set what it reports.
+public struct NetworkPathClient: Sendable {
+    public var current: @Sendable () -> NetworkType
+
+    public init(current: @escaping @Sendable () -> NetworkType) {
+        self.current = current
+    }
+}
+
+/// One `NWPathMonitor`, started on first use, holding the latest path it reported.
+private final class LivePathMonitor: @unchecked Sendable {
+    static let shared = LivePathMonitor()
+    private let monitor = NWPathMonitor()
+    private let latest = LockIsolated<NetworkType?>(nil)
+
+    private init() {
+        let latest = latest
+        monitor.pathUpdateHandler = { latest.setValue(NetworkType(path: $0)) }
+        monitor.start(queue: DispatchQueue(label: "com.reticamsgr.network-path"))
+    }
+
+    /// The last reported path; before the first report, the monitor's current path.
+    var current: NetworkType { latest.value ?? NetworkType(path: monitor.currentPath) }
+}
+
+extension NetworkPathClient: DependencyKey {
+    public static let liveValue = NetworkPathClient(current: { LivePathMonitor.shared.current })
+    public static let testValue = NetworkPathClient(current: { .other })
+}
+
+extension DependencyValues {
+    public var networkPath: NetworkPathClient {
+        get { self[NetworkPathClient.self] }
+        set { self[NetworkPathClient.self] = newValue }
+    }
+}
+
+// MARK: - The dial history
+
+/// One TCP dial of a node: when the app issued it, why, on what network, and how it ended.
+public struct DialRecord: Codable, Equatable, Sendable {
+    /// Why the dial was made.
+    public enum Reason: String, Codable, Equatable, Sendable {
+        /// `.onLaunch`'s start of the endpoint.
+        case launch
+        /// The app came back to the screen (`.foregrounded`).
+        case foreground
+        /// A push woke the app (`.pushWake`).
+        case pushWake
+        /// The library's own redial after a drop (`TCPClientInterface.reconnectDelay`), or any
+        /// dial the app did not issue.
+        case reconnect
+        /// The person's Connect, or a node edit in Settings.
+        case settings
+    }
+
+    public enum Outcome: Codable, Equatable, Sendable {
+        /// The socket came up, this many seconds after the dial was issued.
+        case online(after: TimeInterval)
+        /// The dial ended without a connection.
+        case failed(String)
+        /// A newer dial of the same node replaced it while it was still connecting.
+        case superseded
+    }
+
+    /// Increases by one per dial across launches; identifies the record while it is in flight.
+    public var serial: Int
+    /// Wall-clock time the dial was issued.
+    public var at: Date
+    /// What was dialed, `host:port`.
+    public var node: String
+    public var reason: Reason
+    /// The device's network when the dial was issued.
+    public var network: NetworkType
+    /// Nil while the dial is still connecting.
+    public var outcome: Outcome?
+
+    /// How many dials the history keeps, the newest.
+    public static let historyLimit = 200
+
+    /// The outcome given to a dial of an earlier process that had none: the process ended (iOS
+    /// killed it, or it crashed) while the dial was still connecting.
+    public static let endedWithTheApp = Outcome.failed("the app ended while it was connecting")
+}
+
+/// A dial with no outcome yet.
+struct DialInFlight: Equatable {
+    var serial: Int
+    var issuedAt: Date
+    /// Its `.connect` has reached the interface. Until then the app has issued it (a launch's
+    /// dial waits for the launch's reads) and the slot may still read `.disconnected`.
+    var reached: Bool
+}
+
+extension AppFeature {
+    /// How long a dial may stay connecting before a foreground or push wake dials the node again.
+    /// A second `.connect` while the first is connecting replaces it (`TCPClientInterface` is
+    /// `cancelInFlight`) and costs the hub a second connection and its announce, so a young dial
+    /// is left alone; but a dial stuck connecting is the person's to escape by coming back to the
+    /// app (field report 2026-11-18, H1), so an old one is not.
+    public static let stuckDialTimeout: TimeInterval = 20
+}
+
+/// When a dial is issued and on what network: read only when there is a dial to record, so an
+/// action that dials nothing reads neither `\.date` nor the network.
+struct DialStamp {
+    let now: Date
+    let network: NetworkType
+}
+
+extension AppFeature.State {
+    /// Records a dial of each of `ids` the app is about to issue. A dial of the same node still in
+    /// flight is superseded by it.
+    mutating func recordDialsIssued(_ ids: some Collection<InterfaceID>, reason: DialRecord.Reason,
+                                    stamp: () -> DialStamp) {
+        guard !ids.isEmpty else { return }
+        let stamp = stamp()
+        let now = stamp.now
+        let network = stamp.network
+        for id in ids {
+            guard let slot = node.client.endpoint.tcpClients[id: id] else { continue }
+            if let old = dialsInFlight[id] { setDialOutcome(serial: old.serial, .superseded) }
+            let serial = (dialHistory.last?.serial ?? 0) + 1
+            let record = DialRecord(serial: serial, at: now, node: slot.interface.connectionKey,
+                                    reason: reason, network: network, outcome: nil)
+            $dialHistory.withLock { history in
+                history.append(record)
+                if history.count > DialRecord.historyLimit {
+                    history.removeFirst(history.count - DialRecord.historyLimit)
+                }
+            }
+            dialsInFlight[id] = DialInFlight(serial: serial, issuedAt: now, reached: false)
+        }
+    }
+
+    /// Gives every recorded dial that has no outcome and is not in flight in this process the
+    /// outcome `DialRecord.endedWithTheApp`.
+    mutating func closeDialsOfAnEarlierProcess() {
+        let live = Set(dialsInFlight.values.map(\.serial))
+        guard dialHistory.contains(where: { $0.outcome == nil && !live.contains($0.serial) }) else { return }
+        $dialHistory.withLock { history in
+            for index in history.indices where history[index].outcome == nil && !live.contains(history[index].serial) {
+                history[index].outcome = DialRecord.endedWithTheApp
+            }
+        }
+    }
+
+    mutating func setDialOutcome(serial: Int, _ outcome: DialRecord.Outcome) {
+        $dialHistory.withLock { history in
+            guard let index = history.lastIndex(where: { $0.serial == serial }) else { return }
+            history[index].outcome = outcome
+        }
+    }
+
+    /// Ends the dial in flight for `id`, if any, with `outcome`. Only a dial whose `.connect` has
+    /// reached the interface can end: an event on the slot before that belongs to the connection
+    /// the dial is about to replace.
+    mutating func endDial(_ id: InterfaceID, _ outcome: (DialInFlight) -> DialRecord.Outcome) {
+        guard let dial = dialsInFlight[id], dial.reached else { return }
+        dialsInFlight[id] = nil
+        setDialOutcome(serial: dial.serial, outcome(dial))
+    }
+
+    /// The TCP slots a foreground or push wake dials: those not online, except one whose dial in
+    /// flight is younger than `stuckDialTimeout` (connecting, or issued and still on its way to
+    /// the interface, as a launch's dial is while the launch's reads run).
+    func tcpSlotsToRedial(now: Date) -> [InterfaceID] {
+        node.client.endpoint.tcpClients.compactMap { slot in
+            guard slot.interface.status != .online, !connectedInterfaces.contains(slot.id) else { return nil }
+            if let dial = dialsInFlight[slot.id],
+               now.timeIntervalSince(dial.issuedAt) < AppFeature.stuckDialTimeout {
+                return nil
+            }
+            return slot.id
+        }
+    }
+}
+
+extension AppFeature {
+    /// Now and the network now, for the dial history.
+    func dialStamp() -> DialStamp {
+        DialStamp(now: date.now, network: networkPath.current())
+    }
+
+    /// Records `ids` as dialed now for `reason`; the caller issues the dials.
+    func recordDials(_ ids: some Collection<InterfaceID>, _ reason: DialRecord.Reason, _ state: inout State) {
+        state.recordDialsIssued(ids, reason: reason, stamp: dialStamp)
+    }
+
+    /// The slots `.endpoint(.start)` dials: every TCP slot the node list wants (a stale one is
+    /// removed before the start reaches it).
+    static func startDialIDs(_ state: State) -> [InterfaceID] {
+        var wanted = Set(state.enabledNodes.map(\.interfaceID))
+        if let pending = state.pendingUnregister { wanted.insert(pending.interfaceID) }
+        return state.node.client.endpoint.tcpClients.ids.filter { wanted.contains($0) }
+    }
+
+    /// Follows every TCP dial to its outcome. It runs after the child reducers, so a slot's status
+    /// is already the new one.
+    func reduceDialHistory(_ state: inout State, _ action: Action) {
+        guard case let .node(.client(.endpoint(endpoint))) = action else { return }
+        switch endpoint {
+        case let .tcpClients(.element(id, .interface(.connect))):
+            if var dial = state.dialsInFlight[id], !dial.reached {
+                // The dial the app recorded when it issued it.
+                dial.reached = true
+                state.dialsInFlight[id] = dial
+            } else {
+                // A dial the app did not issue: the library's redial after a drop.
+                recordDials([id], .reconnect, &state)
+                state.dialsInFlight[id]?.reached = true
+            }
+        case let .tcpClients(.element(id, .interface(.connectionEvent(.connected)))):
+            let now = date.now
+            state.endDial(id) { .online(after: max(0, now.timeIntervalSince($0.issuedAt))) }
+        case let .tcpClients(.element(id, .interface(.connectionEvent(.disconnected(reason))))):
+            state.endDial(id) { _ in .failed(reason ?? "disconnected") }
+        case let .tcpClients(.element(id, .interface(.disconnect))):
+            state.endDial(id) { _ in .failed("closed by the app") }
+        case let .removeTCPClient(id):
+            if let dial = state.dialsInFlight.removeValue(forKey: id) {
+                state.setDialOutcome(serial: dial.serial, .failed("node removed"))
+            }
+        default:
+            break
+        }
+    }
+}

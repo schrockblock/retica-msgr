@@ -56,6 +56,11 @@ private final class WorldSocket: Sendable {
     let refusedUntil = LockIsolated<TestClock<Duration>.Instant?>(nil)
     /// Dials the far end refused.
     let refusedDials = LockIsolated(0)
+    /// A dial made before this instant of the world clock reaches nothing: it neither connects nor
+    /// fails, as a SYN into a network with no route back (`Hub.stall`).
+    let stalledUntil = LockIsolated<TestClock<Duration>.Instant?>(nil)
+    /// Every dial, in order: when (world clock) and whether the far end took it.
+    let dials = LockIsolated<[(at: TestClock<Duration>.Instant, accepted: Bool)]>([])
     private let clock: TestClock<Duration>
 
     private struct Channel {
@@ -93,8 +98,19 @@ private final class WorldSocket: Sendable {
                 channel.input = input
                 down.setValue(true)
                 refusedDials.withValue { $0 += 1 }
+                dials.withValue { $0.append((now, false)) }
                 return stream
             }
+            if let until = stalledUntil.value, now < until {
+                // Nothing ever arrives on it and it never ends: the dial stays `.connecting`.
+                let (stream, input) = AsyncStream<TCPEvent>.makeStream()
+                channel.stream = stream
+                channel.input = input
+                down.setValue(true)
+                dials.withValue { $0.append((now, false)) }
+                return stream
+            }
+            dials.withValue { $0.append((now, true)) }
             if channel.opens == 1 { return channel.stream }
             let (stream, input) = AsyncStream<TCPEvent>.makeStream()
             input.yield(.connected)
@@ -107,6 +123,14 @@ private final class WorldSocket: Sendable {
 
     /// The owner closed it. The other end is never told (a hub sees a dormant interface).
     func close() { down.setValue(true) }
+
+    /// The far end reset the connection: the owner hears `.disconnected` and the stream ends.
+    func reset() {
+        down.setValue(true)
+        let input = channel.value.input
+        input.yield(.disconnected(reason: "connection reset by peer"))
+        input.finish()
+    }
 
     /// The pool key the owning store dials it by (`TCPClientInterface.State.connectionKey`).
     var key: String { "\(host):\(WorldSocket.port)" }
@@ -218,6 +242,15 @@ final class AppWorld {
 
     /// Virtual time since the world began.
     var elapsed: Duration { epoch.duration(to: clock.now) }
+
+    /// The instant the world began.
+    var epochInstant: TestClock<Duration>.Instant { epoch }
+
+    /// The wall-clock date of now, as every store's `\.date` reads it.
+    var now: Date {
+        let d = elapsed.components
+        return AppWorld.base.addingTimeInterval(Double(d.seconds) + Double(d.attoseconds) / 1e18)
+    }
 
     /// The `lxmf.propagation` address of the world's propagation node.
     var propagationNodeAddress: Data {
@@ -514,6 +547,32 @@ final class Hub {
     func refuse(_ phone: Phone, forSeconds seconds: Int) {
         phone.port.uplink?.refusedUntil.setValue(world.clock.now.advanced(by: .seconds(seconds)))
     }
+
+    /// `phone`'s dials made in the next `seconds` of world time reach nothing: each stays
+    /// connecting for ever (it neither connects nor fails), as on a network with no route to the
+    /// hub. A dial made after that connects as usual; a stalled one stays stalled.
+    func stall(_ phone: Phone, forSeconds seconds: Int) {
+        phone.port.uplink?.stalledUntil.setValue(world.clock.now.advanced(by: .seconds(seconds)))
+    }
+
+    /// The hub resets `phone`'s connection: the app hears the drop and its socket is down.
+    func resetConnection(of phone: Phone) {
+        phone.port.uplink?.reset()
+    }
+
+    /// One dial of a phone, as the hub's log would show it (refused and stalled dials included).
+    struct Dial: Equatable {
+        /// World time since the world began.
+        let at: Duration
+        /// The hub took the connection (not refused, not stalled).
+        let accepted: Bool
+    }
+
+    /// Every dial `phone` has made to the hub, oldest first.
+    func dials(from phone: Phone) -> [Dial] {
+        let start = world.epochInstant
+        return (phone.port.uplink?.dials.value ?? []).map { Dial(at: start.duration(to: $0.at), accepted: $0.accepted) }
+    }
 }
 
 /// The LXMF propagation node beside the hub.
@@ -576,6 +635,8 @@ final class Phone {
     let badgeValues = LockIsolated<[Int]>([])
     /// Background time iOS grants when the app asks, in seconds of world time; nil grants none.
     let backgroundTimeGranted = LockIsolated<Int?>(25)
+    /// The network the phone is on, as the app's path monitor (`\.networkPath`) reports it.
+    let network = LockIsolated<NetworkType>(.wifi)
     /// Background tasks begun and ended, by id, in order.
     let backgroundTasksBegun = LockIsolated<[Int]>([])
     let backgroundTasksEnded = LockIsolated<[Int]>([])
@@ -655,6 +716,7 @@ final class Phone {
         let uuidDraws = uuidDraws
         let wiring = wiring
         let backgroundTask = backgroundTaskClient()
+        let network = network
         // Fresh per process: `unreadCounts` is `@Shared(.inMemory)`.
         let processMemory = InMemoryStorage()
         let store = TestStore(initialState: Phone.initialState(identity: identity, pushStorage: pushStorage)) {
@@ -677,6 +739,7 @@ final class Phone {
             $0.localNotifications = .recording(into: notifications, removed: withdrawn)
             $0.badge = .recording(into: badgeValues)
             $0.backgroundTask = backgroundTask
+            $0.networkPath = NetworkPathClient(current: { network.value })
             // The iOS app writes the sender directory the Notification Service Extension reads.
             $0.senderDirectoryWriter = SenderDirectoryWriter(isEnabled: true) { try $0.save($1) }
             $0.ownRatchetStore = ratchets ? .live(ops: keychain.ops) : .inert
@@ -747,9 +810,7 @@ final class Phone {
     /// With `ratchets`, the app's own ratchet ring must then be in the Keychain, read the way the
     /// Notification Service Extension reads it.
     func launch() async {
-        #expect(world.hubIsOnline, "\(name) launched before the hub was online")
-        world.connect(port)
-        await store.send(.onLaunch)
+        await open()
         let registered = await world.advance(upTo: 30) {
             self.store.state.node.client.deliveryDestinationHash != nil
         }
@@ -758,6 +819,15 @@ final class Phone {
             let saved = await world.advance(upTo: 30) { !self.savedRatchetRing.isEmpty }
             #expect(saved, "\(name)'s app saved no ratchet ring to its Keychain")
         }
+    }
+
+    /// The first half of `launch()`: the process starts and `.onLaunch` is sent, and nothing is
+    /// waited for. The launch's work (its database reads, then the dial) is still in flight, as it
+    /// is when iOS makes the scene active a moment later (`.foregrounded`).
+    func open() async {
+        #expect(world.hubIsOnline, "\(name) launched before the hub was online")
+        world.connect(port)
+        await store.send(.onLaunch)
     }
 
     /// The own ratchet ring of the delivery destination as the Keychain holds it, `[]` when none
@@ -844,6 +914,16 @@ final class Phone {
 
     /// Dials of this phone the hub refused (`Hub.refuse`).
     var refusedDials: Int { port.uplink?.refusedDials.value ?? 0 }
+
+    /// The text the person shares from Settings → Diagnostics, taken now.
+    var diagnosticsText: String { DiagnosticsSnapshot(from: store.state, at: world.now).text }
+
+    /// The rows of the DIALS section of `diagnosticsText`, oldest first.
+    var exportedDialLines: [String] {
+        let lines = diagnosticsText.components(separatedBy: "\n")
+        guard let header = lines.firstIndex(where: { $0.hasPrefix("DIALS") }) else { return [] }
+        return Array(lines[(header + 1)...].prefix { $0.hasPrefix("  ") })
+    }
 
     // MARK: The notification extension
 

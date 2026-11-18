@@ -85,6 +85,7 @@ public struct DiagnosticsSnapshot: Equatable {
             Self.peersLayer(state, at: date, rowLimit: tableRowLimit),
             Self.linksLayer(state, at: date),
             Self.deliveryLayer(state),
+            Self.dialsLayer(state, at: date, rowLimit: tableRowLimit),
         ]
         self.layers = layers
     }
@@ -1032,6 +1033,57 @@ extension DiagnosticsSnapshot {
         switch resend {
         case .opportunistic:       return false   // packet-addressed; no link involved
         case .direct, .propagated: return true
+        }
+    }
+}
+
+// MARK: - Dials
+
+extension DiagnosticsSnapshot {
+    /// The dial history (`AppFeature.State.dialHistory`), oldest first: one row per TCP dial with
+    /// the wall-clock time it was issued, the node, why, how it ended and the network at the time.
+    /// It is persisted, so it reaches back past the relaunch that clears a stuck state: a dial
+    /// stuck connecting and a network with no route to the hub look alike in a snapshot taken
+    /// after recovery, and different here (field report 2026-11-18, "The diagnostic file").
+    ///
+    /// UNTRUSTED TEXT: a failure reason comes from the socket layer; it is rendered in ROWS only.
+    static func dialsLayer(_ state: AppFeature.State, at date: Date, rowLimit: Int = .max) -> Layer {
+        let title = "Dials"
+        let history = state.dialHistory
+        let listed = history.suffix(max(0, min(rowLimit, history.count)))
+        var rows: [Row] = []
+        if history.isEmpty {
+            rows = [Row("(none)", "no dials recorded")]
+        } else if history.count > listed.count {
+            rows.append(Row("(\(history.count - listed.count) earlier)",
+                            "not shown here — the shared text lists every dial"))
+        }
+        rows += listed.map { dial in
+            Row(timestamp.string(from: dial.at),
+                "node=\(dial.node) reason=\(dial.reason.rawValue) "
+                + "outcome=\(describe(dial.outcome, since: dial.at, now: date)) net=\(dial.network.rawValue)")
+        }
+
+        // Counted over the whole history, listed or not.
+        let stuck = history.filter {
+            $0.outcome == nil && date.timeIntervalSince($0.at) >= AppFeature.stuckDialTimeout
+        }.count
+        guard stuck == 0 else {
+            return Layer(title: title, health: .warn,
+                         reason: "\(stuck) \(pluralize(stuck, "dial", "dials")) connecting for longer than "
+                                 + "\(Int(AppFeature.stuckDialTimeout)) s",
+                         rows: rows)
+        }
+        return Layer(title: title, health: .ok, reason: nil, rows: rows)
+    }
+
+    /// `online(0.4s)`, `failed(<reason>)`, `superseded`, or `connecting(12s)` while in flight.
+    static func describe(_ outcome: DialRecord.Outcome?, since start: Date, now: Date) -> String {
+        switch outcome {
+        case let .online(after):  return "online(" + String(format: "%.1fs", after) + ")"
+        case let .failed(reason): return "failed(\(reason))"
+        case .superseded:         return "superseded"
+        case nil:                 return "connecting(\(age(start.timeIntervalSince1970, now.timeIntervalSince1970)))"
         }
     }
 }

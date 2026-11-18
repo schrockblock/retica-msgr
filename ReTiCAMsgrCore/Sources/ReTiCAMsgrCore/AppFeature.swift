@@ -140,6 +140,13 @@ public struct AppFeature {
         /// interface into one bool, so a single BLE peer dropping marked the whole app offline while
         /// TCP stayed healthy (punch-list A4).
         public var connectedInterfaces: Set<InterfaceID> = []
+        /// Every TCP dial with its reason and outcome, oldest first, the last
+        /// `DialRecord.historyLimit`. Persisted so it survives the relaunch that clears a stuck
+        /// state, and exported by the diagnostics (field report 2026-11-18, "The diagnostic file").
+        @Shared(.fileStorage(AppFeature.dialHistoryFileURL)) public var dialHistory: [DialRecord] = []
+        /// The dial of each TCP slot that has no outcome yet. Session-only: a dial of an earlier
+        /// process is closed at launch (`DialRecord.endedWithTheApp`).
+        var dialsInFlight: [InterfaceID: DialInFlight] = [:]
         /// When a radio going down last re-announced us over TCP (`radioDownAnnounceInterval`).
         var lastRadioDownAnnounceAt: Date? = nil
         /// Set when the BLE adapter is terminally unavailable (permission denied / no radio); drives
@@ -979,6 +986,8 @@ public struct AppFeature {
     @Dependency(\.meshCoreKeyStore) var meshCoreKeyStore
     @Dependency(\.ownRatchetStore) var ownRatchetStore
     @Dependency(\.tunnelIdentityStore) var tunnelIdentityStore
+    /// The network the device is on, for the dial history.
+    @Dependency(\.networkPath) var networkPath
 
     /// Path expiry for pruning `learnedDestinationRows`, taken from the library rather than copied.
     ///
@@ -1025,6 +1034,7 @@ public struct AppFeature {
     /// Where the node list lives: `<Application Support>/nodes.json`.
     public static let nodesFileURL = URL.applicationSupportDirectory.appending(path: "nodes.json")
     public static let draftsFileURL = URL.applicationSupportDirectory.appending(path: "drafts.json")
+    public static let dialHistoryFileURL = URL.applicationSupportDirectory.appending(path: "dial-history.json")
     /// A slow LoRa radio's interface: a Meshtastic (`meshtastic:`), MeshCore (`meshcore:`) or RNode
     /// (`rnode:`) slot. The profile photo doesn't ride on these alone, and one going down
     /// re-announces over TCP.
@@ -1067,6 +1077,12 @@ public struct AppFeature {
         BindingReducer()
         Scope(state: \.node, action: \.node) { LXMFServiceNode() }
         Scope(state: \.push, action: \.push) { PushFeature() }
+        // Before the arms below, which issue dials of their own: this one follows the dials that
+        // reached a slot (its status is already the new one) to their outcomes.
+        Reduce { state, action in
+            reduceDialHistory(&state, action)
+            return .none
+        }
         Reduce { state, action in
             switch action {
             case .onLaunch:
@@ -1092,6 +1108,12 @@ public struct AppFeature {
                     state.connection = .connecting
                 }
                 let sync = syncEndpointNodes(&state)
+                // The dial history: a dial the last process left connecting ended with it, and
+                // the start below dials every node, recorded now so that a `.foregrounded` arriving
+                // while the launch's reads still run (iOS makes the scene active at once) finds
+                // the dial in flight and leaves it alone.
+                state.closeDialsOfAnEarlierProcess()
+                recordDials(Self.startDialIDs(state), .launch, &state)
                 let enableRatchets = enableOwnRatchetsEffect(&state)
                 let tunnelIdentity = setTunnelIdentityEffect(state)
                 // Every `reannounceInterval` for the life of the store (see the constant), timed
@@ -1320,7 +1342,8 @@ public struct AppFeature {
                 // A stopped AutoInterface slot starts afresh below; its old notices (a denial among
                 // them) go first, so the re-dial's `somethingWillDial` counts it again.
                 resetAutoInterfaceNoticesIfStopped(&state)
-                let redial = redialDownNodes(&state, restartListener: resumed)
+                let redial = redialDownNodes(&state, restartListener: resumed, reason: .foreground,
+                                             stamp: dialStamp)
                 // After the re-dial's slot sync, which may have just created the slot. Here, not in
                 // `redialDownNodes`: a push wake must not start AutoInterface (spec §8.5).
                 let autoStart = autoInterfaceForegroundStart(&state)
@@ -1328,7 +1351,8 @@ public struct AppFeature {
                               endBackgroundTask(&state), release, sync)
 
             case .pushWake:
-                return .merge(redialDownNodes(&state, restartListener: false), .send(.push(.drainInbox)))
+                return .merge(redialDownNodes(&state, restartListener: false, reason: .pushWake, stamp: dialStamp),
+                              .send(.push(.drainInbox)))
 
             case .propagatedPush:
                 return propagationSyncEffect(state)
@@ -1571,6 +1595,8 @@ public struct AppFeature {
                     state.connection = .connecting
                 }
                 let sync = syncEndpointNodes(&state)
+                // `.start` dials every node, a live one too.
+                recordDials(Self.startDialIDs(state), .settings, &state)
                 return .merge(
                     .concatenate(sync.removals, sync.radios, .send(.node(.client(.endpoint(.start))))),
                     heldPushSyncEffects(state)
@@ -2945,7 +2971,7 @@ public struct AppFeature {
                                       host: cleanHost, port: port, enabled: true, pushHubHex: hex)
                 let before = state.pushNode
                 state.$nodes.withLock { $0 = NodeRules.enforceOnePushNode($0 + [entry], keeping: entry.id) }
-                return nodeChangeEffects(&state, from: before)
+                return nodeChangeEffects(&state, from: before, stamp: dialStamp)
 
             case let .updateNode(updated):
                 guard let index = state.nodes.firstIndex(where: { $0.id == updated.id }),
@@ -2965,7 +2991,7 @@ public struct AppFeature {
                     nodes = NodeRules.enforceOnePushNode(nodes, keeping: entry.id)
                     nodes = NodeRules.restoringDefaultPushHex(nodes)
                 }
-                return nodeChangeEffects(&state, from: before)
+                return nodeChangeEffects(&state, from: before, stamp: dialStamp)
 
             case let .removeNode(id):
                 guard let entry = state.nodes.first(where: { $0.id == id }), !entry.isBuiltIn else { return .none }
@@ -2974,7 +3000,7 @@ public struct AppFeature {
                     nodes.removeAll { $0.id == id }
                     nodes = NodeRules.restoringDefaultPushHex(nodes)
                 }
-                return nodeChangeEffects(&state, from: before)
+                return nodeChangeEffects(&state, from: before, stamp: dialStamp)
 
             case let .setNodeEnabled(id, enabled):
                 guard let index = state.nodes.firstIndex(where: { $0.id == id }),
@@ -2982,14 +3008,14 @@ public struct AppFeature {
                 else { return .none }
                 let before = state.pushNode
                 state.$nodes.withLock { $0[index].enabled = enabled }
-                return nodeChangeEffects(&state, from: before)
+                return nodeChangeEffects(&state, from: before, stamp: dialStamp)
 
             case .pushRegistrationSettled:
                 // The deferred half of a node edit (backlog item 1): the old hub's unregister
                 // settled, so the slots can change and push can be re-pointed.
                 guard state.pendingUnregister != nil else { return .none }
                 state.pendingUnregister = nil
-                return nodeChangeEffects(&state)
+                return nodeChangeEffects(&state, stamp: dialStamp)
 
             case let .setDisplayName(name):
                 // Persist the TRIMMED value so local state and the wire agree, and so
@@ -4271,8 +4297,9 @@ private func heldPushSyncEffects(_ state: AppFeature.State) -> Effect<AppFeature
 
 /// After a node edit: slots removed, then new ones dialed, then push re-pointed, in that order
 /// (`.concatenate`), so a departing slot is never dialed and the receives are deterministic.
-private func nodeChangeEffects(_ state: inout AppFeature.State) -> Effect<AppFeature.Action> {
+private func nodeChangeEffects(_ state: inout AppFeature.State, stamp: () -> DialStamp) -> Effect<AppFeature.Action> {
     let sync = syncEndpointNodes(&state)
+    state.recordDialsIssued(sync.added, reason: .settings, stamp: stamp)
     return .concatenate(sync.removals, sync.radios, connectEffects(sync.added), heldPushSyncEffects(state))
 }
 
@@ -4286,7 +4313,8 @@ private func nodeChangeEffects(_ state: inout AppFeature.State) -> Effect<AppFea
 /// with the awaited slot kept and the re-point held if an earlier edit's unregister is still in
 /// flight (`syncEndpointNodes`, `heldPushSyncEffects`); a second qualifying edit replaces it, and
 /// its `.start` cancels the earlier attempt, whose own finish then settles both.
-private func nodeChangeEffects(_ state: inout AppFeature.State, from before: NodeEntry?) -> Effect<AppFeature.Action> {
+private func nodeChangeEffects(_ state: inout AppFeature.State, from before: NodeEntry?,
+                               stamp: () -> DialStamp) -> Effect<AppFeature.Action> {
     if state.push.enabled, let before, let oldHex = before.pushHubHex,
        oldHex != state.pushNode?.pushHubHex,
        let hub = Data(hexString: oldHex), hub.count == 16,
@@ -4297,7 +4325,7 @@ private func nodeChangeEffects(_ state: inout AppFeature.State, from before: Nod
         }
         return .send(.unregisterFromHub(hub))
     }
-    return nodeChangeEffects(&state)
+    return nodeChangeEffects(&state, stamp: stamp)
 }
 
 /// Re-points the router when the EFFECTIVE propagation node changed to a valid address. There is
@@ -4343,7 +4371,14 @@ private func propagationSyncEffect(_ state: AppFeature.State) -> Effect<AppFeatu
 /// Also restarts a stopped or unavailable Meshtastic, MeshCore or RNode radio slot (never one a swap
 /// is replacing, never a MeshCore radio that failed on policy, and never an RNode whose failure only
 /// the user can fix).
-private func redialDownNodes(_ state: inout AppFeature.State, restartListener: Bool) -> Effect<AppFeature.Action> {
+///
+/// A TCP node is dialed only when its slot is down, or its dial has been connecting longer than
+/// `AppFeature.stuckDialTimeout` (`tcpSlotsToRedial`): a second `.connect` while the first is
+/// connecting replaces it, which cost the hub a second connection and announce on every cold
+/// launch (iOS sends `.foregrounded` while the launch's dial is still on its way). Each dial is
+/// recorded in the dial history with `reason`.
+private func redialDownNodes(_ state: inout AppFeature.State, restartListener: Bool,
+                             reason: DialRecord.Reason, stamp: () -> DialStamp) -> Effect<AppFeature.Action> {
     let sync = syncEndpointNodes(&state)
     let radioRestart = radioRestartEffect(.meshtastic, state)
     let meshCoreRestart = radioRestartEffect(.meshCore, state)
@@ -4359,7 +4394,13 @@ private func redialDownNodes(_ state: inout AppFeature.State, restartListener: B
     if state.connectedInterfaces.isEmpty, state.somethingWillDial {
         state.connection = .connecting
     }
-    var dials: [Effect<AppFeature.Action>] = [connectEffects(down)]
+    var redial: [InterfaceID] = []
+    if !down.isEmpty {
+        let stamp = stamp()
+        redial = state.tcpSlotsToRedial(now: stamp.now)
+        state.recordDialsIssued(redial, reason: reason, stamp: { stamp })
+    }
+    var dials: [Effect<AppFeature.Action>] = [connectEffects(redial)]
     if let server = state.node.client.endpoint.tcpServer,
        restartListener || server.interface.status != .listening {
         dials.append(.send(.node(.client(.endpoint(.tcpServer(.start))))))
