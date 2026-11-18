@@ -112,6 +112,16 @@ private final class WorldSocket: Sendable {
     /// The owner closed it. The other end is never told (a hub sees a dormant interface).
     func close() { down.setValue(true) }
 
+    /// The connection breaks under its owner (a reset from the far end, a lost route): the owner's
+    /// open stream reports `.disconnected` and ends, and the socket is down until the next open.
+    func drop() {
+        channel.withValue { channel in
+            channel.input.yield(.disconnected(reason: "connection reset by peer"))
+            channel.input.finish()
+        }
+        down.setValue(true)
+    }
+
     /// The pool key the owning store dials it by (`TCPClientInterface.State.connectionKey`).
     var key: String { "\(host):\(WorldSocket.port)" }
 }
@@ -574,6 +584,14 @@ final class Hub {
     func refuse(_ phone: Phone, forSeconds seconds: Int) {
         phone.port.uplink?.refusedUntil.setValue(world.clock.now.advanced(by: .seconds(seconds)))
     }
+
+    /// The hub resets `phone`'s connection (the app sees `.disconnected`; nothing the app does
+    /// closed it) and refuses its dials for the next `seconds` of world time (`refuse`), so the
+    /// app's redial, 5 s after each failed dial, gets through only after that.
+    func drop(_ phone: Phone, refusingRedialsForSeconds seconds: Int) {
+        refuse(phone, forSeconds: seconds)
+        phone.port.uplink?.drop()
+    }
 }
 
 /// The LXMF propagation node beside the hub.
@@ -905,6 +923,10 @@ final class Phone {
     /// Dials of this phone the hub refused (`Hub.refuse`).
     var refusedDials: Int { port.uplink?.refusedDials.value ?? 0 }
 
+    /// The app's connection to the hub is closed (the app closed it, it dropped, or a dial was
+    /// refused) and not yet dialed again.
+    var hubSocketIsClosed: Bool { port.uplink?.down.value ?? true }
+
     // MARK: The notification extension
 
     /// A push carrying `packets` (at most 8, as the hub batches) reaches the phone, and the
@@ -1053,9 +1075,10 @@ final class Phone {
     /// Types `text` into the open chat's composer and taps Send. Returns the hash (hex) of the row
     /// the send stored. Unless `sendEnabled` is false, the chat must be `other`'s and its Send button
     /// enabled (the view's `canSend`: the peer routes now), so no scenario sends what a person could
-    /// not.
+    /// not. `thenBackground`: the person leaves the app the moment they tap Send (`.backgrounded`
+    /// follows `.sendTapped` before anything else runs).
     @discardableResult
-    func send(_ text: String, to other: Phone, sendEnabled: Bool = true) async throws -> String {
+    func send(_ text: String, to other: Phone, sendEnabled: Bool = true, thenBackground: Bool = false) async throws -> String {
         let hex = other.address.hexString
         #expect(store.state.openPeerHex == hex, "\(name) is not in the chat with \(other.name)")
         if sendEnabled {
@@ -1064,6 +1087,7 @@ final class Phone {
         let earlier = Set(try await rows(with: other).map(\.id))
         await store.send(.binding(.set(\.draft, text)))
         await store.send(.sendTapped)
+        if thenBackground { await store.send(.backgrounded) }
         var stored: Message?
         try await world.run(until: {
             stored = try await self.rows(with: other).last { $0.isOutgoing && $0.body == text && !earlier.contains($0.id) }
