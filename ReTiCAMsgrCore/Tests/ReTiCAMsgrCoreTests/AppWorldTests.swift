@@ -84,8 +84,9 @@ struct AppWorldTests {
             await alice.openChat(with: bob)
             await alice.store.send(.binding(.set(\.draft, "half a thought")))
             await alice.store.send(.closeConversation)
-            // A minute later (a message stamped at the very instant the chat was read counts as
-            // read, and virtual time does not pass by itself).
+            // A minute later. A message stamped in the same millisecond the chat was marked read
+            // counts as read by design (`UnreadCount.swift:36`, a strict `>`), and a frozen virtual
+            // clock makes that certain, hence the pause.
             await world.advance(seconds: 60, step: 10)
 
             // Bob writes; Alice is on her chat list, so it is unread there.
@@ -102,7 +103,10 @@ struct AppWorldTests {
             #expect(alice.store.state.unreadCounts[bobHex] == 1)
             #expect(bob.store.state.displayName == "")
             #expect(bob.store.state.drafts.isEmpty)
+            // Bob has read everything; alice's unread (keyed by bob's address) is not his.
             #expect(bob.store.state.unreadCounts[aliceHex] == nil)
+            #expect(bob.store.state.unreadCounts[bobHex] == nil)
+            #expect(bob.store.state.unreadCounts.isEmpty)
             #expect(alice.store.state.nodes == [Phone.hubEntry])
             #expect(bob.store.state.nodes == [Phone.hubEntry])
 
@@ -120,6 +124,8 @@ struct AppWorldTests {
             #expect(alice.store.state.displayName == "Alice")
             #expect(bob.store.state.displayName == "")
             #expect(bob.store.state.drafts.isEmpty)
+            #expect(bob.store.state.unreadCounts[bobHex] == nil)
+            #expect(bob.store.state.unreadCounts.isEmpty)
 
             let atAlice = try await alice.rows(with: bob)
             #expect(atAlice.count == 1)
@@ -205,8 +211,14 @@ struct AppWorldTests {
             #expect(try await bob.status(of: reply) == MessageStatus.delivered)
             let atAlice = try await alice.rows(with: bob).filter { !$0.isOutgoing }
             #expect(atAlice.map(\.body) == ["still here"])
+            // Alice answers: the hub reaches bob's new connection, not only the other way round.
+            let welcome = try await alice.send("welcome back", to: bob)
+            try await world.advance(upTo: 30) {
+                try await alice.status(of: welcome) == MessageStatus.delivered
+            }
+            #expect(try await alice.status(of: welcome) == MessageStatus.delivered)
             let atBob = try await bob.rows(with: alice)
-            #expect(atBob.filter { !$0.isOutgoing }.map(\.body) == ["hello bob"])
+            #expect(atBob.filter { !$0.isOutgoing }.map(\.body) == ["hello bob", "welcome back"])
 
             await world.advance(seconds: 90, step: 10)
             #expect(try await alice.rows(with: bob).filter { !$0.isOutgoing }.map(\.body) == ["still here"])

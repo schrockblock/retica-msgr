@@ -488,6 +488,8 @@ final class Phone {
     /// Background tasks begun and ended, by id, in order.
     let backgroundTasksBegun = LockIsolated<[Int]>([])
     let backgroundTasksEnded = LockIsolated<[Int]>([])
+    /// The pending expiry of each background-time grant of the running process.
+    private let backgroundExpiries = LockIsolated<[Task<Void, Never>]>([])
     /// The propagation node the app is pointed at (`\.defaultPropagationHex`), nil for none.
     let propagationHex: String?
     let ratchets: Bool
@@ -623,6 +625,7 @@ final class Phone {
         let begun = backgroundTasksBegun
         let ended = backgroundTasksEnded
         let clock = world.clock
+        let expiries = backgroundExpiries
         return BackgroundTaskClient(
             begin: { onExpire in
                 guard let seconds = granted.value else { return nil }
@@ -630,10 +633,12 @@ final class Phone {
                     ids.append(ids.count + 1)
                     return ids.count
                 }
-                Task {
-                    try? await clock.sleep(for: .seconds(seconds))
+                let expiry = Task {
+                    // Cancelled by `quit()`: a killed process's grant never expires into it.
+                    guard (try? await clock.sleep(for: .seconds(seconds))) != nil else { return }
                     onExpire()
                 }
+                expiries.withValue { $0.append(expiry) }
                 return id
             },
             end: { id in ended.withValue { $0.append(id) } },
@@ -680,7 +685,10 @@ final class Phone {
             }
             await old.send(.node(.client(.endpoint(.stop))))
             await world.settle()
-            released = old        }
+            released = old
+        }
+        // The process is gone, so iOS's background-time expiry for it never fires.
+        for task in backgroundExpiries.withValue({ tasks in defer { tasks = [] }; return tasks }) { task.cancel() }
         port.online = false
         current = nil
         await Task.megaYield()
