@@ -250,7 +250,8 @@ struct AppAnnounceRateScenarioTests {
 
     /// Bob is registered for push with a hub whose `/register` response does not say it binds on a
     /// quiet announce. Each return sends that hub a FULL announce (which binds), so the network
-    /// hears one per return; the governor stays quiet only where it may.
+    /// hears one per return; the governor stays quiet only where it may. A relaunch inside the
+    /// interval announces full as well: the app still knows it is registered.
     @Test func aPushHubWithoutTheCapabilityGetsFullAnnounces() async throws {
         try await withMainSerialExecutor {
             let net = await net(pushHubBindsQuietAnnounces: false)
@@ -269,8 +270,24 @@ struct AppAnnounceRateScenarioTests {
             #expect(after.full - before.full == 3, "bob sent \(after.full - before.full) full announces in 3 returns")
             #expect(world.floodedAnnounces(of: bob) == 4)
             #expect(world.pushesWaiting(for: bob).isEmpty)
+
+            // Killed and opened again inside the governor's interval (today's default for every
+            // push user): the app still knows it is registered with a hub that binds only on a full
+            // announce, so the relaunch's announce is full too. Were the registration forgotten,
+            // it would be quiet, the hub would re-pin to the dormant connection, and Alice's line
+            // would go by push.
+            let floodsBefore = world.floodedAnnounces(of: bob)
+            await bob.relaunch()
+            await world.advance(seconds: 12)
+            #expect(world.pushBinding(of: bob)?.boundBy == .fullAnnounce, "after the relaunch")
+            let relaunched = world.announcesSent(by: bob)
+            #expect(relaunched.full == after.full + 1, "the relaunch sent \(relaunched.full - after.full) full announces")
+            #expect(world.floodedAnnounces(of: bob) == floodsBefore + 1)
+            try await deliver("to bob 4", from: alice, to: bob, in: world)
+            #expect(world.pushesWaiting(for: bob).isEmpty)
+
             let atBob = try await arrivals(at: bob, from: alice)
-            #expect(atBob.count == 3 && Set(atBob.values).isSubset(of: Self.direct), "\(atBob)")
+            #expect(atBob.count == 4 && Set(atBob.values).isSubset(of: Self.direct), "\(atBob)")
             await world.shutDown()
         }
     }
@@ -293,7 +310,13 @@ struct AppAnnounceRateScenarioTests {
                 try await deliver("to bob \(round)", from: alice, to: bob, in: world)
             }
             // Killed and opened again: the registration and what the hub said are still there.
+            // Checked as state: a lost registration would also announce quiet here (an
+            // unregistered phone may), so the binding alone cannot show it; the relaunch in
+            // `aPushHubWithoutTheCapabilityGetsFullAnnounces` covers that direction.
             await bob.relaunch()
+            #expect(bob.store.state.push.lastRegistration != nil, "the relaunch forgot the registration")
+            #expect(bob.store.state.pushHubBindsPathResponses == Phone.hubEntry.pushHubHex,
+                    "the relaunch forgot what the hub said: \"\(bob.store.state.pushHubBindsPathResponses)\"")
             await world.advance(seconds: 12)
             #expect(world.pushBinding(of: bob)?.boundBy == .quietAnnounce, "after the relaunch")
             try await deliver("to bob 4", from: alice, to: bob, in: world)
