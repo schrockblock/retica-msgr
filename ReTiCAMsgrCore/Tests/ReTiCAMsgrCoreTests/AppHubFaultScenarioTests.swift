@@ -26,11 +26,15 @@ import ReTiCATransport
 // not registered for pushes, staying open. What a registered iPhone sees after a restart or a
 // long idle is not covered by this harness.
 //
-// The world's propagation node is a standalone ReTiCA `LXMFServiceNode`: it announces only when
-// node mode is enabled, which its host does once at start (unless made with
-// `reEnablesNodeModeOnReconnect`, as the app does for its own node mode). A hub that restarts
-// never relearns such a node; `afterTheHubRestartsAMessageToAPhoneThatIsOffIsStillStored`
-// records that.
+// The world's propagation node is a standalone ReTiCA `LXMFServiceNode`. Its host enables node
+// mode once at start (unless made with `reEnablesNodeModeOnReconnect`, as the app does for its own
+// node mode). With ReTiCA fix/rows-4-8 the node announces on a reconnect more than 30 minutes after
+// its last announce, checks 75 s after a reconnect that the hub knows it, and repairs if not, so a
+// hub that restarts relearns it within about 90 s
+// (`afterTheHubRestartsAMessageToAPhoneThatIsOffIsStillStored`).
+//
+// These scenarios need ReTiCA fix/rows-4-8 (the probe that keeps asking, the node's reconnect
+// announce and check, the quiet refresh); against library main several of them fail.
 
 @MainActor
 @Suite(.serialized)
@@ -161,8 +165,8 @@ struct AppHubFaultScenarioTests {
     /// connection. Half a minute later each writes the other a short and a long message: all four
     /// are delivered, and each of them sees each message once.
     ///
-    /// This proves that DIRECT delivery comes back. Stored-for-pickup does not with this world's
-    /// standalone node: see `afterTheHubRestartsAMessageToAPhoneThatIsOffIsStillStored`.
+    /// This proves that DIRECT delivery comes back. For stored-for-pickup after a restart, see
+    /// `afterTheHubRestartsAMessageToAPhoneThatIsOffIsStillStored`.
     @Test func afterTheHubRestartsMessagesFlowAgain() async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob, hub, _) = await twoPhones()
@@ -232,7 +236,8 @@ struct AppHubFaultScenarioTests {
                 #expect(hub.knowsPath(to: phone), "3 min after the restart the hub still does not know \(phone.name)")
                 // It was the library's repair announce: one, on this connection, and it was heard.
                 #expect(probes(phone).map(\.repairs) == [1], "\(phone.name)'s checks: \(probes(phone))")
-                #expect(probes(phone).map(\.phase) == [.done], "\(phone.name)'s checks: \(probes(phone))")
+                // Heard: the library waits for its next, steady check (30 minutes on).
+                #expect(probes(phone).map(\.phase) == [.waiting], "\(phone.name)'s checks: \(probes(phone))")
             }
 
             let sent = try await shortAndLong(from: [(alice, bob), (bob, alice)], tag: "later", world)
@@ -242,83 +247,99 @@ struct AppHubFaultScenarioTests {
     }
 
     /// As test 6, but the new hub loses what both apps write for 200 s, past both of the
-    /// library's checks on that connection: each app dials again 5 s after the restart, asks at 80
-    /// and 170 s and announces again at 95 and 185 s, and the hub hears none of it. (On a reference
-    /// hub this needs a Transport that takes about four and a half minutes to become ready after
-    /// its listener is up: an extreme.) Nothing more is tried on that connection.
+    /// library's early checks on that connection: each app dials again 5 s after the restart, asks
+    /// at 80 and 170 s and announces again at 95 and 185 s, and the hub hears none of it. (On a
+    /// reference hub this needs a Transport that takes about four and a half minutes to become ready
+    /// after its listener is up: an extreme.) The library keeps asking on that connection (5, 10, 20,
+    /// then every 30 minutes after an unanswered check) and, the hub having answered it before the
+    /// restart, announces again when a check goes unanswered.
     ///
     /// Alice and Bob use the Mac app, not registered for pushes and open throughout: no foreground
     /// redials, and the push hub would keep no standby for them. Five minutes after the restart
-    /// Alice writes Bob: the hub has no route to him, and her message fails. That outcome is two
-    /// gaps together: Bob is unknown (this scenario), AND the propagation node is unknown (the
-    /// standalone node never re-announces; see the top of this file), without which the row would
-    /// end "Stored for pickup". It stays that way until the apps' ten-hour re-announce, almost ten
-    /// hours after the restart: then the hub knows both again, and a message goes through. The same
-    /// applies to any phone behind a plain RNS 1.6 hub (no push hub keeping a standby for it).
-    @Test func afterTheHubRestartsDeafPastBothChecksMacsAreUnreachableUntilTheirNextTenHourAnnounce() async throws {
+    /// Alice writes Bob. The hub has relearned the propagation node by now (the node's own check
+    /// repaired it), but not Bob: his library's next check is about 5 minutes after its second
+    /// unanswered one, so Alice's message is stored for pickup rather than delivered. (A finding:
+    /// see the known issue.) Within ten minutes of the hub hearing again it knows both Macs, and
+    /// a message then goes through.
+    @Test func afterTheHubRestartsDeafPastBothChecksMacsAreReachableAgainAtTheLibrarysLaterCheck() async throws {
         try await withMainSerialExecutor {
-            // No periodic sync: the scenario steps an hour at a time to the ten-hour mark, and the
-            // sync is not what it tests (it could not repair the lost announces anyway).
-            let (world, alice, bob, hub, launched) = await twoPhones(alice: .unregisteredMac, bob: .unregisteredMac,
-                                                                     periodicSync: (false, false))
+            // No periodic sync: it is not what the scenario tests (it could not repair the lost
+            // announces anyway), and it would fetch Alice's stored message for Bob.
+            let (world, alice, bob, hub, _) = await twoPhones(alice: .unregisteredMac, bob: .unregisteredMac,
+                                                              periodicSync: (false, false))
             try await exchange(world, alice, bob)
-            await world.advance(seconds: 60, step: 5)
+            // The Macs have been open a while: the hub has answered each library's first check
+            // (75 s after the connect). The library announces again on a later silent check only to
+            // a hub that has answered it before, so a restart in the first 75 s after launch would
+            // leave them unknown until their ten-hour announce.
+            await world.advance(seconds: 240, step: 5)
+            for phone in [alice, bob] {
+                #expect(probes(phone).map(\.phase) == [.waiting] && probes(phone).map(\.repairs) == [0],
+                        "\(phone.name)'s checks before the restart: \(probes(phone))")
+            }
 
+            let restartedAt = world.elapsed
             await hub.restart()
             hub.deaf(to: alice, forSeconds: 200)
             hub.deaf(to: bob, forSeconds: 200)
             await world.advance(seconds: 300, step: 5)
             for phone in [alice, bob] {
                 #expect(!hub.knowsPath(to: phone), "the hub heard \(phone.name) after all")
-                // Both repairs spent and unheard; nothing more on this connection.
+                // Both early repairs spent and unheard; the library waits to ask again.
                 #expect(probes(phone).map(\.repairs) == [2], "\(phone.name)'s checks: \(probes(phone))")
-                #expect(probes(phone).map(\.phase) == [.done], "\(phone.name)'s checks: \(probes(phone))")
+                #expect(probes(phone).map(\.phase) == [.waiting], "\(phone.name)'s checks: \(probes(phone))")
             }
-            #expect(!hub.knowsPath(toDestination: world.propagationNodeAddress))
 
             // Alice's app still holds its route to Bob (a week's life), so Send is enabled.
             let hash = try await alice.send("are you there", to: bob)
             try await world.advance(upTo: 300, step: 5) { try await alice.status(of: hash) != MessageStatus.sending }
             let status = try await alice.status(of: hash)
-            withKnownIssue("after a hub restart whose Transport takes minutes to become ready, both reconnect announces and both library repairs are lost, and a device is unreachable through the hub until its next ten-hour announce while the app neither reconnects nor is push-registered") {
+            withKnownIssue("a Mac the hub missed past both early checks is relearned only at the library's next check, about 5 minutes after its second unanswered one (ReTiCA fix/rows-4-8 `probeBackoff`): a message sent between is stored for pickup, not delivered") {
                 #expect(status == MessageStatus.delivered)
             }
-            #expect(status == MessageStatus.failed, "what Alice sees instead (with an unknown node too)")
+            #expect(status == MessageStatus.propagated, "what Alice sees instead (\"Stored for pickup\": the node is known again)")
             #expect(try await bob.rows(withBody: "are you there").isEmpty)
 
-            // Until the apps' ten-hour re-announce nothing changes.
-            let tick = launched + Self.tenHours
-            let now = Int(world.elapsed.components.seconds)
-            await world.advance(seconds: tick - 30 - now, step: 3600)
-            #expect(!hub.knowsPath(to: alice) && !hub.knowsPath(to: bob), "something else repaired it before the ten-hour announce")
-            await world.advance(seconds: 60, step: 5)
-            #expect(hub.knowsPath(to: alice) && hub.knowsPath(to: bob), "the ten-hour announce did not reach the hub")
+            // The library's later check: within ten minutes of the hub hearing again it knows both.
+            let heardAgain = restartedAt + .seconds(200)
+            let known = await world.advance(upTo: 900, step: 5) { hub.knowsPath(to: alice) && hub.knowsPath(to: bob) }
+            #expect(known, "the hub never relearned the Macs")
+            #expect(world.elapsed - heardAgain <= .seconds(600), "relearned \(world.elapsed - heardAgain) after the hub heard again")
+            for phone in [alice, bob] {
+                #expect(probes(phone).map(\.repairs) == [3], "\(phone.name)'s checks: \(probes(phone))")
+            }
 
             let sent = try await shortAndLong(from: [(alice, bob)], tag: "now", world)
-            // Alice's chat also holds her failed message; Bob's does not.
+            // Alice's chat also holds her stored message; Bob's does not (he has not synced).
             try await expectAllDeliveredOnce(sent, within: 120, earlier: (3, 2), world, alice, bob)
-            #expect(try await alice.status(of: hash) == MessageStatus.failed)
+            #expect(try await alice.status(of: hash) == MessageStatus.propagated)
             await world.shutDown()
         }
     }
 
     // MARK: A standalone node behind a restarted hub
 
-    /// The hub restarts and hears everyone's reconnect. Bob's app is then closed (the Mac app, not
-    /// registered for pushes: nothing can wake it). Alice writes him; her app cannot reach him and
-    /// hands the message to the propagation node, as it would before the restart. With
-    /// `nodeReannounces` the node's host enables node mode again on its reconnect, as the app does;
-    /// without, as a standalone ReTiCA-hosted node, it never announces again.
+    /// The hub restarts and hears everyone's reconnect. The propagation node announced less than 30
+    /// minutes before, so its reconnect announces nothing at once (ReTiCA's connect gate, the same
+    /// rate limit as a delivery announce); its own check asks the new hub 75 s after the reconnect,
+    /// gets no answer and announces, so the hub knows it again about 90 s after the restart. Bob's
+    /// app is then closed (the Mac app, not registered for pushes: nothing can wake it). Alice
+    /// writes him; her app cannot reach him and hands the message to the propagation node, as it
+    /// would before the restart. With `nodeReannounces` the node's host also enables node mode
+    /// again on its reconnect, as the app does; without, it is a standalone ReTiCA-hosted node.
     private func aMessageToAPhoneThatIsOffAfterARestart(nodeReannounces: Bool)
         async throws -> (world: AppWorld, alice: Phone, bob: Phone, hub: Hub, status: String?, text: String, hash: String)
     {
         let (world, alice, bob, hub, _) = await twoPhones(bob: .unregisteredMac,
                                                          nodeReannouncesOnReconnect: nodeReannounces)
         await alice.openChat(with: bob)
+        let restartedAt = world.elapsed
         await hub.restart()
         await world.advance(seconds: 30, step: 5)
         #expect(hub.knowsPath(to: alice) && hub.knowsPath(to: bob), "the new hub missed a reconnect announce")
-        #expect(hub.knowsPath(toDestination: world.propagationNodeAddress) == nodeReannounces)
+        let nodeKnown = await world.advance(upTo: 150, step: 5) { hub.knowsPath(toDestination: world.propagationNodeAddress) }
+        #expect(nodeKnown, "the new hub never relearned the propagation node")
+        #expect(world.elapsed - restartedAt <= .seconds(180), "the node was relearned \(world.elapsed - restartedAt) after the restart")
 
         await bob.quit()
         let text = TextSize.short.text(from: alice, to: bob, tag: "for later ")
@@ -327,29 +348,30 @@ struct AppHubFaultScenarioTests {
         return (world, alice, bob, hub, try await alice.status(of: hash), text, hash)
     }
 
-    /// The standalone node is never relearned, so Alice's message cannot be stored for pickup:
-    /// she sees "Not sent", and Bob, back, has nothing.
+    /// The standalone node is relearned by its own check, so Alice's message is stored for pickup
+    /// and Bob, back, has it once.
     @Test func afterTheHubRestartsAMessageToAPhoneThatIsOffIsStillStored() async throws {
         try await withMainSerialExecutor {
-            let (world, alice, bob, hub, status, text, _) = try await aMessageToAPhoneThatIsOffAfterARestart(nodeReannounces: false)
-            withKnownIssue("a propagation node hosted by LXMFServiceNode announces only when node mode is enabled, so a hub that restarts never relearns it and stored-for-pickup fallback is lost until the node's process restarts") {
-                #expect(status == MessageStatus.propagated)
-            }
-            #expect(status == MessageStatus.failed, "what Alice sees instead")
-            #expect(!hub.knowsPath(toDestination: world.propagationNodeAddress))
+            let (world, alice, bob, _, status, text, hash) = try await aMessageToAPhoneThatIsOffAfterARestart(nodeReannounces: false)
+            #expect(status == MessageStatus.propagated)
 
             await bob.relaunch()
-            await world.advance(seconds: 120, step: 5)
-            #expect(try await bob.rows(withBody: text).isEmpty)
+            try await world.advance(upTo: 120, step: 5) { try await !bob.rows(withBody: text).isEmpty }
+            let atBob = try await bob.rows(withBody: text)
+            #expect(atBob.count == 1)
+            #expect(atBob.first?.arrivalMethod == ArrivalMethod.propagated)
             await world.advance(seconds: 90, step: 5)
-            #expect(try await bob.rows(withBody: text).isEmpty)
+            #expect(try await bob.rows(withBody: text) == atBob)
             #expect(try await alice.rows(with: bob).count == 1)
+            let final = try await alice.status(of: hash)
+            #expect(final == MessageStatus.propagated || final == MessageStatus.delivered, "Alice's row ended \(final ?? "missing")")
             await world.shutDown()
         }
     }
 
-    /// Control: the node's host enables node mode again on its reconnect, as the app does for its
-    /// own node mode. The same message is stored for pickup, and Bob, back, has it once.
+    /// The node's host also enables node mode again on its reconnect, as the app does for its own
+    /// node mode: within 30 minutes of its last announce that adds no announce, and the outcome is
+    /// the same. The message is stored for pickup, and Bob, back, has it once.
     @Test func afterTheHubRestartsANodeThatAnnouncesOnReconnectStoresAMessageToAPhoneThatIsOff() async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob, _, status, text, hash) = try await aMessageToAPhoneThatIsOffAfterARestart(nodeReannounces: true)
@@ -386,7 +408,7 @@ struct AppHubFaultScenarioTests {
             // announce, so from here on only the app announces and large steps are safe.
             await world.advance(seconds: 240, step: 5)
             for phone in [alice, bob] {
-                #expect(probes(phone).map(\.phase) == [.done] && probes(phone).map(\.repairs) == [0],
+                #expect(probes(phone).map(\.phase) == [.waiting] && probes(phone).map(\.repairs) == [0],
                         "\(phone.name)'s checks: \(probes(phone))")
             }
 
@@ -424,56 +446,44 @@ struct AppHubFaultScenarioTests {
     /// registered for pushes, open throughout. (The same cull hits, on any hub, the path a
     /// SENDER's hub holds to a recipient behind another hub; this one-hub world cannot show that.)
     ///
-    /// Both sit idle for three hours: no one writes. Then Alice writes Bob a short message. The hub
-    /// has forgotten Bob and drops it; Alice's app hands it to the propagation node (still known:
-    /// the apps' syncs routed along that path), so she sees "Stored for pickup", not "Delivered".
-    /// Bob's Mac fetches it at its next periodic sync, within one `propagationSyncInterval` (plus a
-    /// minute), once. It stays so until Bob's app re-announces at its ten-hour mark: a message after
-    /// that is delivered.
+    /// Both sit idle for three hours: no one writes. Bob's app is allowed to announce quietly to
+    /// its hub (ruling R9, the app's default), and with ReTiCA fix/rows-4-8 its library sends one
+    /// quiet announce every 90 minutes of connection: the hub refreshes Bob's path each time, so it
+    /// never forgets him, and nothing is flooded to the rest of the network. Then Alice writes Bob a
+    /// short message: it is delivered, and Bob sees it once. Three more idle hours: the same.
     ///
     /// Alice's periodic sync is off (she steps coarsely and it is not tested here); Bob's runs, and
     /// his coarse waits step finely across each of its ticks.
     @Test func anIdleMacBehindAHubThatForgetsUnusedPathsIsStillReachable() async throws {
         try await withMainSerialExecutor {
             let linger: TimeInterval = 60 * 60 * 1.75
-            let (world, alice, bob, hub, launched) = await twoPhones(bob: .unregisteredMac, hubForgetsUnusedPathsAfter: linger,
-                                                                     periodicSync: (false, true))
+            let (world, alice, bob, hub, _) = await twoPhones(bob: .unregisteredMac, hubForgetsUnusedPathsAfter: linger,
+                                                              periodicSync: (false, true))
             let bobsTimer = try #require(bob.lastHubConnect)
-            let interval = Int(AppFeature.propagationSyncInterval.components.seconds)
             await alice.openChat(with: bob)
             await world.advance(seconds: 240, step: 5)
+            let before = world.announcesSent(by: bob)
             await world.advance(seconds: 3 * 3600 - 240, step: 600, crossingTicksSince: bobsTimer)
-            #expect(!hub.knowsPath(to: bob), "the hub did not forget idle Bob")
-            #expect(hub.knowsPath(toDestination: world.propagationNodeAddress), "the hub forgot the node the apps sync with")
+            // The premise, on the hub's side: it still holds Bob, kept by quiet announces only.
+            #expect(hub.knowsPath(to: bob), "the hub forgot idle Bob")
+            let after = world.announcesSent(by: bob)
+            #expect(after.quiet > before.quiet, "Bob's app sent no quiet announce in three idle hours")
+            #expect(after.full == before.full, "Bob's app flooded \(after.full - before.full) full announces while idle")
 
             let hash = try await alice.send("still there?", to: bob)
             try await world.advance(upTo: 300, step: 5) { try await alice.status(of: hash) != MessageStatus.sending }
             let status = try await alice.status(of: hash)
-            withKnownIssue("MODELLED (reference RNS 1.6 UNUSED_PATH_LINGER, read not reproduced): a plain transport hub forgets, from 1 h 45 min after each announce, a path nothing has been routed along, so a device that is not push-registered and re-announces every ten hours is unreachable through it between announces") {
-                #expect(status == MessageStatus.delivered)
-            }
-            #expect(status == MessageStatus.propagated, "what Alice sees instead (\"Stored for pickup\")")
-
-            let arrived = try await world.advance(upTo: interval + 60, step: 5) {
-                try await !bob.rows(withBody: "still there?").isEmpty
-            }
-            #expect(arrived, "Bob's periodic sync did not fetch the stored message within one interval")
+            #expect(status == MessageStatus.delivered)
+            try await world.advance(upTo: 30) { try await !bob.rows(withBody: "still there?").isEmpty }
             let atBob = try await bob.rows(withBody: "still there?")
             #expect(atBob.count == 1)
-            #expect(atBob.first?.arrivalMethod == ArrivalMethod.propagated, "Bob's copy did not come from the node")
 
-            // Bob's app announces again at its ten-hour mark; the hub stores a fresh path.
-            let tick = launched + Self.tenHours
-            let now = Int(world.elapsed.components.seconds)
-            await world.advance(seconds: tick - 30 - now, step: 3600, crossingTicksSince: bobsTimer)
+            await world.advance(seconds: 3 * 3600, step: 600, crossingTicksSince: bobsTimer)
+            #expect(hub.knowsPath(to: bob), "the hub forgot Bob in the next three idle hours")
             #expect(try await bob.rows(withBody: "still there?") == atBob, "a later sync fetched it again")
-            #expect(!hub.knowsPath(to: bob))
-            await world.advance(seconds: 60, step: 5)
-            #expect(hub.knowsPath(to: bob), "Bob's ten-hour announce did not reach the hub")
-            let sent = try await shortAndLong(from: [(alice, bob)], tag: "tick", world)
+            let sent = try await shortAndLong(from: [(alice, bob)], tag: "later", world)
             try await expectAllDeliveredOnce(sent, within: 120, earlier: (1, 1), world, alice, bob)
-            #expect(try await alice.status(of: hash) == MessageStatus.propagated)
-            #expect(try await bob.rows(withBody: "still there?").count == 1)
+            #expect(try await alice.status(of: hash) == MessageStatus.delivered)
             await world.shutDown()
         }
     }

@@ -516,6 +516,53 @@ struct AppLifecycleScenarioTests {
         }
     }
 
+    /// Alice writes Bob while Bob's phone is out of range, so her message waits. Then her own
+    /// connection, the only one she has, flaps: the hub drops it six times, and each time the app
+    /// redials and gets straight back on, all within about half a minute. Bob comes back into range
+    /// and her connection stays up: the message is delivered, and Bob sees it once. The flapping
+    /// costs no attempt by itself: the app holds outbound while nothing is connected and releases
+    /// on each reconnect, and a release sends only what came due while held. (Against library main a
+    /// release sent every waiting copy at once, so six reconnects spent the message's attempts and
+    /// it ended "Not sent".)
+    ///
+    /// Alice has no propagation node, so nothing can save the message but its own attempts. No
+    /// store is backgrounded; periodic syncs are off (none is under test).
+    @Test func aMessageWaitingWhileTheOnlyConnectionFlapsIsDeliveredOnceItStaysUp() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob, hub) = await twoPhones(alicePropagation: false, periodicSync: (false, false))
+            await alice.openChat(with: bob)
+            bob.loseSocket()
+            let text = TextSize.short.text(from: alice, to: bob, tag: "flap ")
+            let hash = try await alice.send(text, to: bob)
+            await world.settle()
+            let start = world.elapsed
+            var reconnects = 0
+            for _ in 0..<6 {
+                hub.resetConnection(of: alice)
+                await world.settle()
+                #expect(!alice.hubInterfaceUp, "the drop did not reach Alice's app")
+                if await world.advance(upTo: 10, until: { alice.hubInterfaceUp }) { reconnects += 1 }
+            }
+            #expect(reconnects == 6, "Alice's app came back \(reconnects) times")
+            #expect(world.elapsed - start <= .seconds(40), "the flapping took \(world.elapsed - start)")
+            let afterFlapping = try await alice.status(of: hash)
+            #expect(afterFlapping == MessageStatus.sending, "the flapping ended the message \(afterFlapping ?? "missing")")
+
+            bob.restoreSocket()
+            try await world.advance(upTo: 120) { try await alice.status(of: hash) != MessageStatus.sending }
+            let status = try await alice.status(of: hash)
+            #expect(status == MessageStatus.delivered, "the row ended \(status ?? "missing")")
+            try await world.advance(upTo: 30) { try await bob.rows(with: alice).count == 1 }
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body) == [text])
+
+            await world.advance(seconds: 90, step: 10)
+            #expect(try await alice.status(of: hash) == status)
+            #expect(try await bob.rows(with: alice) == atBob)
+            await world.shutDown()
+        }
+    }
+
     // MARK: Mail stored for a recipient who is online
 
     /// Alice's message for Bob goes to the node while Bob is online: her phone loses signal
@@ -1022,7 +1069,13 @@ struct AppLifecycleScenarioTests {
             // request to 10 s on (the sync and its close take an instant here).
             let last = try #require(opened.last)
             let window = last..<(last + .seconds(10))
-            let out = world.packetsWritten(by: bob).filter { window.contains($0.at) }
+            // Announces are not the sync's: with ReTiCA fix/rows-4-8 the library's quiet refresh to
+            // the hub (every 90 minutes of connection) falls on the three-hour tick. Any announce in
+            // the window must be that quiet one, never a full (flooded) announce.
+            let written = world.packetsWritten(by: bob).filter { window.contains($0.at) }
+            #expect(written.filter { $0.packet.packetType == .announce }.allSatisfy { $0.packet.context == .pathResponse },
+                    "a full announce in the sync's window")
+            let out = written.filter { $0.packet.packetType != .announce }
             let back = world.packetsWritten(to: bob).filter { window.contains($0.at) }
             let describe = { (packets: [(packet: Packet, at: Duration)]) in
                 packets.map { "\($0.packet.packetType)/\($0.packet.context)" }.joined(separator: ", ")
