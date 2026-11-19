@@ -3,6 +3,7 @@ import Foundation
 import ComposableArchitecture
 import ReTiCA
 import ReTiCAInterfaces
+import ReTiCANode
 @testable import ReTiCAMsgrCore
 
 // How often the app dials its hub. Every connection to a hub carries an announce, and a hub that
@@ -257,7 +258,141 @@ struct AppDialScenarioTests {
         #expect(NetworkType.noNetwork.rawValue == "none")
     }
 
+    // MARK: A locked phone (announce rate limiting plan, Task 6)
+
+    // The hub log of 2026-11-18 shows a phone locked on home Wi-Fi reconnecting about once a
+    // minute for fifty minutes after one push, each connection bound and reset 2-10 s later, with
+    // no further push. These two scenarios hold the app to what it should do there. The world's
+    // stores keep running their timers while "backgrounded" (AppWorld.swift, top), so a timer or
+    // retry the wake left armed fires here even where a suspended iOS app would run it later; what
+    // iOS itself does to a suspended app's socket is not modelled.
+
+    /// What woke the app.
+    enum Wake: String, CaseIterable, CustomTestStringConvertible, Sendable {
+        /// A push carrying a message packet: the extension stashes it, the app is woken.
+        case packet
+        /// The hub's "propagated arrival" push: no packet, a content-available wake (`AppDelegate`
+        /// sends `.pushWake` for it in the background), and the message waits on the node.
+        case propagated
+        var testDescription: String { rawValue }
+    }
+
+    /// Bob's phone is locked (the app closed its hub connection) and one push wakes the app: the
+    /// wake dials the hub once, takes in the message, and then, the phone staying locked for an
+    /// hour, the app dials nothing more.
+    @Test(arguments: Wake.allCases)
+    func aPushWakeToALockedPhoneDialsOnceAndThenStaysQuiet(_ wake: Wake) async throws {
+        try await withMainSerialExecutor {
+            let net = await Self.pushNet()
+            let (world, hub, alice, bob) = (net.world, net.hub, net.alice, net.bob)
+            await alice.openChat(with: bob)
+            await Self.lock(bob, in: world)
+            let lockedAt = hub.dials(from: bob).count
+
+            _ = try await alice.send("while locked", to: bob)
+            switch wake {
+            case .packet:
+                let pushed = await world.run(until: { !world.pushesWaiting(for: bob).isEmpty })
+                #expect(pushed, "nothing was pushed to the locked phone")
+                // The extension stashes and proves it; the app is woken (`.pushWake`).
+                await bob.receiveWaitingPushes()
+            case .propagated:
+                // Nothing handles the hub's packet pushes; Alice's attempts run out and her copy
+                // goes to the node, and the hub's push for that has no packet: a bare wake.
+                let stored = await world.advance(upTo: 180) {
+                    !net.node.store.state.pn.store.entries(forDestination: bob.address).isEmpty
+                }
+                #expect(stored, "Alice's message never reached the node")
+                await bob.pushWake()
+            }
+            let arrived = try await world.advance(upTo: 60) {
+                try await bob.rows(with: alice).contains { $0.body == "while locked" }
+            }
+            #expect(arrived, "the wake did not take in the message")
+
+            await Self.stayLocked(world, seconds: 3600)
+            let dials = Array(hub.dials(from: bob).dropFirst(lockedAt))
+            #expect(dials.count == 1, "dials while locked: \(dials)")
+            let lines = bob.exportedDialLines.suffix(max(dials.count, 1))
+            #expect(lines.allSatisfy { $0.contains("reason=pushWake") }, "\(lines)")
+            await world.shutDown()
+        }
+    }
+
+    /// Bob's phone lies locked on Wi-Fi for an hour and nobody writes to him: the app dials
+    /// nothing. Then one push wakes it, and in the hour after it has dialed once.
+    @Test func aLockedPhoneOnWiFiDoesNotDialEveryMinute() async throws {
+        try await withMainSerialExecutor {
+            let net = await Self.pushNet()
+            let (world, hub, alice, bob) = (net.world, net.hub, net.alice, net.bob)
+            await Self.lock(bob, in: world)
+            let lockedAt = hub.dials(from: bob).count
+
+            await Self.stayLocked(world, seconds: 3600)
+            let quiet = Array(hub.dials(from: bob).dropFirst(lockedAt))
+            #expect(quiet.isEmpty, "dials in a quiet locked hour: \(quiet)")
+
+            await alice.openChat(with: bob)
+            _ = try await alice.send("one push", to: bob)
+            let pushed = await world.run(until: { !world.pushesWaiting(for: bob).isEmpty })
+            #expect(pushed, "nothing was pushed to the locked phone")
+            await bob.receiveWaitingPushes()
+            let arrived = try await world.advance(upTo: 60) {
+                try await bob.rows(with: alice).contains { $0.body == "one push" }
+            }
+            #expect(arrived, "the wake did not take in the message")
+
+            await Self.stayLocked(world, seconds: 3600)
+            let dials = Array(hub.dials(from: bob).dropFirst(lockedAt))
+            #expect(dials.count == 1, "dials in two locked hours with one push: \(dials)")
+            let lines = bob.exportedDialLines.suffix(max(dials.count, 1))
+            #expect(lines.allSatisfy { $0.contains("reason=pushWake") && $0.hasSuffix(" net=wifi") }, "\(lines)")
+            await world.shutDown()
+        }
+    }
+
     // MARK: Building
+
+    /// Alice and Bob launched on the hub with the propagation node beside it, Bob registered for
+    /// push with the hub as deployed (its response does not say it binds on quiet announces).
+    private struct PushNet {
+        let world: AppWorld
+        let hub: Hub
+        let node: NodeHost
+        let alice: Phone
+        let bob: Phone
+    }
+
+    private static func pushNet() async -> PushNet {
+        let world = AppWorld()
+        let alice = world.phone("alice")
+        let bob = world.phone("bob")
+        let node = world.propagationNode()
+        let hub = world.hub()
+        await hub.start()
+        await node.start()
+        await alice.launch()
+        await bob.launch()
+        // The hub passes an announce on after a short random wait.
+        await world.advance(seconds: 10)
+        await bob.registerForPush(bindsPathResponses: false)
+        return PushNet(world: world, hub: hub, node: node, alice: alice, bob: bob)
+    }
+
+    /// The person locks the phone: the app leaves the screen and closes its hub connection.
+    private static func lock(_ phone: Phone, in world: AppWorld) async {
+        await phone.background()
+        let closed = await world.advance(upTo: 30) { !phone.hubSocketOpen }
+        #expect(closed, "\(phone.name)'s app never closed its hub connection")
+    }
+
+    /// `seconds` of virtual time with nobody touching a phone: 5 s steps through the first 240 s
+    /// (the announce probe fires 75 s after a connect), a minute at a time after that.
+    private static func stayLocked(_ world: AppWorld, seconds: Int) async {
+        let fine = min(240, seconds)
+        await world.advance(seconds: fine, step: 5)
+        if seconds > fine { await world.advance(seconds: seconds - fine, step: 60) }
+    }
 
     /// One phone and the hub, the hub online, the app not launched.
     private static func world(networkReported: Bool = true) async -> (AppWorld, Hub, Phone) {
