@@ -100,6 +100,45 @@ struct PropagationSyncStateTests {
         await store.skipReceivedActions()
     }
 
+    @Test("a completed sync is latched: its time, and the last one that brought mail") @MainActor
+    func latchesCompletedSyncs() async throws {
+        let store = try freshStore()
+        let at = Date(timeIntervalSince1970: 1700000000)
+        await store.send(report(.requestSent))
+        #expect(store.state.lastSyncCompletedAt == nil)
+        await store.send(report(.complete, 0))
+        #expect(store.state.lastSyncCompletedAt == at)
+        #expect(store.state.lastMailSync == nil, "an empty sync is not mail")
+        await store.send(report(.complete, 2))
+        #expect(store.state.lastMailSync == AppFeature.State.MailSync(at: at, count: 2))
+        // The library going back to idle (a later link to the node closed), another empty sync,
+        // and a failure keep both.
+        await store.send(report(.idle))
+        await store.send(report(.complete, 0))
+        await store.send(report(.transferFailed))
+        #expect(store.state.lastSyncCompletedAt == at)
+        #expect(store.state.lastMailSync == AppFeature.State.MailSync(at: at, count: 2))
+    }
+
+    @Test("with a latched sync the text says when; failures and in-progress states as before")
+    func latchedText() {
+        let t1 = Date(timeIntervalSince1970: 1000), t2 = Date(timeIntervalSince1970: 2000)
+        let time: (Date) -> String = { $0 == t1 ? "09:00" : "09:20" }
+        func describe(_ s: PState, _ mail: AppFeature.State.MailSync?) -> String? {
+            PropagationSyncText.describe(s, lastResult: 0, lastSyncAt: t2, lastMail: mail, time: time)
+        }
+        #expect(describe(.complete, nil) == "Last sync at 09:20: no new messages.")
+        #expect(describe(.idle, nil) == "Last sync at 09:20: no new messages.", "idle after a later link's close")
+        #expect(describe(.complete, .init(at: t2, count: 3)) == "Last sync at 09:20: 3 new messages.")
+        #expect(describe(.complete, .init(at: t2, count: 1)) == "Last sync at 09:20: 1 new message.")
+        #expect(describe(.idle, .init(at: t1, count: 2)) == "Last sync at 09:20. Last new mail at 09:00: 2 messages.")
+        #expect(describe(.complete, .init(at: t1, count: 1)) == "Last sync at 09:20. Last new mail at 09:00: 1 message.")
+        #expect(describe(.transferFailed, .init(at: t1, count: 1)) == "The download from the propagation node was interrupted.")
+        #expect(describe(.requestSent, .init(at: t1, count: 1)) == nil)
+        // Nothing latched: idle says nothing, as before.
+        #expect(PropagationSyncText.describe(.idle, lastResult: nil) == nil)
+    }
+
     @Test("interfaceConnected leaves a reported state unchanged") @MainActor
     func connectNeverResets() async throws {
         let store = try freshStore()

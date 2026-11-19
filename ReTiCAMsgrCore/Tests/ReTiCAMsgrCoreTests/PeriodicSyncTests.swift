@@ -19,6 +19,7 @@ import ReTiCAPush
 @MainActor
 private func makeStore(clock: TestClock<Duration>, log: LockIsolated<[String]>,
                        propagationNode: String = String(repeating: "c", count: 32),
+                       date: LockIsolated<Date>? = nil,
                        configure: ((inout AppFeature.State) -> Void)? = nil) throws -> TestStoreOf<AppFeature> {
     var initial = AppFeature.State(identity: Identity())
     initial.autoInterfaceAvailable = false   // hermetic: no AutoInterface slot
@@ -37,7 +38,7 @@ private func makeStore(clock: TestClock<Duration>, log: LockIsolated<[String]>,
     } withDependencies: {
         $0.badge = .ignored
         $0.defaultDatabase = db
-        $0.date = .constant(Date(timeIntervalSince1970: 1700000000))
+        if let date { $0.date = DateGenerator { date.value } } else { $0.date = .constant(Date(timeIntervalSince1970: 1700000000)) }
         $0.transportDate = .constant(Date(timeIntervalSince1970: 1700000000))
         $0.uuid = .incrementing
         $0.continuousClock = clock
@@ -78,11 +79,11 @@ private func pass(_ duration: Duration, _ clock: TestClock<Duration>, _ store: T
     await store.skipReceivedActions(strict: false)
 }
 
-/// The reference clients sync far less often (see the constant); this pins the choice and the
-/// reason for it: longer than the PN link's inactivity close, so every tick opens a fresh link.
-@Test func theIntervalOutlastsThePropagationLinksInactivityClose() {
-    #expect(AppFeature.propagationSyncInterval == .seconds(900))
-    #expect(AppFeature.propagationSyncInterval > .seconds(LXMFDelivery.linkMaxInactivitySeconds))
+/// Pins the choice (see the constant): five minutes, now that the node link closes when a sync
+/// completes; and the connect window is shorter than one interval.
+@Test func theIntervalIsFiveMinutes() {
+    #expect(AppFeature.propagationSyncInterval == .seconds(300))
+    #expect(AppFeature.connectSyncWindow < 300)
 }
 
 /// A TCP interface up and a node configured: one sync at the connect, then one every interval.
@@ -330,8 +331,10 @@ private func pass(_ duration: Duration, _ clock: TestClock<Duration>, _ store: T
 }
 
 /// The push wake with a TCP node up (the Mac app; an iPhone whose socket is still open) syncs,
-/// since no redial of it will. Busy, it does not. Mutation: no sync on the push wake → nothing logged.
-@MainActor @Test func aPushWakeWithTCPUpSyncsUnlessBusy() async throws {
+/// since no redial of it will; with a sync under way too (a push means new mail; ReTiCA remembers
+/// the request and runs it when that sync ends). Mutations: no sync on the push wake → nothing
+/// logged; held back while busy → the second half logs nothing.
+@MainActor @Test func aPushWakeWithTCPUpSyncsEvenDuringASync() async throws {
     let clock = TestClock()
     let log = LockIsolated<[String]>([])
     let store = try makeStore(clock: clock, log: log)
@@ -349,7 +352,7 @@ private func pass(_ duration: Duration, _ clock: TestClock<Duration>, _ store: T
     log.setValue([])
     await store.send(.pushWake)
     await store.skipReceivedActions(strict: false)
-    #expect(log.value.isEmpty, "a push wake synced on top of a sync under way")
+    #expect(log.value == ["sync"], "a push wake during a sync was dropped")
     await disconnect(store, tcpID)
     await store.finish()
 }
@@ -442,10 +445,12 @@ func withOnlyARadioOrBLEUpAWakeSyncsOnce(link: InterfaceID) async throws {
     await store.finish()
 }
 
-/// A sync under way: no wake starts a second one, over a radio alone or with TCP up.
-/// Mutation: drop the busy clause → the foreground syncs on top of it.
+/// A sync under way: a foreground and a push wake each still ask (ReTiCA remembers one request and
+/// runs it when the running sync ends), over a radio alone or with TCP up. The periodic tick is
+/// the one that holds back (`aTickDuringASyncDoesNotStartAnother`).
+/// Mutation: hold the wake back while busy → nothing is logged.
 @MainActor @Test(arguments: [false, true])
-func aWakeDuringASyncDoesNotStartAnother(tcpUp: Bool) async throws {
+func aWakeDuringASyncStillAsks(tcpUp: Bool) async throws {
     let clock = TestClock()
     let log = LockIsolated<[String]>([])
     let store = try makeStore(clock: clock, log: log) {
@@ -461,9 +466,63 @@ func aWakeDuringASyncDoesNotStartAnother(tcpUp: Bool) async throws {
     await store.send(.node(.client(.delegate(.propagationTransferStateChanged(.requestSent, lastResult: nil)))))
     log.setValue([])
     await wake(store, .foregrounded)
-    #expect(log.value.isEmpty, "the foreground synced on top of a sync under way")
+    #expect(log.value == ["sync"], "the foreground during a sync was dropped")
     await wake(store, .pushWake)
-    #expect(log.value.isEmpty, "the push wake synced on top of a sync under way")
+    #expect(log.value == ["sync", "sync"], "the push wake during a sync was dropped")
     await disconnect(store, tcpUp ? tcpID : radioID)
+    await store.finish()
+}
+
+// MARK: - The connect rule
+
+/// A TCP client's connect always syncs: even right after a completed sync, and during one.
+/// Mutation: apply the window to TCP clients too → the second connect logs nothing.
+@MainActor @Test func aTCPClientConnectAlwaysSyncs() async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let store = try makeStore(clock: clock, log: log)
+    await settled(store)   // a sync completed just now
+    await connect(store, tcpID)
+    #expect(log.value == ["sync"])
+    await disconnect(store, tcpID)
+    await store.send(.node(.client(.delegate(.propagationTransferStateChanged(.requestSent, lastResult: nil)))))
+    await connect(store, tcpID)
+    #expect(log.value == ["sync", "sync"], "a TCP reconnect during a sync did not ask")
+    await disconnect(store, tcpID)
+    await store.finish()
+}
+
+/// Any other kind (BLE, a radio, Auto, an accepted connection) syncs on its connect only when no
+/// sync completed in the last `connectSyncWindow` and none is under way. A radio-only user's first
+/// connect syncs. The clock here is `\.date`, fixed: `settled` stamps "now".
+/// Mutation: drop the window → the connect right after a completed sync logs a sync.
+@MainActor @Test(arguments: [radioID, bleID, InterfaceID("tcpserver:9"), InterfaceID("auto:en0/fe80::1")])
+func anotherKindsConnectSyncsOncePerWindow(link: InterfaceID) async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let now = LockIsolated(Date(timeIntervalSince1970: 1_700_000_000))
+    let store = try makeStore(clock: clock, log: log, date: now)
+    await connect(store, link, .ble)
+    #expect(log.value == ["sync"], "the first connect of \(link.rawValue) did not sync")
+    await disconnect(store, link)
+
+    await settled(store)
+    log.setValue([])
+    now.withValue { $0.addTimeInterval(AppFeature.connectSyncWindow - 1) }
+    await connect(store, link, .ble)
+    #expect(log.value.isEmpty, "\(link.rawValue) synced within the window of the last sync")
+    await disconnect(store, link)
+
+    now.withValue { $0.addTimeInterval(1) }
+    await connect(store, link, .ble)
+    #expect(log.value == ["sync"], "\(link.rawValue) did not sync once the window had passed")
+    await disconnect(store, link)
+
+    await store.send(.node(.client(.delegate(.propagationTransferStateChanged(.requestSent, lastResult: nil)))))
+    log.setValue([])
+    now.withValue { $0.addTimeInterval(AppFeature.connectSyncWindow * 2) }
+    await connect(store, link, .ble)
+    #expect(log.value.isEmpty, "\(link.rawValue) synced during a sync under way")
+    await disconnect(store, link)
     await store.finish()
 }

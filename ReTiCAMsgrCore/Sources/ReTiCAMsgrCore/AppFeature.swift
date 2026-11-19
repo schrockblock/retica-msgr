@@ -93,14 +93,19 @@ public struct AppFeature {
     /// Without it, mail stored on the node for a device that stays online arrived only at its next
     /// connect: the Mac app and an iPhone not registered for pushes stay connected for hours.
     ///
-    /// Fifteen minutes, longer than ReTiCA's 10-minute PN link inactivity close
-    /// (`LXMFDelivery.linkMaxInactivitySeconds`), on purpose: that close is timed from the link's
-    /// establishment and a sync request on an open link does not move it, so a shorter interval
-    /// lands every other tick on an open link just as it closes and fails the sync. At fifteen
-    /// minutes every periodic sync opens a fresh link, which closes itself five minutes before
-    /// the next. Reference clients sync far less often (NomadNet every 6 h, Sideband every 12 h
-    /// when its periodic sync is turned on); they do not count on it for prompt delivery.
-    public static let propagationSyncInterval: Duration = .seconds(15 * 60)
+    /// Five minutes. ReTiCA closes the link to the node as soon as a sync completes and nothing
+    /// else needs it, so a sync is a short exchange of its own: an empty one costs 7 packets,
+    /// about 0.8 kB (link request, proof, RTT, identify, list request, answer, close), and leaves
+    /// nothing open between ticks. Registered devices get a push for every stored message, so the
+    /// timer is the fallback for the Mac app and devices not registered for pushes; five minutes
+    /// bounds how long their stored mail waits. Reference clients sync far less often (NomadNet
+    /// every 6 h, Sideband every 12 h when its periodic sync is turned on); they do not count on
+    /// it for prompt delivery.
+    public static let propagationSyncInterval: Duration = .seconds(5 * 60)
+    /// A connect of anything but a TCP client syncs only if no sync completed this long ago or
+    /// less (`interfaceConnectSyncs`): a BLE or Auto peer, a radio or an accepted connection can come
+    /// and go often, and each sync is a full link handshake to the node.
+    static let connectSyncWindow: TimeInterval = 60
 
     /// An interface that is not a slow radio: a TCP client, an accepted TCP connection or an
     /// AutoInterface peer. The periodic sync runs only while one of these is up: on a LoRa radio
@@ -260,7 +265,7 @@ public struct AppFeature {
             connectedInterfaces.contains { AppFeature.carriesPeriodicSync($0) }
         }
 
-        /// A foreground or a push wake asks the node now, unless a sync is under way, when:
+        /// A foreground or a push wake asks the node now when:
         ///  - a fast interface is already up. Not "every TCP node is up": with several nodes, one
         ///    unreachable is the normal state (`redialDownNodes`), and its redial never connects,
         ///    so no `interfaceConnected` would sync; or
@@ -269,11 +274,44 @@ public struct AppFeature {
         ///    can keep such a link up across a background period.
         /// When a TCP node is down and nothing fast is up, the redial's connect syncs instead. Only
         /// the periodic TIMER is limited to fast interfaces (`periodicSyncWanted`).
+        ///
+        /// NOT held back while a sync is under way: a push means a message was stored after that
+        /// sync may have asked for the list. ReTiCA starts the request or remembers it (one slot)
+        /// and runs it once when the running sync ends, on the same link after `complete`; so a
+        /// wake during a sync costs at most one more list request, and a second stored message no
+        /// longer waits for the next tick.
         var syncsOnWake: Bool {
-            guard !propagationSyncInProgress else { return false }
             if fastInterfaceUp { return true }
             let tcpNodeDown = node.client.endpoint.tcpClients.ids.contains { !connectedInterfaces.contains($0) }
             return !tcpNodeDown && !connectedInterfaces.isEmpty
+        }
+
+        /// When the last sync completed (`propagationTransferStateChanged(.complete, …)`), latched by
+        /// the app: the library's own state goes back to idle once a later link to the node closes.
+        /// Session-only.
+        public var lastSyncCompletedAt: Date? = nil
+        /// The last completed sync that brought mail: when, and how many messages. Session-only.
+        public var lastMailSync: MailSync? = nil
+        public struct MailSync: Equatable, Sendable {
+            public var at: Date
+            public var count: Int
+            public init(at: Date, count: Int) {
+                self.at = at
+                self.count = count
+            }
+        }
+
+        /// Whether `interfaceID` coming up syncs from the node (a node configured is checked by the
+        /// caller). A TCP client always: that is the reconnect to the hub, after which stored mail
+        /// matters most. Anything else (a radio, a BLE or Auto peer, an accepted connection) only
+        /// when no sync is under way and none completed in the last `connectSyncWindow`, so a peer
+        /// that comes and goes does not cost a link handshake each time, while a radio-only user
+        /// still syncs when the radio first comes up.
+        func interfaceConnectSyncs(_ interfaceID: InterfaceID, now: Date) -> Bool {
+            if interfaceID.rawValue.hasPrefix("tcp:") { return true }
+            guard !propagationSyncInProgress else { return false }
+            guard let last = lastSyncCompletedAt else { return true }
+            return now.timeIntervalSince(last) >= AppFeature.connectSyncWindow
         }
         /// Retried one-to-one sends still in flight, by hash, with their conversation: when one is
         /// stored or delivered, that conversation's "Message not sent" notification is withdrawn.
@@ -1768,7 +1806,10 @@ public struct AppFeature {
                 }
                 if let pn = Data(hexString: state.effectivePropagationNodeHex), pn.count == 16 {
                     effects.append(.send(.node(.client(.setPropagationNode(destinationHash: pn)))))
-                    effects.append(.send(.node(.client(.syncFromPropagationNode))))
+                    // A TCP client's connect always; another kind once per `connectSyncWindow`.
+                    if state.interfaceConnectSyncs(interfaceID, now: date.now) {
+                        effects.append(.send(.node(.client(.syncFromPropagationNode))))
+                    }
                 }
                 // Not before the launch rehydrate: the rehydrate chain sends it itself if an
                 // interface is already up by then, so exactly one of the two paths fires.
@@ -2927,6 +2968,12 @@ public struct AppFeature {
             case let .node(.client(.delegate(.propagationTransferStateChanged(transferState, lastResult)))):
                 state.propagationSyncState = transferState
                 state.propagationSyncLastResult = lastResult
+                // Latched for Settings and the connect rule; the library's state does not keep it.
+                if transferState == .complete {
+                    let now = date.now
+                    state.lastSyncCompletedAt = now
+                    if let count = lastResult, count > 0 { state.lastMailSync = .init(at: now, count: count) }
+                }
                 return .none
 
             case let .node(.client(.delegate(.deliveryCancelled(hash)))):
@@ -3163,8 +3210,9 @@ public struct AppFeature {
                 // Every path that changes what the timer depends on re-checks it, but not every
                 // way the effective node can change does: stop here if it is no longer wanted.
                 guard state.periodicSyncWanted else { return periodicSyncEffect(&state) }
-                // Never a second sync on top of one under way (a long download, a slow link): the
-                // router would send a second message-list request on the same link.
+                // Skipped while a sync is under way (a long download, a slow link). ReTiCA would
+                // remember it and ask for the list once more when that sync ends; unlike a push, a
+                // tick says nothing new arrived, so the running sync's answer is enough.
                 guard !state.propagationSyncInProgress else { return .none }
                 return .send(.node(.client(.syncFromPropagationNode)))
 
