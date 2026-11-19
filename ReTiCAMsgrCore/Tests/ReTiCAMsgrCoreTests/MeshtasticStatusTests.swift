@@ -149,7 +149,7 @@ private let downNow = Date(timeIntervalSince1970: 1_700_000_000)
     await store.receive { $0 == .node(.client(.announceDeliveryOnInterface(downRadio))) }
     await store.skipReceivedActions(strict: false)
     await store.send(.node(.client(.endpoint(.transport(.interfaceDisconnected(downRadio))))))
-    await store.receive { $0 == .node(.client(.announceDeliveryOnInterface(downHub))) }
+    await store.receive { $0 == .node(.client(.announceDeliveryFullOnInterface(downHub))) }
     await store.skipReceivedActions(strict: false)
     #expect(store.state.lastRadioDownAnnounceAt == downNow)
 }

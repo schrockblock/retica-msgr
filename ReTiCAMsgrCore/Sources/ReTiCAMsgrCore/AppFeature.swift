@@ -1773,6 +1773,12 @@ public struct AppFeature {
                 // announce nothing: a TCP blip comes back and re-announces on its own interface-up,
                 // and BLE sessions come and go per peer. Throttled, so a radio flapping at the edge
                 // of range does not trip a hub's announce rate limit.
+                //
+                // FULL, not governed: those peers are beyond the hub, and a quiet announce stops
+                // at the hub. So it ignores the governor's 30-minute interval and the quiet-announce
+                // consent; the library still holds it to the next second when one of ours already
+                // went out in this one, and records it as that interface's last full announce. The
+                // throttle above bounds it at six an hour, and only while a radio flaps.
                 let now = date.now
                 guard state.node.client.deliveryDestinationHash != nil else { return .none }
                 let targets = AppFeature.radioDownAnnounceTargets(departing: interfaceID,
@@ -1781,10 +1787,7 @@ public struct AppFeature {
                                                                   now: now)
                 guard !targets.isEmpty else { return .none }
                 state.lastRadioDownAnnounceAt = now
-                // Governed, as on interface-up; the consent first (a push registration may have
-                // changed it since).
-                let consent: [Effect<Action>] = state.quietAnnounceConsentActions().map { .send(.node(.client($0))) }
-                return .merge(consent + targets.map { .send(.node(.client(.announceDeliveryOnInterface($0)))) })
+                return .merge(targets.map { .send(.node(.client(.announceDeliveryFullOnInterface($0)))) })
 
             case let .node(.client(.endpoint(.ble(.delegate(.adapterUnavailable(cause)))))):
                 // A5: the BLE adapter is terminally unavailable. Map the cause to a user-facing alert.

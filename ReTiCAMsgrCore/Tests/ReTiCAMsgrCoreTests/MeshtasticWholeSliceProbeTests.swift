@@ -86,7 +86,7 @@ private func meshTCPAnnounces(_ tcp: MeshTCPHarness, _ store: TestStoreOf<AppFea
 /// registered for push, so quiet announces are allowed on the push node. Then it registers with a
 /// hub whose response does not say it binds on quiet announces, and the radio goes down: the
 /// re-announce over TCP, minutes inside the governor's interval, must be FULL (that hub binds only
-/// on full ones), so the consent is recomputed before it.
+/// on full ones). It is: the radio-down re-announce is always full.
 @MainActor @Test func meshSliceARadioGoingDownAfterAPushRegistrationReannouncesFullOverTCP() async {
     let radio = MeshRadioHarness()
     let tcp = MeshTCPHarness()
@@ -121,9 +121,86 @@ private func meshTCPAnnounces(_ tcp: MeshTCPHarness, _ store: TestStoreOf<AppFea
     let before = meshTCPAnnounces(tcp, store)
 
     radio.yieldToLatest(.disconnected(reason: "link lost"))
-    await store.receive({ $0 == .node(.client(.announceDeliveryOnInterface(node.interfaceID))) }, timeout: .seconds(2))
+    await store.receive({ $0 == .node(.client(.announceDeliveryFullOnInterface(node.interfaceID))) }, timeout: .seconds(2))
     await passAnnounceDeferral(store)
     #expect(await meshWaitUntil { meshTCPAnnounces(tcp, store).full == before.full + 1 },
             "announces on TCP before \(before), after \(meshTCPAnnounces(tcp, store))")
     #expect(meshTCPAnnounces(tcp, store).quiet == before.quiet, "the radio-down re-announce went quiet to a hub that binds only on full ones")
+}
+
+/// TCP, then the radio, come up on a phone NOT registered for push: quiet announces are allowed
+/// on the node, and the TCP hub had a full announce moments ago. Returns once the radio is up.
+@MainActor
+private func meshUnregisteredPhoneWithRadioUp(_ radio: MeshRadioHarness, _ tcp: MeshTCPHarness,
+                                              _ node: NodeEntry) async -> TestStoreOf<AppFeature> {
+    let store = meshRadioStore(radio: meshSlotRadioA, harness: radio, tcp: tcp) { state in
+        state.$nodes.withLock { $0 = [node] }
+    }
+    await store.send(.connectTapped)
+    tcp.stream.continuation.yield(.connected)
+    await store.receive({ isInterfaceConnected($0, node.interfaceID) }, timeout: .seconds(2))
+    await store.receive { if case .node(.client(.registerDelivery)) = $0 { return true }; return false }
+    #expect(await meshWaitUntil { meshTCPAnnounces(tcp, store).full == 1 }, "precondition: the registration announce went out on TCP")
+    await meshBringRadioOnline(store, radio, id: meshSlotIDA)
+    await store.receive { $0 == .node(.client(.announceDeliveryOnInterface(meshSlotIDA))) }
+    await passAnnounceDeferral(store)
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.push.lastRegistration == nil, "precondition: not registered")
+    #expect(store.state.node.client.quietAnnouncesAllowed.contains(node.interfaceID),
+            "precondition: quiet announces are allowed on the node")
+    return store
+}
+
+/// Final review I1. A radio-up announce floods on the mesh and may reach peers beyond the TCP hub
+/// through a gateway; when the radio goes down, the TCP re-announce must flood to move them off
+/// it. On an unregistered phone, inside the governor's 30 minutes and with nothing changed, the
+/// governor would send it quiet, which stops at the hub. It goes out FULL.
+@MainActor @Test func meshSliceARadioGoingDownOnAnUnregisteredPhoneReannouncesFullOverTCPInsideTheInterval() async {
+    let radio = MeshRadioHarness()
+    let tcp = MeshTCPHarness()
+    let node = NodeEntry(id: UUID(), name: "hub", host: "hub.example", port: 4242,
+                         pushHubHex: "a1b2c3d4e5f60718293a4b5c6d7e8f90")
+    let store = await meshUnregisteredPhoneWithRadioUp(radio, tcp, node)
+    let before = meshTCPAnnounces(tcp, store)
+
+    radio.yieldToLatest(.disconnected(reason: "link lost"))
+    await store.receive({ $0 == .node(.client(.announceDeliveryFullOnInterface(node.interfaceID))) }, timeout: .seconds(2))
+    await passAnnounceDeferral(store)
+    #expect(await meshWaitUntil { meshTCPAnnounces(tcp, store).full == before.full + 1 },
+            "announces on TCP before \(before), after \(meshTCPAnnounces(tcp, store))")
+    try? await Task.sleep(for: .milliseconds(100))
+    #expect(meshTCPAnnounces(tcp, store).quiet == before.quiet, "the radio-down re-announce went quiet")
+}
+
+/// The radio-down re-announce stays throttled: the radio comes back and goes down again inside
+/// `radioDownAnnounceInterval`, and the second drop announces nothing over TCP.
+@MainActor @Test func meshSliceASecondRadioDropInsideTenMinutesAddsNoTCPAnnounce() async {
+    let radio = MeshRadioHarness()
+    let tcp = MeshTCPHarness()
+    let node = NodeEntry(id: UUID(), name: "hub", host: "hub.example", port: 4242,
+                         pushHubHex: "a1b2c3d4e5f60718293a4b5c6d7e8f90")
+    let store = await meshUnregisteredPhoneWithRadioUp(radio, tcp, node)
+
+    radio.yieldToLatest(.disconnected(reason: "link lost"))
+    await store.receive({ $0 == .node(.client(.announceDeliveryFullOnInterface(node.interfaceID))) }, timeout: .seconds(2))
+    await passAnnounceDeferral(store)
+    #expect(await meshWaitUntil { meshTCPAnnounces(tcp, store).full == 2 }, "precondition: the first drop re-announced")
+    await store.skipReceivedActions(strict: false)
+
+    await meshBringRadioOnline(store, radio, id: meshSlotIDA, starts: 2)
+    await passAnnounceDeferral(store)
+    await store.skipReceivedActions(strict: false)
+    let before = meshTCPAnnounces(tcp, store)
+    radio.yieldToLatest(.disconnected(reason: "link lost again"))
+    await store.receive({
+        if case .node(.client(.endpoint(.transport(.interfaceDisconnected(meshSlotIDA))))) = $0 { return true }
+        return false
+    }, timeout: .seconds(2))
+    #expect(!store.state.connectedInterfaces.contains(meshSlotIDA), "precondition: the radio went down again")
+    await passAnnounceDeferral(store)
+    try? await Task.sleep(for: .milliseconds(200))
+    await store.skipReceivedActions(strict: false)
+    let after = meshTCPAnnounces(tcp, store)
+    #expect(after.full == before.full && after.quiet == before.quiet,
+            "a second drop inside ten minutes announced over TCP: before \(before), after \(after)")
 }
