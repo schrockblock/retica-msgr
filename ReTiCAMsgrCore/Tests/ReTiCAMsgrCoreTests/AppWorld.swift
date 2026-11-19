@@ -105,6 +105,24 @@ import ReTiCAMsgrPushService
 //    app runs nothing.
 //  - The app-target delegate code (`AppDelegate`, `NotificationService`, `AppRuntime`) is mimicked
 //    by the dependency set below, not run.
+//  - The push hub's `/register` link: `Phone.registerForPush` hands the app the hub's response
+//    directly (`AppWorld.bindForPush` records the binding it makes).
+//
+// The push hub's re-pinning (rns-push `RegistrationService` and
+// `PushTCPServerInterface.repin_paths`, bind-path-responses 4338d7e): a phone registered for push
+// (`registerForPush`) is BOUND to the connection it registered over. Every 10 s of world time (the
+// hub's maintenance tick) the hub points its path to the phone back at the bound connection. A
+// new connection of the phone is bound only when the hub hears, on it, an announce of the phone
+// with hops 1 of a kind it binds on: a full announce always; a quiet one (context PATH_RESPONSE)
+// only when `pushHubBindsQuietAnnounces` is true. False is the deployed hub; true is the hub after
+// the bind-path-responses change, whose `/register` response says `binds_path_responses`. So
+// after a reconnect that bound nothing, from the first tick on, what the hub writes for the
+// phone's delivery destination is pushed, as for a closed connection, and not carried over the
+// live socket. The hub itself stays a ReTiCA relay: like reference, it updates its path on a
+// quiet announce and does not pass the announce on.
+//
+// `observer()` is a client of the hub that runs nothing: `floodedAnnounces(of:)` counts the
+// distinct full announces the hub passed on to it, the announces the rest of the network hears.
 
 /// One mock TCP connection. A client (phone or propagation node) has one, to the hub; the hub has
 /// one per client.
@@ -131,6 +149,11 @@ private final class WorldSocket: Sendable {
     /// When this connection last came up (its owner came online, or a dial was taken), on the world
     /// clock; nil before the first time.
     let connectedAt = LockIsolated<TestClock<Duration>.Instant?>(nil)
+    /// A dial made before this instant of the world clock reaches nothing: it neither connects nor
+    /// fails, as a SYN into a network with no route back (`Hub.stall`).
+    let stalledUntil = LockIsolated<TestClock<Duration>.Instant?>(nil)
+    /// Every dial, in order: when (world clock) and whether the far end took it.
+    let dials = LockIsolated<[(at: TestClock<Duration>.Instant, accepted: Bool)]>([])
     private let clock: TestClock<Duration>
 
     private struct Channel {
@@ -168,8 +191,19 @@ private final class WorldSocket: Sendable {
                 channel.input = input
                 down.setValue(true)
                 refusedDials.withValue { $0 += 1 }
+                dials.withValue { $0.append((now, false)) }
                 return stream
             }
+            if let until = stalledUntil.value, now < until {
+                // Nothing ever arrives on it and it never ends: the dial stays `.connecting`.
+                let (stream, input) = AsyncStream<TCPEvent>.makeStream()
+                channel.stream = stream
+                channel.input = input
+                down.setValue(true)
+                dials.withValue { $0.append((now, false)) }
+                return stream
+            }
+            dials.withValue { $0.append((now, true)) }
             if channel.opens == 1 { return channel.stream }
             let (stream, input) = AsyncStream<TCPEvent>.makeStream()
             input.yield(.connected)
@@ -193,6 +227,9 @@ private final class WorldSocket: Sendable {
         }
         down.setValue(true)
     }
+
+    /// The far end reset the connection: the owner hears `.disconnected` and the stream ends.
+    func reset() { drop() }
 
     /// The store writes `frame`.
     func write(_ frame: Data) {
@@ -320,11 +357,30 @@ final class AppWorld {
     /// The propagation node's identity, fixed when the world is made, so a phone made before the
     /// node can already be pointed at it.
     let propagationNodeIdentity = Identity()
+    /// The push hub binds a phone on a quiet announce with hops 1 too, not only a full one (see the
+    /// top of this file). False: the deployed hub.
+    var pushHubBindsQuietAnnounces = false
+    /// The push hub's binding of each registered phone, by name.
+    private var pushBindings: [String: PushBinding] = [:]
+    /// The client that hears what the hub floods (`observer()`).
+    private var observerPort: WorldPort?
+    /// Distinct full announces the hub passed on to the observer: by destination, the random hash of
+    /// each.
+    private var floodedToObserver: [Data: Set<Data>] = [:]
 
     init() { epoch = clock.now }
 
     /// Virtual time since the world began.
     var elapsed: Duration { epoch.duration(to: clock.now) }
+
+    /// The instant the world began.
+    var epochInstant: TestClock<Duration>.Instant { epoch }
+
+    /// The wall-clock date of now, as every store's `\.date` reads it.
+    var now: Date {
+        let d = elapsed.components
+        return AppWorld.base.addingTimeInterval(Double(d.seconds) + Double(d.attoseconds) / 1e18)
+    }
 
     /// The `lxmf.propagation` address of the world's propagation node.
     var propagationNodeAddress: Data {
@@ -357,9 +413,11 @@ final class AppWorld {
     /// false for a scenario that does not test it and steps coarsely across its ticks (see "The
     /// periodic sync" at the top of this file). `unreachableNode`: the person also added a second
     /// node, `Phone.unreachableEntry`, that never answers: every dial of it fails at once.
+    /// `networkReported`: the app's path monitor has reported Wi-Fi; false, it has reported nothing
+    /// yet (`Phone.networkPath`).
     func phone(_ name: String, usesPropagationNode: Bool = true, ratchets: Bool = true,
                platform: Phone.Platform = .iOS, pushRegistered: Bool = true, periodicSync: Bool = true,
-               unreachableNode: Bool = false) -> Phone {
+               unreachableNode: Bool = false, networkReported: Bool = true) -> Phone {
         precondition(hubs.isEmpty, "make every phone before the hub: the hub gets a connection per client")
         let port = makePort(name, sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost, clock: clock)])
         let phone = Phone(name: name, port: port, wiring: port.wiring,
@@ -368,8 +426,20 @@ final class AppWorld {
                           world: self)
         phone.platform = platform
         phone.pushRegistered = pushRegistered
+        if networkReported { phone.networkPath.update(.wifi) }
         phones.append(phone)
         return phone
+    }
+
+    /// A client of the hub that stands for the rest of the network: it runs nothing and is online
+    /// from the start, and `floodedAnnounces(of:)` counts what the hub passes on to it. Make it
+    /// before the hub.
+    func observer() {
+        precondition(hubs.isEmpty, "make the observer before the hub")
+        precondition(observerPort == nil, "one observer per world")
+        let port = makePort("observer", sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost, clock: clock)])
+        port.online = true
+        observerPort = port
     }
 
     /// The hub every phone's TCP node connects to: a real relaying `TransportEndpoint` store, not yet
@@ -428,12 +498,6 @@ final class AppWorld {
 
     /// `instant` of the world clock as time since the world began.
     fileprivate func sinceStart(_ instant: TestClock<Duration>.Instant) -> Duration { epoch.duration(to: instant) }
-
-    /// The world clock as wall time, as every store reads `\.date`.
-    var now: Date {
-        let d = epoch.duration(to: clock.now).components
-        return AppWorld.base.addingTimeInterval(Double(d.seconds) + Double(d.attoseconds) / 1e18)
-    }
 
     /// A real `LXMFServiceNode` that turns node mode on when started, connected to the hub. Its stamp
     /// cost is 1, so a propagated copy's proof-of-work takes no time worth noticing. Make it before
@@ -530,6 +594,7 @@ final class AppWorld {
     /// Carry everything written since the last pass. Returns whether anything moved.
     private func carry() async -> Bool {
         var moved = false
+        noteNewConnections()
         for sender in ports {
             for socket in sender.wiring.sockets.values.sorted(by: { $0.key < $1.key }) {
                 let frames = socket.out.value
@@ -563,17 +628,145 @@ final class AppWorld {
                         guard let kept = hub.pathTableFilter(frame, now: now) else { continue }
                         frame = kept
                     }
+                    recordFlood(frame, writtenTo: socket)
                     recordPush(frame, writtenTo: socket)
+                    // The push hub re-pinned the phone's path to its bound connection: the frame
+                    // was pushed, and does not go down the live socket.
+                    if pushRepinned(frame, writtenTo: socket) { continue }
                     let reached = destinations(of: socket, from: sender)
                     for destination in reached {
                         destination.input.yield(.data(frame))
                     }
-                    if !reached.isEmpty { recordSocketArrival(frame, writtenTo: socket) }
+                    if !reached.isEmpty {
+                        recordSocketArrival(frame, writtenTo: socket)
+                        noteBindingAnnounce(frame, writtenTo: socket, by: sender)
+                    }
                     await Task.megaYield()
                 }
             }
         }
         return moved
+    }
+
+    // MARK: The push hub's binding and the observer
+
+    /// How the push hub holds one registered phone (see the top of this file).
+    struct PushBinding: Equatable {
+        enum Kind: Equatable { case registration, fullAnnounce, quietAnnounce }
+        /// The phone's accepted dials when this binding was last looked at: a new one is a new
+        /// connection.
+        fileprivate var acceptedDials: Int
+        /// When the phone's current connection was made.
+        fileprivate var connectedAt: TestClock<Duration>.Instant
+        /// What bound the current connection; nil when the binding is still on an older one.
+        var boundBy: Kind?
+        /// What bound each connection the phone made since it registered, in order (nil: none).
+        var history: [Kind?]
+    }
+
+    /// The push hub binds `phone` to its current connection, as a `/register` over it does.
+    func bindForPush(_ phone: Phone) {
+        let dials = phone.port.uplink?.dials.value ?? []
+        pushBindings[phone.name] = PushBinding(acceptedDials: dials.filter(\.accepted).count,
+                                               connectedAt: dials.last(where: \.accepted)?.at ?? clock.now,
+                                               boundBy: .registration, history: [.registration])
+    }
+
+    /// The push hub's binding of `phone`, nil when it never registered.
+    func pushBinding(of phone: Phone) -> PushBinding? { pushBindings[phone.name] }
+
+    /// A registered phone that dialed again is on a new connection, which nothing has bound yet.
+    private func noteNewConnections() {
+        for (name, binding) in pushBindings {
+            guard let phone = phones.first(where: { $0.name == name }) else { continue }
+            let dials = phone.port.uplink?.dials.value ?? []
+            let accepted = dials.filter(\.accepted)
+            guard accepted.count != binding.acceptedDials, let last = accepted.last else { continue }
+            pushBindings[name]?.acceptedDials = accepted.count
+            pushBindings[name]?.connectedAt = last.at
+            pushBindings[name]?.boundBy = nil
+            pushBindings[name]?.history.append(nil)
+        }
+    }
+
+    /// A frame a registered phone wrote reached the hub over its live connection: an announce of
+    /// its delivery destination with hops 1 (the hub's own count; 0 as the phone sends it) of a kind
+    /// the hub binds on binds that connection.
+    private func noteBindingAnnounce(_ frame: Data, writtenTo socket: WorldSocket, by sender: WorldPort) {
+        guard socket.role == .uplink, pushBindings[sender.name] != nil,
+              let phone = phones.first(where: { $0.name == sender.name }) else { return }
+        var deframer = HDLCDeframer()
+        for raw in deframer.ingest(frame) {
+            guard let packet = Packet(raw: raw), packet.packetType == .announce,
+                  packet.destinationHash == phone.address, packet.hops == 0 else { continue }
+            let quiet = packet.context == .pathResponse
+            guard !quiet || pushHubBindsQuietAnnounces else { continue }
+            let kind: PushBinding.Kind = quiet ? .quietAnnounce : .fullAnnounce
+            pushBindings[sender.name]?.boundBy = kind
+            if let last = pushBindings[sender.name]?.history.indices.last {
+                pushBindings[sender.name]?.history[last] = kind
+            }
+        }
+    }
+
+    /// The hub's maintenance tick has run since `phone`'s current connection was made, and nothing
+    /// bound that connection: the hub's path to the phone is back on its bound (older) connection.
+    private func pathRepinned(for phone: Phone) -> Bool {
+        guard let binding = pushBindings[phone.name], binding.boundBy == nil else { return false }
+        let tick = Duration.seconds(10)
+        let connected = epoch.duration(to: binding.connectedAt)
+        let firstTick = tick * (Int(connected.components.seconds / 10) + 1)
+        return elapsed >= firstTick
+    }
+
+    /// What the hub writes for a re-pinned phone's delivery destination (DATA, LINKREQUEST) over its
+    /// live connection is pushed instead. True when `frame` was.
+    private func pushRepinned(_ frame: Data, writtenTo socket: WorldSocket) -> Bool {
+        guard case let .downlink(client) = socket.role,
+              let phone = phones.first(where: { $0.name == client }),
+              phone.port.uplink?.down.value == false, pathRepinned(for: phone)
+        else { return false }
+        var deframer = HDLCDeframer()
+        var pushed = false
+        for raw in deframer.ingest(frame) {
+            guard let packet = Packet(raw: raw),
+                  packet.packetType == .data || packet.packetType == .linkRequest,
+                  packet.destinationHash == phone.address
+            else { continue }
+            pushes[client, default: []].append(raw)
+            pushed = true
+        }
+        return pushed
+    }
+
+    /// A frame the hub wrote to the observer: remember each full announce in it.
+    private func recordFlood(_ frame: Data, writtenTo socket: WorldSocket) {
+        guard let observer = observerPort, socket.role == .downlink(observer.name) else { return }
+        var deframer = HDLCDeframer()
+        for raw in deframer.ingest(frame) {
+            guard let packet = Packet(raw: raw), packet.packetType == .announce,
+                  packet.context != .pathResponse, packet.payload.count >= 84 else { continue }
+            // Public key (64), name hash (10), random hash (10).
+            floodedToObserver[packet.destinationHash, default: []].insert(Data(packet.payload.dropFirst(74).prefix(10)))
+        }
+    }
+
+    /// Distinct full announces of `phone` that the hub passed on to the observer.
+    func floodedAnnounces(of phone: Phone) -> Int { floodedToObserver[phone.address]?.count ?? 0 }
+
+    /// The announces of its delivery destination `phone` wrote to its hub connection: full (context
+    /// NONE) and quiet (PATH_RESPONSE; this also counts any answer to a path request for itself).
+    func announcesSent(by phone: Phone) -> (full: Int, quiet: Int) {
+        var full = 0, quiet = 0
+        for (frame, _) in phone.port.uplink?.out.value ?? [] {
+            var deframer = HDLCDeframer()
+            for raw in deframer.ingest(frame) {
+                guard let packet = Packet(raw: raw), packet.packetType == .announce,
+                      packet.destinationHash == phone.address else { continue }
+                if packet.context == .pathResponse { quiet += 1 } else { full += 1 }
+            }
+        }
+        return (full, quiet)
     }
 
     /// The push hub's dormant-interface rule (pods/ReTiCAPush `docs/server-contract.md` §2): what
@@ -1094,6 +1287,32 @@ final class Hub {
         refuse(phone, forSeconds: seconds)
         phone.port.uplink?.drop()
     }
+
+    /// `phone`'s dials made in the next `seconds` of world time reach nothing: each stays
+    /// connecting for ever (it neither connects nor fails), as on a network with no route to the
+    /// hub. A dial made after that connects as usual; a stalled one stays stalled.
+    func stall(_ phone: Phone, forSeconds seconds: Int) {
+        phone.port.uplink?.stalledUntil.setValue(world.clock.now.advanced(by: .seconds(seconds)))
+    }
+
+    /// The hub resets `phone`'s connection: the app hears the drop and its socket is down.
+    func resetConnection(of phone: Phone) {
+        phone.port.uplink?.reset()
+    }
+
+    /// One dial of a phone, as the hub's log would show it (refused and stalled dials included).
+    struct Dial: Equatable {
+        /// World time since the world began.
+        let at: Duration
+        /// The hub took the connection (not refused, not stalled).
+        let accepted: Bool
+    }
+
+    /// Every dial `phone` has made to the hub, oldest first.
+    func dials(from phone: Phone) -> [Dial] {
+        let start = world.epochInstant
+        return (phone.port.uplink?.dials.value ?? []).map { Dial(at: start.duration(to: $0.at), accepted: $0.accepted) }
+    }
 }
 
 /// The LXMF propagation node beside the hub.
@@ -1198,6 +1417,9 @@ final class Phone {
     let badgeValues = LockIsolated<[Int]>([])
     /// Background time iOS grants when the app asks, in seconds of world time; nil grants none.
     let backgroundTimeGranted = LockIsolated<Int?>(25)
+    /// The app's path monitor (`\.networkPath`): what it last reported, `unknown` before its first
+    /// report. A phone reports Wi-Fi when it is made unless `world.phone(networkReported: false)`.
+    let networkPath = NetworkPathTracker()
     /// Background tasks begun and ended, by id, in order.
     let backgroundTasksBegun = LockIsolated<[Int]>([])
     let backgroundTasksEnded = LockIsolated<[Int]>([])
@@ -1290,6 +1512,7 @@ final class Phone {
         let uuidDraws = uuidDraws
         let wiring = wiring
         let backgroundTask = backgroundTaskClient()
+        let networkPath = networkPath
         // Fresh per process: `unreadCounts` is `@Shared(.inMemory)`.
         let processMemory = InMemoryStorage()
         let periodicSync = periodicSync
@@ -1316,6 +1539,7 @@ final class Phone {
             $0.localNotifications = .recording(into: notifications, removed: withdrawn)
             $0.badge = .recording(into: badgeValues)
             $0.backgroundTask = backgroundTask
+            $0.networkPath = .tracking(networkPath)
             // The iOS app writes the sender directory the Notification Service Extension reads.
             $0.senderDirectoryWriter = SenderDirectoryWriter(isEnabled: true) { try $0.save($1) }
             $0.ownRatchetStore = ratchets ? .live(ops: keychain.ops) : .inert
@@ -1388,9 +1612,7 @@ final class Phone {
     /// With `ratchets`, the app's own ratchet ring must then be in the Keychain, read the way the
     /// Notification Service Extension reads it.
     func launch() async {
-        #expect(world.hubIsOnline, "\(name) launched before the hub was online")
-        world.connect(port)
-        await store.send(.onLaunch)
+        await open()
         let registered = await world.advance(upTo: 30) {
             self.store.state.node.client.deliveryDestinationHash != nil
         }
@@ -1399,6 +1621,15 @@ final class Phone {
             let saved = await world.advance(upTo: 30) { !self.savedRatchetRing.isEmpty }
             #expect(saved, "\(name)'s app saved no ratchet ring to its Keychain")
         }
+    }
+
+    /// The first half of `launch()`: the process starts and `.onLaunch` is sent, and nothing is
+    /// waited for. The launch's work (its database reads, then the dial) is still in flight, as it
+    /// is when iOS makes the scene active a moment later (`.foregrounded`).
+    func open() async {
+        #expect(world.hubIsOnline, "\(name) launched before the hub was online")
+        world.connect(port)
+        await store.send(.onLaunch)
     }
 
     /// The own ratchet ring of the delivery destination as the Keychain holds it, `[]` when none
@@ -1476,6 +1707,48 @@ final class Phone {
         await world.settle()
     }
 
+    /// The app's connection to the hub is open (not closed by the app, not refused or reset).
+    var hubSocketOpen: Bool { port.uplink?.down.value == false }
+
+    /// The app has the hub's interface up (`interfaceConnected` seen, no disconnect since).
+    var hubInterfaceUp: Bool { store.state.connectedInterfaces.contains(Phone.hubEntry.interfaceID) }
+
+    /// The person registers for push: APNs hands the app a device token, the app asks the hub to
+    /// register it, and the hub answers. The `/register` link itself is not run (the world's hub has
+    /// no registration destination): the hub's response is handed to the app as the link would hand
+    /// it, and the world's push hub binds the phone to its current connection. `bindsPathResponses`:
+    /// the response carries `"binds_path_responses": true`, as rns-push's does after its
+    /// bind-path-responses change. Needs the app launched and the hub interface up.
+    func registerForPush(bindsPathResponses: Bool) async {
+        #expect(hubInterfaceUp, "\(name) registers for push with its hub interface down")
+        await store.send(.push(.deviceTokenReceived(Data(repeating: 0xA5, count: 32))))
+        #expect(store.state.push.status == .registering, "\(name)'s app did not start a registration")
+        var pairs: [MsgPackValue.Pair] = [
+            .init("ok", .bool(true)),
+            .init("destination_hash", .bin(address)),
+            .init("expires_at", .uint(UInt64(world.now.timeIntervalSince1970) + 30 * 24 * 3600)),
+        ]
+        if bindsPathResponses { pairs.append(.init("binds_path_responses", .bool(true))) }
+        await store.send(.push(.registrationResponse(.success(MsgPack.encode(.map(pairs))))))
+        if case .registered = store.state.push.status {} else {
+            Issue.record("\(name)'s app did not take the hub's registration: \(store.state.push.status)")
+        }
+        world.bindForPush(self)
+        await world.settle()
+    }
+
+    /// What APNs and the app do with every push the hub sent for this phone: the notification
+    /// extension handles each, and, with `wakeApp`, the app, woken (`.pushWake`), takes in what it
+    /// stashed. Returns how many packets were pushed.
+    @discardableResult
+    func receiveWaitingPushes(wakeApp: Bool = true) async -> Int {
+        let waiting = world.pushesWaiting(for: self).count
+        guard waiting > 0 else { return 0 }
+        await deliverWaitingPushes()
+        if wakeApp, running != nil { await pushWake() }
+        return waiting
+    }
+
     /// The push woke the app in the background (`.pushWake`, as `AppDelegate` sends it for a
     /// content-available push): it redials what is down and drains the push inbox.
     func pushWake() async {
@@ -1535,6 +1808,16 @@ final class Phone {
             await store.send(.propagatedPush)
         }
         await store.send(.pushWake)
+    }
+
+    /// The text the person shares from Settings → Diagnostics, taken now.
+    var diagnosticsText: String { DiagnosticsSnapshot(from: store.state, at: world.now).text }
+
+    /// The rows of the DIALS section of `diagnosticsText`, oldest first.
+    var exportedDialLines: [String] {
+        let lines = diagnosticsText.components(separatedBy: "\n")
+        guard let header = lines.firstIndex(where: { $0.hasPrefix("DIALS") }) else { return [] }
+        return Array(lines[(header + 1)...].prefix { $0.hasPrefix("  ") })
     }
 
     // MARK: The notification extension

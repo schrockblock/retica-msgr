@@ -81,13 +81,16 @@ public struct AppFeature {
     public static let backgroundTimeMargin: TimeInterval = 5
     /// The early deadline when the time left is huge or infinite (as it reads in the foreground).
     public static let backgroundDeadlineCap: TimeInterval = 25
-    /// How often the app re-announces its delivery destination unprompted. The only other
-    /// announces are at launch, on `interfaceConnected` and on the Announce tap, so one that a
-    /// hub lost (rnsd discards every packet until its transport identity has loaded, which can
-    /// be a minute after it accepts the socket) stayed lost until the next launch: the hub had
-    /// no path to the app and every message for it fell back to propagation. Long-running
-    /// instances, the Mac app above all, never relaunch. Ten hours keeps well inside the week
-    /// a path lives and costs nothing on the network.
+    /// How often the app re-announces its delivery destination unprompted, always as a full
+    /// announce on every interface. The other announces are at launch and on `interfaceConnected`
+    /// (both governed by the library: at most one full announce per hub per
+    /// `LXMFNode.fullAnnounceMinInterval`, quiet ones in between where ruling R9 allows them), and
+    /// the Announce tap and a name change (full, at once). An announce a hub lost (rnsd discards
+    /// every packet until its transport identity has loaded, which can be a minute after it
+    /// accepts the socket) used to stay lost until the next launch: the hub had no path to the app
+    /// and every message for it fell back to propagation. Long-running instances, the Mac app
+    /// above all, never relaunch. Ten hours keeps well inside the week a path lives and costs
+    /// nothing on the network.
     public static let reannounceInterval: Duration = .seconds(10 * 60 * 60)
     /// How often the app syncs from its propagation node while connected (`periodicSyncDue`).
     /// Without it, mail stored on the node for a device that stays online arrived only at its next
@@ -164,6 +167,13 @@ public struct AppFeature {
         /// interface into one bool, so a single BLE peer dropping marked the whole app offline while
         /// TCP stayed healthy (punch-list A4).
         public var connectedInterfaces: Set<InterfaceID> = []
+        /// Every TCP dial with its reason and outcome, oldest first, the last
+        /// `DialRecord.historyLimit`. Persisted so it survives the relaunch that clears a stuck
+        /// state, and exported by the diagnostics (field report 2026-11-18, "The diagnostic file").
+        @Shared(.fileStorage(AppFeature.dialHistoryFileURL)) public var dialHistory: [DialRecord] = []
+        /// The dial of each TCP slot that has no outcome yet. Session-only: a dial of an earlier
+        /// process is closed at launch (`DialRecord.endedWithTheApp`).
+        var dialsInFlight: [InterfaceID: DialInFlight] = [:]
         /// When a radio going down last re-announced us over TCP (`radioDownAnnounceInterval`).
         var lastRadioDownAnnounceAt: Date? = nil
         /// Set when the BLE adapter is terminally unavailable (permission denied / no radio); drives
@@ -412,6 +422,13 @@ public struct AppFeature {
         /// `peersChanged` upserts and never deletes stored peer rows.
         var peerReadFailed = false
         @Shared(.appStorage("displayName")) public var displayName: String = ""
+        /// The announce governor's memory, saved on every change and handed back at launch
+        /// (`AnnounceGovernorSettings`): JSON of `[String: SavedFullAnnounce]` by interface id.
+        @Shared(.appStorage("savedFullAnnounces")) public var savedFullAnnounces: Data = Data()
+        /// The push hub (its registration hex, lowercased) whose last `/register` response said it
+        /// binds a phone on a quiet announce (`binds_path_responses`); "" when the last response did
+        /// not. Read by `allowsQuietAnnounces(on:)` (ruling R9).
+        @Shared(.appStorage("pushHubBindsPathResponses")) public var pushHubBindsPathResponses: String = ""
         /// Unread incoming messages per conversation key (lowercased), for the chat list's row
         /// indicators. Written by `refreshBadge` alongside the icon badge, so every trigger that
         /// moves the badge moves these too. Keys with nothing unread are absent.
@@ -1101,6 +1118,8 @@ public struct AppFeature {
     @Dependency(\.meshCoreKeyStore) var meshCoreKeyStore
     @Dependency(\.ownRatchetStore) var ownRatchetStore
     @Dependency(\.tunnelIdentityStore) var tunnelIdentityStore
+    /// The network the device is on, for the dial history.
+    @Dependency(\.networkPath) var networkPath
 
     /// Path expiry for pruning `learnedDestinationRows`, taken from the library rather than copied.
     ///
@@ -1147,6 +1166,7 @@ public struct AppFeature {
     /// Where the node list lives: `<Application Support>/nodes.json`.
     public static let nodesFileURL = URL.applicationSupportDirectory.appending(path: "nodes.json")
     public static let draftsFileURL = URL.applicationSupportDirectory.appending(path: "drafts.json")
+    public static let dialHistoryFileURL = URL.applicationSupportDirectory.appending(path: "dial-history.json")
     /// A slow LoRa radio's interface: a Meshtastic (`meshtastic:`), MeshCore (`meshcore:`) or RNode
     /// (`rnode:`) slot. The profile photo doesn't ride on these alone, and one going down
     /// re-announces over TCP.
@@ -1188,7 +1208,37 @@ public struct AppFeature {
     public var body: some ReducerOf<Self> {
         BindingReducer()
         Scope(state: \.node, action: \.node) { LXMFServiceNode() }
+            // The announce governor's memory changes only here (a full announce transmitted, the
+            // launch's restore): saved at once, so the next launch can hand it back.
+            .onChange(of: { FullAnnounceMemory(at: $0.node.client.lastFullAnnounce,
+                                               content: $0.node.client.lastFullAnnounceContent) }) { _, memory in
+                Reduce { state, _ in
+                    let data = AnnounceGovernorSettings.encode(
+                        AnnounceGovernorSettings.saved(at: memory.at, content: memory.content))
+                    state.$savedFullAnnounces.withLock { $0 = data }
+                    return .none
+                }
+            }
+        // Before the push feature, so the guard reads the status as the feature's own does: what a
+        // registration response says about quiet announces (ruling R9) is kept for the hub it
+        // registered with.
+        Reduce { state, action in
+            guard case let .push(.registrationResponse(.success(data))) = action,
+                  state.push.enabled, state.push.status == .registering,
+                  case let .registered(hash, _) = RegistrationWire.decodeResponse(data),
+                  hash == state.push.destinationHash
+            else { return .none }
+            let hub = AnnounceGovernorSettings.bindsPathResponses(data) ? state.push.hubHex.lowercased() : ""
+            state.$pushHubBindsPathResponses.withLock { $0 = hub }
+            return .none
+        }
         Scope(state: \.push, action: \.push) { PushFeature() }
+        // Before the arms below, which issue dials of their own: this one follows the dials that
+        // reached a slot (its status is already the new one) to their outcomes.
+        Reduce { state, action in
+            reduceDialHistory(&state, action)
+            return .none
+        }
         Reduce { state, action in
             switch action {
             case .onLaunch:
@@ -1214,6 +1264,12 @@ public struct AppFeature {
                     state.connection = .connecting
                 }
                 let sync = syncEndpointNodes(&state)
+                // The dial history: a dial the last process left connecting ended with it, and
+                // the start below dials every node, recorded now so that a `.foregrounded` arriving
+                // while the launch's reads still run (iOS makes the scene active at once) finds
+                // the dial in flight and leaves it alone.
+                state.closeDialsOfAnEarlierProcess()
+                recordDials(Self.startDialIDs(state), .launch, &state)
                 let enableRatchets = enableOwnRatchetsEffect(&state)
                 let tunnelIdentity = setTunnelIdentityEffect(state)
                 // Every `reannounceInterval` for the life of the store (see the constant), timed
@@ -1235,6 +1291,13 @@ public struct AppFeature {
                     // reaches Transport before `.endpoint(.start)` below, so before any interface can
                     // come up and `registerDelivery` (at `interfaceConnected`) announce.
                     enableRatchets,
+                    // The announce governor's memory, likewise before any interface is up: a
+                    // relaunch inside `LXMFNode.fullAnnounceMinInterval` of the last flood then
+                    // registers with a quiet announce where ruling R9 allows one (the consent is
+                    // given at `interfaceConnected`, before `registerDelivery`).
+                    state.savedFullAnnounces.isEmpty
+                        ? .none
+                        : .send(.node(.client(AnnounceGovernorSettings.rehydrateAction(state.savedFullAnnounces)))),
                     // Spec 2026-10-15 A5: the node must know the blocklist before it starts and
                     // before the push inbox drains. `reloadBlockedPeers` sends the node action itself.
                     .run { [database] send in
@@ -1442,7 +1505,8 @@ public struct AppFeature {
                 // A stopped AutoInterface slot starts afresh below; its old notices (a denial among
                 // them) go first, so the re-dial's `somethingWillDial` counts it again.
                 resetAutoInterfaceNoticesIfStopped(&state)
-                let redial = redialDownNodes(&state, restartListener: resumed)
+                let redial = redialDownNodes(&state, restartListener: resumed, reason: .foreground,
+                                             stamp: dialStamp)
                 // After the re-dial's slot sync, which may have just created the slot. Here, not in
                 // `redialDownNodes`: a push wake must not start AutoInterface (spec §8.5).
                 let autoStart = autoInterfaceForegroundStart(&state)
@@ -1462,7 +1526,8 @@ public struct AppFeature {
                 // ReTiCA folds the second into the first sync's list request when it has not gone out
                 // yet, else makes one follow-up sync on the same link.
                 let sync = state.syncsOnWake ? propagationSyncEffect(state) : .none
-                return .merge(redialDownNodes(&state, restartListener: false), .send(.push(.drainInbox)), sync)
+                return .merge(redialDownNodes(&state, restartListener: false, reason: .pushWake, stamp: dialStamp),
+                              .send(.push(.drainInbox)), sync)
 
             case .propagatedPush:
                 return propagationSyncEffect(state)
@@ -1709,6 +1774,8 @@ public struct AppFeature {
                     state.connection = .connecting
                 }
                 let sync = syncEndpointNodes(&state)
+                // `.start` dials every node, a live one too.
+                recordDials(Self.startDialIDs(state), .settings, &state)
                 return .merge(
                     .concatenate(sync.removals, sync.radios, .send(.node(.client(.endpoint(.start))))),
                     heldPushSyncEffects(state)
@@ -1759,12 +1826,18 @@ public struct AppFeature {
                 // default, off): it advertises no stamp cost of its own (`stampCost: nil` below), so a
                 // ticket from it would save a peer nothing. It only remembers tickets peers give it
                 // (`TicketRow`).
-                var effects: [Effect<Action>] = [
+                // Ruling R9's consent for quiet announces goes first: the announce below is governed
+                // (`LXMFNode.fullAnnounceMinInterval`) and reads it.
+                var effects: [Effect<Action>] = state.quietAnnounceConsentActions().map { .send(.node(.client($0))) }
+                effects += [
                     .send(.node(.client(.setDisplayName(launchName.isEmpty ? nil : launchName, stampCost: nil)))),
                     // Contract 4 (spec 2026-10-16): only the FIRST interface registers the delivery
                     // destination, which announces on whatever is up then. Every later interface-up
                     // re-announces on THAT interface only, so a radio coming up never re-broadcasts
                     // on every other interface and a TCP reconnect never puts an announce on the radio.
+                    // Both are governed by the library: a full announce (flooded by the hub) at most
+                    // once per interface per 30 minutes, and, where ruling R9 allows it, a quiet one
+                    // in between, which re-points the hub to this connection and goes no further.
                     alreadyRegistered
                         ? .send(.node(.client(.announceDeliveryOnInterface(interfaceID))))
                         : .send(.node(.client(.registerDelivery))),
@@ -1845,6 +1918,12 @@ public struct AppFeature {
                 // announce nothing: a TCP blip comes back and re-announces on its own interface-up,
                 // and BLE sessions come and go per peer. Throttled, so a radio flapping at the edge
                 // of range does not trip a hub's announce rate limit.
+                //
+                // FULL, not governed: those peers are beyond the hub, and a quiet announce stops
+                // at the hub. So it ignores the governor's 30-minute interval and the quiet-announce
+                // consent; the library still holds it to the next second when one of ours already
+                // went out in this one, and records it as that interface's last full announce. The
+                // throttle above bounds it at six an hour, and only while a radio flaps.
                 let now = date.now
                 guard state.node.client.deliveryDestinationHash != nil else { return periodicSync }
                 let targets = AppFeature.radioDownAnnounceTargets(departing: interfaceID,
@@ -1853,7 +1932,7 @@ public struct AppFeature {
                                                                   now: now)
                 guard !targets.isEmpty else { return periodicSync }
                 state.lastRadioDownAnnounceAt = now
-                return .merge(targets.map { .send(.node(.client(.announceDeliveryOnInterface($0)))) } + [periodicSync])
+                return .merge(targets.map { .send(.node(.client(.announceDeliveryFullOnInterface($0)))) } + [periodicSync])
 
             case let .node(.client(.endpoint(.ble(.delegate(.adapterUnavailable(cause)))))):
                 // A5: the BLE adapter is terminally unavailable. Map the cause to a user-facing alert.
@@ -3130,7 +3209,7 @@ public struct AppFeature {
                                       host: cleanHost, port: port, enabled: true, pushHubHex: hex)
                 let before = state.pushNode
                 state.$nodes.withLock { $0 = NodeRules.enforceOnePushNode($0 + [entry], keeping: entry.id) }
-                return nodeChangeEffects(&state, from: before)
+                return nodeChangeEffects(&state, from: before, stamp: dialStamp)
 
             case let .updateNode(updated):
                 guard let index = state.nodes.firstIndex(where: { $0.id == updated.id }),
@@ -3150,7 +3229,7 @@ public struct AppFeature {
                     nodes = NodeRules.enforceOnePushNode(nodes, keeping: entry.id)
                     nodes = NodeRules.restoringDefaultPushHex(nodes)
                 }
-                return nodeChangeEffects(&state, from: before)
+                return nodeChangeEffects(&state, from: before, stamp: dialStamp)
 
             case let .removeNode(id):
                 guard let entry = state.nodes.first(where: { $0.id == id }), !entry.isBuiltIn else { return .none }
@@ -3159,7 +3238,7 @@ public struct AppFeature {
                     nodes.removeAll { $0.id == id }
                     nodes = NodeRules.restoringDefaultPushHex(nodes)
                 }
-                return nodeChangeEffects(&state, from: before)
+                return nodeChangeEffects(&state, from: before, stamp: dialStamp)
 
             case let .setNodeEnabled(id, enabled):
                 guard let index = state.nodes.firstIndex(where: { $0.id == id }),
@@ -3167,14 +3246,14 @@ public struct AppFeature {
                 else { return .none }
                 let before = state.pushNode
                 state.$nodes.withLock { $0[index].enabled = enabled }
-                return nodeChangeEffects(&state, from: before)
+                return nodeChangeEffects(&state, from: before, stamp: dialStamp)
 
             case .pushRegistrationSettled:
                 // The deferred half of a node edit (backlog item 1): the old hub's unregister
                 // settled, so the slots can change and push can be re-pointed.
                 guard state.pendingUnregister != nil else { return .none }
                 state.pendingUnregister = nil
-                return nodeChangeEffects(&state)
+                return nodeChangeEffects(&state, stamp: dialStamp)
 
             case let .setDisplayName(name):
                 // Persist the TRIMMED value so local state and the wire agree, and so
@@ -4582,8 +4661,9 @@ private func heldPushSyncEffects(_ state: AppFeature.State) -> Effect<AppFeature
 
 /// After a node edit: slots removed, then new ones dialed, then push re-pointed, in that order
 /// (`.concatenate`), so a departing slot is never dialed and the receives are deterministic.
-private func nodeChangeEffects(_ state: inout AppFeature.State) -> Effect<AppFeature.Action> {
+private func nodeChangeEffects(_ state: inout AppFeature.State, stamp: () -> DialStamp) -> Effect<AppFeature.Action> {
     let sync = syncEndpointNodes(&state)
+    state.recordDialsIssued(sync.added, reason: .settings, stamp: stamp)
     return .concatenate(sync.removals, sync.radios, connectEffects(sync.added), heldPushSyncEffects(state))
 }
 
@@ -4597,7 +4677,8 @@ private func nodeChangeEffects(_ state: inout AppFeature.State) -> Effect<AppFea
 /// with the awaited slot kept and the re-point held if an earlier edit's unregister is still in
 /// flight (`syncEndpointNodes`, `heldPushSyncEffects`); a second qualifying edit replaces it, and
 /// its `.start` cancels the earlier attempt, whose own finish then settles both.
-private func nodeChangeEffects(_ state: inout AppFeature.State, from before: NodeEntry?) -> Effect<AppFeature.Action> {
+private func nodeChangeEffects(_ state: inout AppFeature.State, from before: NodeEntry?,
+                               stamp: () -> DialStamp) -> Effect<AppFeature.Action> {
     if state.push.enabled, let before, let oldHex = before.pushHubHex,
        oldHex != state.pushNode?.pushHubHex,
        let hub = Data(hexString: oldHex), hub.count == 16,
@@ -4608,7 +4689,7 @@ private func nodeChangeEffects(_ state: inout AppFeature.State, from before: Nod
         }
         return .send(.unregisterFromHub(hub))
     }
-    return nodeChangeEffects(&state)
+    return nodeChangeEffects(&state, stamp: stamp)
 }
 
 /// Re-points the router when the EFFECTIVE propagation node changed to a valid address. There is
@@ -4654,7 +4735,14 @@ private func propagationSyncEffect(_ state: AppFeature.State) -> Effect<AppFeatu
 /// Also restarts a stopped or unavailable Meshtastic, MeshCore or RNode radio slot (never one a swap
 /// is replacing, never a MeshCore radio that failed on policy, and never an RNode whose failure only
 /// the user can fix).
-private func redialDownNodes(_ state: inout AppFeature.State, restartListener: Bool) -> Effect<AppFeature.Action> {
+///
+/// A TCP node is dialed only when its slot is down, or its dial has been connecting longer than
+/// `AppFeature.stuckDialTimeout` (`tcpSlotsToRedial`): a second `.connect` while the first is
+/// connecting replaces it, which cost the hub a second connection and announce on every cold
+/// launch (iOS sends `.foregrounded` while the launch's dial is still on its way). Each dial is
+/// recorded in the dial history with `reason`.
+private func redialDownNodes(_ state: inout AppFeature.State, restartListener: Bool,
+                             reason: DialRecord.Reason, stamp: () -> DialStamp) -> Effect<AppFeature.Action> {
     let sync = syncEndpointNodes(&state)
     let radioRestart = radioRestartEffect(.meshtastic, state)
     let meshCoreRestart = radioRestartEffect(.meshCore, state)
@@ -4670,7 +4758,13 @@ private func redialDownNodes(_ state: inout AppFeature.State, restartListener: B
     if state.connectedInterfaces.isEmpty, state.somethingWillDial {
         state.connection = .connecting
     }
-    var dials: [Effect<AppFeature.Action>] = [connectEffects(down)]
+    var redial: [InterfaceID] = []
+    if !down.isEmpty {
+        let stamp = stamp()
+        redial = state.tcpSlotsToRedial(now: stamp.now)
+        state.recordDialsIssued(redial, reason: reason, stamp: { stamp })
+    }
+    var dials: [Effect<AppFeature.Action>] = [connectEffects(redial)]
     if let server = state.node.client.endpoint.tcpServer,
        restartListener || server.interface.status != .listening {
         dials.append(.send(.node(.client(.endpoint(.tcpServer(.start))))))

@@ -306,7 +306,7 @@ private let downNow = Date(timeIntervalSince1970: 1_700_000_000)
     await store.receive({ $0 == .node(.client(.announceDeliveryOnInterface(rnSlotIDA))) }, timeout: .seconds(20))
     await store.skipReceivedActions(strict: false)
     radio.yieldToLatest(.disconnected(reason: "link lost"))
-    await store.receive({ $0 == .node(.client(.announceDeliveryOnInterface(hubNode.interfaceID))) },
+    await store.receive({ $0 == .node(.client(.announceDeliveryFullOnInterface(hubNode.interfaceID))) },
                         timeout: .seconds(20))
     await store.skipReceivedActions(strict: false)
     #expect(store.state.lastRadioDownAnnounceAt == downNow)

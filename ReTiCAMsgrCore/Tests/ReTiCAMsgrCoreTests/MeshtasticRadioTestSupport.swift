@@ -144,6 +144,20 @@ func meshRadioStore(radio: UUID?, enabled: Bool = true, harness: MeshRadioHarnes
     return store
 }
 
+/// The library's announce governor sends an unprompted announce asked for in the same wall-clock
+/// second as our previous one at the start of the next second, waiting on `\.continuousClock` (a
+/// hub drops an announce not newer than the one it holds). The radio stores freeze
+/// `\.transportDate`, so a radio's interface-up announce always falls in the second of the
+/// registration announce: let the store's test clock run past that wait.
+@MainActor
+func passAnnounceDeferral(_ store: TestStoreOf<AppFeature>) async {
+    guard let clock = store.dependencies.continuousClock as? TestClock<Duration> else {
+        Issue.record("the store's continuous clock is not a TestClock")
+        return
+    }
+    await clock.advance(by: .seconds(1))
+}
+
 func isInterfaceConnected(_ action: AppFeature.Action, _ id: InterfaceID) -> Bool {
     if case let .node(.client(.endpoint(.transport(.interfaceConnected(connected, _))))) = action { return connected == id }
     return false

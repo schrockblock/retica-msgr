@@ -441,7 +441,7 @@ private let messageHash2 = Data(repeating: 0x02, count: 32)
     let snapshot = DiagnosticsSnapshot(from: state, at: fixedDate)
     #expect(snapshot.layers.map(\.title)
             == ["Socket", "AutoInterface", "Bluetooth", "Meshtastic", "MeshCore", "RNode", "Identity", "Paths",
-                "Peers", "Links", "Delivery"])
+                "Peers", "Links", "Delivery", "Dials"])
 }
 
 // C1. `.pending`, not `.handshake`. The two statuses are ROLE-DISJOINT in `LinkSession`:

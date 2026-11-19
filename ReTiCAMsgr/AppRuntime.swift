@@ -106,6 +106,10 @@ final class AppRuntime {
 
     init(environment: Environment) {
         self.environment = environment
+        // The dial history's path monitor, started before anything can dial, so its first report
+        // usually lands before `.onLaunch`'s dial is stamped (a dial before it is recorded
+        // `unknown`, never `none`).
+        NetworkPathClient.startLiveMonitor()
     }
 
     /// Launch, Retry, Restore and Accept all come through here. A no-op once a store exists.

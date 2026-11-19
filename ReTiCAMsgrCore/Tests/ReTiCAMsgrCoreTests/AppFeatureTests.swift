@@ -136,6 +136,15 @@ private func connectNodes(_ store: TestStoreOf<AppFeature>) async {
     await store.skipReceivedActions(strict: false)
 }
 
+/// The dial of node `id` fails: its slot is down (a foreground leaves a young dial in flight alone,
+/// `AppFeature.stuckDialTimeout`). The library's redial waits on the test clock.
+@MainActor
+private func dialFails(_ store: TestStoreOf<AppFeature>, _ id: InterfaceID) async {
+    await store.send(.node(.client(.endpoint(.tcpClients(.element(
+        id: id, action: .interface(.connectionEvent(.disconnected(reason: "connection refused")))))))))
+    await store.skipReceivedActions(strict: false)
+}
+
 private func isConnect(_ id: InterfaceID, _ action: AppFeature.Action) -> Bool {
     if case .node(.client(.endpoint(.tcpClients(.element(id: id, action: .connect))))) = action { return true }
     return false
@@ -6553,6 +6562,7 @@ private func groupEventBodies(_ db: any DatabaseWriter) async throws -> [String]
     await store.send(.node(.client(.endpoint(.tcpClients(.element(id: gaefuID, action: .interface(.connectionEvent(.connected))))))))
     await store.skipReceivedActions(strict: false)
     #expect(store.state.connection == .connected)
+    await dialFails(store, a.interfaceID)
 
     await store.send(.foregrounded)
     await store.receive { isConnect(a.interfaceID, $0) }
@@ -6569,6 +6579,7 @@ private func groupEventBodies(_ db: any DatabaseWriter) async throws -> [String]
     await connectNodes(store)
     await store.send(.node(.client(.endpoint(.transport(.interfaceConnected(gaefuID, .tcp))))))
     await store.skipReceivedActions(strict: false)
+    await dialFails(store, a.interfaceID)
 
     await store.send(.foregrounded)
     #expect(store.state.connection == .connected, "one node up means connected, whatever the others do")
@@ -7455,6 +7466,7 @@ private func answerUnregister(_ store: TestStoreOf<AppFeature>, hub: Data) async
         $0.pendingUnregister = PendingUnregister(hub: defaultHub, interfaceID: gaefuID)
     }
     await store.receive { if case .node(.client(.endpoint(.openLink(destinationHash: defaultHub)))) = $0 { return true }; return false }
+    await dialFails(store, userNode(id: 11).interfaceID)
     await store.send(.foregrounded)
     await store.receive { isConnect(userNode(id: 11).interfaceID, $0) }
     await store.skipReceivedActions(strict: false)

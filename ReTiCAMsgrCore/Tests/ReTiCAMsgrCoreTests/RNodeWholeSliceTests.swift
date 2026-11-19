@@ -94,6 +94,7 @@ private func tcpUpFirst(_ store: TestStoreOf<AppFeature>, _ tcp: MeshTCPHarness)
 
     await rnBringRadioOnline(store, radio, id: rnSlotIDA)
     await store.receive({ $0 == .node(.client(.announceDeliveryOnInterface(rnSlotIDA))) }, timeout: .seconds(20))
+    await passAnnounceDeferral(store)
     let ours = store.state.node.client.deliveryDestinationHash
     #expect(await rnWait { rnOurAnnounces(rnOnAir(radio, session: 0), ours) == 1 }, "no announce on the radio")
     await rnSettle(store)
@@ -119,12 +120,14 @@ private func tcpUpFirst(_ store: TestStoreOf<AppFeature>, _ tcp: MeshTCPHarness)
     meshtastic.yieldToLatest(.connected(myNodeNum: meshSlotOwnNode, modemPreset: 8))
     await store.receive({ isInterfaceConnected($0, meshSlotIDA) }, timeout: .seconds(20))
     await store.receive({ $0 == .node(.client(.announceDeliveryOnInterface(meshSlotIDA))) }, timeout: .seconds(20))
+    await passAnnounceDeferral(store)
     #expect(await rnWait { !meshtastic.reassembled(session: 0).isEmpty }, "nothing went out on Meshtastic")
     await rnSettle(store)
     let meshtasticPackets = meshtastic.reassembled(session: 0).count
 
     await mcBringRadioOnline(store, meshCore, id: mcSlotIDA)
     await store.receive({ $0 == .node(.client(.announceDeliveryOnInterface(mcSlotIDA))) }, timeout: .seconds(20))
+    await passAnnounceDeferral(store)
     #expect(await rnWait { !meshCore.sent.value.isEmpty }, "nothing went out on MeshCore")
     await rnSettle(store)
     let meshCoreFrames = meshCore.sent.value.count
@@ -132,6 +135,7 @@ private func tcpUpFirst(_ store: TestStoreOf<AppFeature>, _ tcp: MeshTCPHarness)
 
     await rnBringRadioOnline(store, radio, id: rnSlotIDA)
     await store.receive({ $0 == .node(.client(.announceDeliveryOnInterface(rnSlotIDA))) }, timeout: .seconds(20))
+    await passAnnounceDeferral(store)
     let ours = store.state.node.client.deliveryDestinationHash
     #expect(await rnWait { rnOurAnnounces(rnOnAir(radio, session: 0), ours) == 1 }, "no announce on the RNode")
     await rnSettle(store)
@@ -213,6 +217,7 @@ private func tcpUpFirst(_ store: TestStoreOf<AppFeature>, _ tcp: MeshTCPHarness)
                                 spreadingFactor: 8, codingRate: 6))
     await rnBringRadioOnline(store, radio, id: rnSlotIDA, starts: 2, report: newReport)
     await store.receive({ $0 == .node(.client(.announceDeliveryOnInterface(rnSlotIDA))) }, timeout: .seconds(20))
+    await passAnnounceDeferral(store)
     let sessionB = radio.sessions.value.count - 1
     let ours = store.state.node.client.deliveryDestinationHash
     #expect(await rnWait { rnOurAnnounces(rnOnAir(radio, session: sessionB), ours) == 1 },
