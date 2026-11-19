@@ -251,8 +251,9 @@ struct AppHubFaultScenarioTests {
     /// at 80 and 170 s and announces again at 95 and 185 s, and the hub hears none of it. (On a
     /// reference hub this needs a Transport that takes about four and a half minutes to become ready
     /// after its listener is up: an extreme.) The library keeps asking on that connection (5, 10, 20,
-    /// then every 30 minutes after an unanswered check) and, the hub having answered it before the
-    /// restart, announces again when a check goes unanswered.
+    /// then every 30 minutes after an unanswered check) and announces again when a later check goes
+    /// unanswered, until two such repairs in a row go unheard. The sibling
+    /// `…WhenTheHubRestartsBeforeAnsweringAnyCheck` restarts the hub before it has answered one.
     ///
     /// Alice and Bob use the Mac app, not registered for pushes and open throughout: no foreground
     /// redials, and the push hub would keep no standby for them. Five minutes after the restart
@@ -269,9 +270,7 @@ struct AppHubFaultScenarioTests {
                                                               periodicSync: (false, false))
             try await exchange(world, alice, bob)
             // The Macs have been open a while: the hub has answered each library's first check
-            // (75 s after the connect). The library announces again on a later silent check only to
-            // a hub that has answered it before, so a restart in the first 75 s after launch would
-            // leave them unknown until their ten-hour announce.
+            // (75 s after the connect).
             await world.advance(seconds: 240, step: 5)
             for phone in [alice, bob] {
                 #expect(probes(phone).map(\.phase) == [.waiting] && probes(phone).map(\.repairs) == [0],
@@ -317,6 +316,43 @@ struct AppHubFaultScenarioTests {
         }
     }
 
+    /// As above, but the hub restarts a minute after the Macs' exchange, before it has answered any
+    /// check of theirs (the first comes 75 s after a connect). Deaf for 200 s, it misses both early
+    /// repairs. The library still repairs at a later silent check, whether or not this hub ever
+    /// answered one: within ten minutes of the hub hearing again it knows both Macs, and messages
+    /// then flow.
+    @Test func afterTheHubRestartsDeafPastBothChecksMacsAreReachableAgainWhenTheHubRestartsBeforeAnsweringAnyCheck() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob, hub, _) = await twoPhones(alice: .unregisteredMac, bob: .unregisteredMac,
+                                                              periodicSync: (false, false))
+            try await exchange(world, alice, bob)
+            await world.advance(seconds: 60, step: 5)
+
+            let restartedAt = world.elapsed
+            await hub.restart()
+            hub.deaf(to: alice, forSeconds: 200)
+            hub.deaf(to: bob, forSeconds: 200)
+            await world.advance(seconds: 300, step: 5)
+            for phone in [alice, bob] {
+                #expect(!hub.knowsPath(to: phone), "the hub heard \(phone.name) after all")
+                #expect(probes(phone).map(\.repairs) == [2], "\(phone.name)'s checks: \(probes(phone))")
+                #expect(probes(phone).map(\.phase) == [.waiting], "\(phone.name)'s checks: \(probes(phone))")
+            }
+
+            let heardAgain = restartedAt + .seconds(200)
+            let known = await world.advance(upTo: 900, step: 5) { hub.knowsPath(to: alice) && hub.knowsPath(to: bob) }
+            #expect(known, "the hub never relearned the Macs")
+            #expect(world.elapsed - heardAgain <= .seconds(600), "relearned \(world.elapsed - heardAgain) after the hub heard again")
+            for phone in [alice, bob] {
+                #expect(probes(phone).map(\.repairs) == [3], "\(phone.name)'s checks: \(probes(phone))")
+            }
+
+            let sent = try await shortAndLong(from: [(alice, bob)], tag: "now", world)
+            try await expectAllDeliveredOnce(sent, within: 120, earlier: (2, 2), world, alice, bob)
+            await world.shutDown()
+        }
+    }
+
     // MARK: A standalone node behind a restarted hub
 
     /// The hub restarts and hears everyone's reconnect. The propagation node announced less than 30
@@ -337,9 +373,14 @@ struct AppHubFaultScenarioTests {
         await hub.restart()
         await world.advance(seconds: 30, step: 5)
         #expect(hub.knowsPath(to: alice) && hub.knowsPath(to: bob), "the new hub missed a reconnect announce")
-        let nodeKnown = await world.advance(upTo: 150, step: 5) { hub.knowsPath(toDestination: world.propagationNodeAddress) }
+        // The node is relearned at its FIRST check after the reconnect (about 95 s), not at once:
+        // the library's 30-minute connect gate (no reconnect announce within 30 minutes of the
+        // last one, the host's enable included) holds the reconnect announce back (ruling R54).
+        // Bound: within 120 s of the restart; the wait below may run past it, so the bound can fail
+        // (a relearn only at the second check, about 185 s, fails it).
+        let nodeKnown = await world.advance(upTo: 300, step: 5) { hub.knowsPath(toDestination: world.propagationNodeAddress) }
         #expect(nodeKnown, "the new hub never relearned the propagation node")
-        #expect(world.elapsed - restartedAt <= .seconds(180), "the node was relearned \(world.elapsed - restartedAt) after the restart")
+        #expect(world.elapsed - restartedAt <= .seconds(120), "the node was relearned \(world.elapsed - restartedAt) after the restart")
 
         await bob.quit()
         let text = TextSize.short.text(from: alice, to: bob, tag: "for later ")
@@ -404,8 +445,9 @@ struct AppHubFaultScenarioTests {
             await alice.openChat(with: bob)
             await bob.openChat(with: alice)
             // Through the library's check after the launch, finely, so that it ends with the hub's
-            // answer and no repair announce. A finished check is not started again by a later
-            // announce, so from here on only the app announces and large steps are safe.
+            // answer and no repair announce. The library then checks again every 30 minutes for as
+            // long as the connection lasts; the hour-long steps below are safe only because
+            // `AppWorld.advance` never steps across a pending check (it stops where one is due).
             await world.advance(seconds: 240, step: 5)
             for phone in [alice, bob] {
                 #expect(probes(phone).map(\.phase) == [.waiting] && probes(phone).map(\.repairs) == [0],
@@ -450,7 +492,11 @@ struct AppHubFaultScenarioTests {
     /// its hub (ruling R9, the app's default), and with ReTiCA fix/rows-4-8 its library sends one
     /// quiet announce every 90 minutes of connection: the hub refreshes Bob's path each time, so it
     /// never forgets him, and nothing is flooded to the rest of the network. Then Alice writes Bob a
-    /// short message: it is delivered, and Bob sees it once. Three more idle hours: the same.
+    /// short message: it is delivered, and Bob sees it once. Three more idle hours: Bob's app goes
+    /// on refreshing quietly (two more quiet announces) and floods nothing. (The cull cannot bite
+    /// then: the delivery routed a packet along Bob's path, and a used path is not forgotten. So
+    /// the second stretch pins the refresh and the absence of floods, not reachability through the
+    /// cull; only the first stretch, before anything is routed to Bob, does that.)
     ///
     /// Alice's periodic sync is off (she steps coarsely and it is not tested here); Bob's runs, and
     /// his coarse waits step finely across each of its ticks.
@@ -478,8 +524,14 @@ struct AppHubFaultScenarioTests {
             let atBob = try await bob.rows(withBody: "still there?")
             #expect(atBob.count == 1)
 
+            let secondBefore = world.announcesSent(by: bob)
             await world.advance(seconds: 3 * 3600, step: 600, crossingTicksSince: bobsTimer)
-            #expect(hub.knowsPath(to: bob), "the hub forgot Bob in the next three idle hours")
+            let secondAfter = world.announcesSent(by: bob)
+            // One quiet refresh per 90 minutes of connection: two in three hours.
+            #expect(secondAfter.quiet - secondBefore.quiet >= 2,
+                    "Bob's app sent \(secondAfter.quiet - secondBefore.quiet) quiet announces in the next three idle hours")
+            #expect(secondAfter.full == secondBefore.full,
+                    "Bob's app flooded \(secondAfter.full - secondBefore.full) full announces in the next three idle hours")
             #expect(try await bob.rows(withBody: "still there?") == atBob, "a later sync fetched it again")
             let sent = try await shortAndLong(from: [(alice, bob)], tag: "later", world)
             try await expectAllDeliveredOnce(sent, within: 120, earlier: (1, 1), world, alice, bob)

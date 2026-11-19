@@ -2,6 +2,7 @@ import Testing
 import Foundation
 import ComposableArchitecture
 import ReTiCA
+import ReTiCANode
 import ReTiCAPushCore
 @testable import ReTiCAMsgrCore
 
@@ -536,6 +537,10 @@ struct AppLifecycleScenarioTests {
             let hash = try await alice.send(text, to: bob)
             await world.settle()
             let start = world.elapsed
+            // The mechanism, read from the library: attempts spent on this message.
+            let key = LXMFRouter.DeliveryKey.delivery(try #require(Data(hexString: hash)))
+            let attempts = { alice.store.state.node.client.router.pendingDeliveries[key]?.attempts ?? 0 }
+            let attemptsBefore = attempts()
             var reconnects = 0
             for _ in 0..<6 {
                 hub.resetConnection(of: alice)
@@ -545,6 +550,11 @@ struct AppLifecycleScenarioTests {
             }
             #expect(reconnects == 6, "Alice's app came back \(reconnects) times")
             #expect(world.elapsed - start <= .seconds(40), "the flapping took \(world.elapsed - start)")
+            // No more than the clock alone would have spent: one per retry wait, plus one at most
+            // for a wait that ran out while held and is sent at a release.
+            let clockAlone = Int((world.elapsed - start).components.seconds) / LXMFDelivery.retryWaitSeconds
+            #expect(attempts() - attemptsBefore <= clockAlone + 1,
+                    "the flapping spent \(attempts() - attemptsBefore) attempts in \(world.elapsed - start); the clock alone \(clockAlone)")
             let afterFlapping = try await alice.status(of: hash)
             #expect(afterFlapping == MessageStatus.sending, "the flapping ended the message \(afterFlapping ?? "missing")")
 
@@ -1069,13 +1079,31 @@ struct AppLifecycleScenarioTests {
             // request to 10 s on (the sync and its close take an instant here).
             let last = try #require(opened.last)
             let window = last..<(last + .seconds(10))
-            // Announces are not the sync's: with ReTiCA fix/rows-4-8 the library's quiet refresh to
-            // the hub (every 90 minutes of connection) falls on the three-hour tick. Any announce in
-            // the window must be that quiet one, never a full (flooded) announce.
+            // The library's quiet refresh of Bob's own path (ReTiCA fix/rows-4-8: one quiet announce
+            // per 90 minutes of connection) falls on the three-hour tick; it is not the sync's. Only
+            // that is left out of the count: at most one per 90 minutes of window (so at most one
+            // here), quiet, of Bob's own delivery destination. Every other packet counts, any other
+            // announce included.
             let written = world.packetsWritten(by: bob).filter { window.contains($0.at) }
-            #expect(written.filter { $0.packet.packetType == .announce }.allSatisfy { $0.packet.context == .pathResponse },
+            let bobAddress = bob.address
+            let isRefresh = { (p: Packet) in
+                p.packetType == .announce && p.context == .pathResponse && p.destinationHash == bobAddress
+            }
+            let windowSeconds = Int((window.upperBound - window.lowerBound).components.seconds)
+            let allowed = max(1, windowSeconds / (90 * 60))
+            let refreshes = written.filter { isRefresh($0.packet) }.count
+            #expect(refreshes <= allowed, "\(refreshes) quiet refreshes in a \(windowSeconds) s window")
+            #expect(!written.contains { $0.packet.packetType == .announce && $0.packet.context != .pathResponse },
                     "a full announce in the sync's window")
-            let out = written.filter { $0.packet.packetType != .announce }
+            var dropped = 0
+            var out: [(packet: Packet, at: Duration)] = []
+            for entry in written {
+                if dropped < allowed, isRefresh(entry.packet) {
+                    dropped += 1
+                } else {
+                    out.append(entry)
+                }
+            }
             let back = world.packetsWritten(to: bob).filter { window.contains($0.at) }
             let describe = { (packets: [(packet: Packet, at: Duration)]) in
                 packets.map { "\($0.packet.packetType)/\($0.packet.context)" }.joined(separator: ", ")

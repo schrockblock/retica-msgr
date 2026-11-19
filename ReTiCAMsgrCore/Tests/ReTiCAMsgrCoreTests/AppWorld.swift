@@ -1024,33 +1024,70 @@ final class AppWorld {
     /// steps 1 s at a time. The library probes every 30 minutes for as long as a hub uplink is
     /// connected (fix/rows-4-8), and the hub's answer is carried only at the end of a step, so a
     /// step longer than the 15 s answer window taken across a probe would make the app repair (a
-    /// full announce) for nothing. `dueAt` is read by reflection, so this file also builds against
-    /// a library without it (there the probe ends after its first answer, and only `awaitingEcho`
-    /// shortens a step).
+    /// full announce) for nothing.
+    ///
+    /// `dueAt` is read by reflection, so this file also builds against library main, where it does
+    /// not exist (there a probe ends after its first answer, and only `awaitingEcho` shortens a
+    /// step). The reflection is not silent: a `.waiting` probe seen outside `safeStep`'s window
+    /// (where steps are capped anyway) whose `dueAt` is missing or not a `Date?` records an issue,
+    /// so a rename or a retype in the library cannot quietly turn the shortening off. On library
+    /// main no probe is `.waiting` outside that window.
+    ///
+    /// Not read: the propagation node host's own probes (`LXMFServiceNode.State.nodeProbes`). Today
+    /// they stay within about 170 s of a connect, inside `safeStep`'s window, unless a later-phase
+    /// repair is under way; if they come to run later on their own, add them here.
     private func probeAware(_ step: Int) -> Int {
         guard let due = secondsToNextProbe() else { return step }
         return min(step, due)
     }
 
-    /// Whole seconds (at least 1) until the earliest probe is due, 1 while one awaits its answer,
-    /// nil when none is pending.
+    /// Whole seconds (at least 1) until the earliest probe is due, 1 while one awaits its answer or
+    /// is past due, nil when none is pending.
     private func secondsToNextProbe() -> Int? {
         let clients: [LXMFNode.State] = phones.filter { $0.port.online }.compactMap { $0.running?.state.node.client }
             + correspondents.filter { $0.port.online }.map { $0.store.state }
         let probes = clients.flatMap { Array($0.announceProbes.values) }
         if probes.contains(where: { $0.phase == .awaitingEcho }) { return 1 }
         let current = now
-        let dues = probes.compactMap { $0.phase == .waiting ? AppWorld.dueAt(of: $0) : nil }
+        var dues: [Date] = []
+        for probe in probes where probe.phase == .waiting {
+            switch AppWorld.dueAt(of: probe) {
+            case let .some(.some(due)): dues.append(due)
+            case .some(.none): break   // no timer running
+            case .none:
+                if !insideProbeWindow, !reportedMissingDueAt {
+                    reportedMissingDueAt = true
+                    Issue.record("a waiting announce probe has no readable `dueAt` (renamed or retyped in ReTiCA?): AppWorld's probe-aware stepping is off, and coarse steps may cross probes")
+                }
+            }
+        }
+        // A probe at or just past its due time whose timer has not run yet: step 1 s, never across
+        // it. (One more than a window past due is not waiting on its timer; it is left out, so a
+        // stale `dueAt` cannot pin the world to 1 s steps.)
+        if dues.contains(where: { $0 <= current && current.timeIntervalSince($0) < 15 }) { return 1 }
         guard let due = dues.filter({ $0 > current }).min() else { return nil }
         return max(1, Int(due.timeIntervalSince(current).rounded(.up)))
     }
 
-    /// `AnnounceProbe.dueAt` where the library has it, nil where it does not.
-    private static func dueAt(of probe: LXMFNode.AnnounceProbe) -> Date? {
+    /// Recorded once per world (`secondsToNextProbe`).
+    private var reportedMissingDueAt = false
+
+    /// Whether some client's hub socket (or the hub's process) came up less than `probeWindow`
+    /// seconds ago: where `safeStep` caps steps.
+    private var insideProbeWindow: Bool {
+        let latest = ports.lazy.flatMap { $0.wiring.sockets.values }.compactMap { $0.connectedAt.value }.max()
+        guard let latest else { return false }
+        return clock.now < latest.advanced(by: .seconds(AppWorld.probeWindow))
+    }
+
+    /// `AnnounceProbe.dueAt` read by reflection: `.some(due)` (itself nil when no timer runs) where
+    /// the library has a `dueAt: Date?`, `.none` where it has none or it is another type.
+    private static func dueAt(of probe: LXMFNode.AnnounceProbe) -> Date?? {
         for child in Mirror(reflecting: probe).children where child.label == "dueAt" {
-            return child.value as? Date
+            guard type(of: child.value) == Optional<Date>.self else { return .none }
+            return .some(child.value as? Date)
         }
-        return nil
+        return .none
     }
 
     /// Let virtual time pass, `step` seconds at a time (capped inside the probe window, see
