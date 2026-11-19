@@ -25,6 +25,7 @@ import ReTiCATransport
     let tcpWritesBeforeRadio = tcp.sends.value.count
     await meshBringRadioOnline(store, radio, id: meshSlotIDA)
     await store.receive { $0 == .node(.client(.announceDeliveryOnInterface(meshSlotIDA))) }
+    await passAnnounceDeferral(store)
     #expect(await meshWaitUntil { !radio.reassembled(session: 0).isEmpty })
     let announce = radio.reassembled(session: 0).compactMap { Packet(raw: $0) }.first { $0.packetType == .announce }
     #expect(announce?.destinationHash == store.state.node.client.deliveryDestinationHash)
@@ -56,6 +57,7 @@ import ReTiCATransport
     radio.yieldToLatest(.connected(myNodeNum: meshSlotOwnNode, modemPreset: 6))
     await store.receive({ isInterfaceConnected($0, meshSlotIDB) }, timeout: .seconds(2))
     await store.receive { $0 == .node(.client(.announceDeliveryOnInterface(meshSlotIDB))) }
+    await passAnnounceDeferral(store)
     #expect(await meshWaitUntil { !radio.reassembled(session: sessionB).isEmpty }, "no announce on radio B")
     await store.skipReceivedActions(strict: false)
     #expect(store.state.node.client.endpoint.interfaces[meshSlotIDA] == nil)

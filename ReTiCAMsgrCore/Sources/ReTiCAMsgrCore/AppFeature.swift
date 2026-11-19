@@ -81,13 +81,16 @@ public struct AppFeature {
     public static let backgroundTimeMargin: TimeInterval = 5
     /// The early deadline when the time left is huge or infinite (as it reads in the foreground).
     public static let backgroundDeadlineCap: TimeInterval = 25
-    /// How often the app re-announces its delivery destination unprompted. The only other
-    /// announces are at launch, on `interfaceConnected` and on the Announce tap, so one that a
-    /// hub lost (rnsd discards every packet until its transport identity has loaded, which can
-    /// be a minute after it accepts the socket) stayed lost until the next launch: the hub had
-    /// no path to the app and every message for it fell back to propagation. Long-running
-    /// instances, the Mac app above all, never relaunch. Ten hours keeps well inside the week
-    /// a path lives and costs nothing on the network.
+    /// How often the app re-announces its delivery destination unprompted, always as a full
+    /// announce on every interface. The other announces are at launch and on `interfaceConnected`
+    /// (both governed by the library: at most one full announce per hub per
+    /// `LXMFNode.fullAnnounceMinInterval`, quiet ones in between where ruling R9 allows them), and
+    /// the Announce tap and a name change (full, at once). An announce a hub lost (rnsd discards
+    /// every packet until its transport identity has loaded, which can be a minute after it
+    /// accepts the socket) used to stay lost until the next launch: the hub had no path to the app
+    /// and every message for it fell back to propagation. Long-running instances, the Mac app
+    /// above all, never relaunch. Ten hours keeps well inside the week a path lives and costs
+    /// nothing on the network.
     public static let reannounceInterval: Duration = .seconds(10 * 60 * 60)
 
     /// The early deadline for `remaining` seconds of background time: the margin before it, at
@@ -311,6 +314,13 @@ public struct AppFeature {
         /// `peersChanged` upserts and never deletes stored peer rows.
         var peerReadFailed = false
         @Shared(.appStorage("displayName")) public var displayName: String = ""
+        /// The announce governor's memory, saved on every change and handed back at launch
+        /// (`AnnounceGovernorSettings`): JSON of `[String: SavedFullAnnounce]` by interface id.
+        @Shared(.appStorage("savedFullAnnounces")) public var savedFullAnnounces: Data = Data()
+        /// The push hub (its registration hex, lowercased) whose last `/register` response said it
+        /// binds a phone on a quiet announce (`binds_path_responses`); "" when the last response did
+        /// not. Read by `allowsQuietAnnounces(on:)` (ruling R9).
+        @Shared(.appStorage("pushHubBindsPathResponses")) public var pushHubBindsPathResponses: String = ""
         /// Unread incoming messages per conversation key (lowercased), for the chat list's row
         /// indicators. Written by `refreshBadge` alongside the icon badge, so every trigger that
         /// moves the badge moves these too. Keys with nothing unread are absent.
@@ -1076,6 +1086,30 @@ public struct AppFeature {
     public var body: some ReducerOf<Self> {
         BindingReducer()
         Scope(state: \.node, action: \.node) { LXMFServiceNode() }
+            // The announce governor's memory changes only here (a full announce transmitted, the
+            // launch's restore): saved at once, so the next launch can hand it back.
+            .onChange(of: { FullAnnounceMemory(at: $0.node.client.lastFullAnnounce,
+                                               content: $0.node.client.lastFullAnnounceContent) }) { _, memory in
+                Reduce { state, _ in
+                    let data = AnnounceGovernorSettings.encode(
+                        AnnounceGovernorSettings.saved(at: memory.at, content: memory.content))
+                    state.$savedFullAnnounces.withLock { $0 = data }
+                    return .none
+                }
+            }
+        // Before the push feature, so the guard reads the status as the feature's own does: what a
+        // registration response says about quiet announces (ruling R9) is kept for the hub it
+        // registered with.
+        Reduce { state, action in
+            guard case let .push(.registrationResponse(.success(data))) = action,
+                  state.push.enabled, state.push.status == .registering,
+                  case let .registered(hash, _) = RegistrationWire.decodeResponse(data),
+                  hash == state.push.destinationHash
+            else { return .none }
+            let hub = AnnounceGovernorSettings.bindsPathResponses(data) ? state.push.hubHex.lowercased() : ""
+            state.$pushHubBindsPathResponses.withLock { $0 = hub }
+            return .none
+        }
         Scope(state: \.push, action: \.push) { PushFeature() }
         // Before the arms below, which issue dials of their own: this one follows the dials that
         // reached a slot (its status is already the new one) to their outcomes.
@@ -1135,6 +1169,13 @@ public struct AppFeature {
                     // reaches Transport before `.endpoint(.start)` below, so before any interface can
                     // come up and `registerDelivery` (at `interfaceConnected`) announce.
                     enableRatchets,
+                    // The announce governor's memory, likewise before any interface is up: a
+                    // relaunch inside `LXMFNode.fullAnnounceMinInterval` of the last flood then
+                    // registers with a quiet announce where ruling R9 allows one (the consent is
+                    // given at `interfaceConnected`, before `registerDelivery`).
+                    state.savedFullAnnounces.isEmpty
+                        ? .none
+                        : .send(.node(.client(AnnounceGovernorSettings.rehydrateAction(state.savedFullAnnounces)))),
                     // Spec 2026-10-15 A5: the node must know the blocklist before it starts and
                     // before the push inbox drains. `reloadBlockedPeers` sends the node action itself.
                     .run { [database] send in
@@ -1647,12 +1688,18 @@ public struct AppFeature {
                 // default, off): it advertises no stamp cost of its own (`stampCost: nil` below), so a
                 // ticket from it would save a peer nothing. It only remembers tickets peers give it
                 // (`TicketRow`).
-                var effects: [Effect<Action>] = [
+                // Ruling R9's consent for quiet announces goes first: the announce below is governed
+                // (`LXMFNode.fullAnnounceMinInterval`) and reads it.
+                var effects: [Effect<Action>] = state.quietAnnounceConsentActions().map { .send(.node(.client($0))) }
+                effects += [
                     .send(.node(.client(.setDisplayName(launchName.isEmpty ? nil : launchName, stampCost: nil)))),
                     // Contract 4 (spec 2026-10-16): only the FIRST interface registers the delivery
                     // destination, which announces on whatever is up then. Every later interface-up
                     // re-announces on THAT interface only, so a radio coming up never re-broadcasts
                     // on every other interface and a TCP reconnect never puts an announce on the radio.
+                    // Both are governed by the library: a full announce (flooded by the hub) at most
+                    // once per interface per 30 minutes, and, where ruling R9 allows it, a quiet one
+                    // in between, which re-points the hub to this connection and goes no further.
                     alreadyRegistered
                         ? .send(.node(.client(.announceDeliveryOnInterface(interfaceID))))
                         : .send(.node(.client(.registerDelivery))),
@@ -1734,7 +1781,10 @@ public struct AppFeature {
                                                                   now: now)
                 guard !targets.isEmpty else { return .none }
                 state.lastRadioDownAnnounceAt = now
-                return .merge(targets.map { .send(.node(.client(.announceDeliveryOnInterface($0)))) })
+                // Governed, as on interface-up; the consent first (a push registration may have
+                // changed it since).
+                let consent: [Effect<Action>] = state.quietAnnounceConsentActions().map { .send(.node(.client($0))) }
+                return .merge(consent + targets.map { .send(.node(.client(.announceDeliveryOnInterface($0)))) })
 
             case let .node(.client(.endpoint(.ble(.delegate(.adapterUnavailable(cause)))))):
                 // A5: the BLE adapter is terminally unavailable. Map the cause to a user-facing alert.

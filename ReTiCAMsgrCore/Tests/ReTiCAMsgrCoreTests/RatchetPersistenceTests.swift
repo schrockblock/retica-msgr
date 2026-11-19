@@ -34,7 +34,8 @@ private enum Seen: Equatable {
 /// an earlier `receive` skipped).
 @MainActor
 private func ratchetStore(_ db: any DatabaseWriter, identity: Identity, ratchets: OwnRatchetStore,
-                          log: LockIsolated<[Seen]> = LockIsolated([])) -> TestStoreOf<AppFeature> {
+                          log: LockIsolated<[Seen]> = LockIsolated([]),
+                          now: Date = testNow) -> TestStoreOf<AppFeature> {
     var initial = AppFeature.State(identity: identity)
     initial.autoInterfaceAvailable = false   // hermetic: no AutoInterface slot
     let store = TestStore(initialState: initial) {
@@ -59,8 +60,8 @@ private func ratchetStore(_ db: any DatabaseWriter, identity: Identity, ratchets
     } withDependencies: {
         $0.badge = .ignored
         $0.defaultDatabase = db
-        $0.date = .constant(testNow)
-        $0.transportDate = .constant(testNow)
+        $0.date = .constant(now)
+        $0.transportDate = .constant(now)
         $0.uuid = .incrementing
         $0.continuousClock = TestClock()
         $0.ownRatchetStore = ratchets
@@ -129,9 +130,12 @@ private func settle(_ store: TestStoreOf<AppFeature>) async {
     #expect(keychain.item(at: location) == firstRing.reduce(Data(), +),
             "the rotation's ring must be in the Keychain")
 
-    // --- Session 2: relaunch, same Keychain ---
+    // --- Session 2: relaunch, same Keychain, 31 minutes later ---
+    // Past the announce governor's interval (`LXMFNode.fullAnnounceMinInterval`): inside it the
+    // relaunch's registration announce is quiet, and a quiet announce never rotates the ring.
     let log2 = LockIsolated<[Seen]>([])
-    let store2 = ratchetStore(db, identity: me, ratchets: ratchets, log: log2)
+    let store2 = ratchetStore(db, identity: me, ratchets: ratchets, log: log2,
+                              now: testNow.addingTimeInterval(31 * 60))
     await launchAndConnect(store2)
     let secondRing = await receiveRotation(store2)
     await settle(store2)
