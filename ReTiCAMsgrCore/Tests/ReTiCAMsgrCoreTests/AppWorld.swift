@@ -274,12 +274,16 @@ final class AppWorld {
     /// world's propagation node (through `\.defaultPropagationHex`, the production path); false, it
     /// has none. `ratchets`: the app keeps its own ratchet ring in its Keychain, as the iOS app does;
     /// false, the ring cannot be read and ratchets stay off for the run.
-    func phone(_ name: String, usesPropagationNode: Bool = true, ratchets: Bool = true) -> Phone {
+    /// `networkReported`: the app's path monitor has reported Wi-Fi; false, it has reported nothing
+    /// yet (`Phone.networkPath`).
+    func phone(_ name: String, usesPropagationNode: Bool = true, ratchets: Bool = true,
+               networkReported: Bool = true) -> Phone {
         precondition(hubs.isEmpty, "make every phone before the hub: the hub gets a connection per client")
         let port = makePort(name, sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost, clock: clock)])
         let phone = Phone(name: name, port: port, wiring: port.wiring,
                           propagationHex: usesPropagationNode ? propagationNodeAddress.hexString : nil,
                           ratchets: ratchets, world: self)
+        if networkReported { phone.networkPath.update(.wifi) }
         phones.append(phone)
         return phone
     }
@@ -635,8 +639,9 @@ final class Phone {
     let badgeValues = LockIsolated<[Int]>([])
     /// Background time iOS grants when the app asks, in seconds of world time; nil grants none.
     let backgroundTimeGranted = LockIsolated<Int?>(25)
-    /// The network the phone is on, as the app's path monitor (`\.networkPath`) reports it.
-    let network = LockIsolated<NetworkType>(.wifi)
+    /// The app's path monitor (`\.networkPath`): what it last reported, `unknown` before its first
+    /// report. A phone reports Wi-Fi when it is made unless `world.phone(networkReported: false)`.
+    let networkPath = NetworkPathTracker()
     /// Background tasks begun and ended, by id, in order.
     let backgroundTasksBegun = LockIsolated<[Int]>([])
     let backgroundTasksEnded = LockIsolated<[Int]>([])
@@ -716,7 +721,7 @@ final class Phone {
         let uuidDraws = uuidDraws
         let wiring = wiring
         let backgroundTask = backgroundTaskClient()
-        let network = network
+        let networkPath = networkPath
         // Fresh per process: `unreadCounts` is `@Shared(.inMemory)`.
         let processMemory = InMemoryStorage()
         let store = TestStore(initialState: Phone.initialState(identity: identity, pushStorage: pushStorage)) {
@@ -739,7 +744,7 @@ final class Phone {
             $0.localNotifications = .recording(into: notifications, removed: withdrawn)
             $0.badge = .recording(into: badgeValues)
             $0.backgroundTask = backgroundTask
-            $0.networkPath = NetworkPathClient(current: { network.value })
+            $0.networkPath = .tracking(networkPath)
             // The iOS app writes the sender directory the Notification Service Extension reads.
             $0.senderDirectoryWriter = SenderDirectoryWriter(isEnabled: true) { try $0.save($1) }
             $0.ownRatchetStore = ratchets ? .live(ops: keychain.ops) : .inert

@@ -148,7 +148,7 @@ struct AppDialScenarioTests {
             await alice.background()
             let closed = await world.advance(upTo: 30) { alice.hubStatus != .online }
             #expect(closed)
-            alice.network.setValue(.cellular)
+            alice.networkPath.update(.cellular)
             let foregroundAt = world.now
             await alice.foreground()
             let online = await world.advance(upTo: 10) { alice.hubStatus == .online }
@@ -216,12 +216,53 @@ struct AppDialScenarioTests {
         }
     }
 
+    /// iOS relaunches the app and it dials before its path monitor has reported anything (right
+    /// after `start` a monitor's own path reads unsatisfied, even on Wi-Fi). That dial is listed as
+    /// `net=unknown`, never `net=none`, which would claim there was no network; the next dial, after
+    /// the monitor reported Wi-Fi, lists Wi-Fi.
+    @Test func aDialBeforeThePathMonitorReportsIsListedAsUnknownNotNone() async throws {
+        try await withMainSerialExecutor {
+            let (world, _, alice) = await Self.world(networkReported: false)
+            await alice.launch()
+            alice.networkPath.update(.wifi)
+            await alice.background()
+            let closed = await world.advance(upTo: 30) { alice.hubStatus != .online }
+            #expect(closed)
+            await alice.foreground()
+            let online = await world.advance(upTo: 10) { alice.hubStatus == .online }
+            #expect(online)
+
+            let lines = alice.exportedDialLines
+            #expect(lines.count == 2, "\(lines)")
+            guard lines.count == 2 else { return }
+            #expect(lines[0].contains("reason=launch outcome=online("), "\(lines[0])")
+            #expect(lines[0].hasSuffix(" net=unknown"), "\(lines[0])")
+            #expect(lines[1].contains("reason=foreground outcome=online("), "\(lines[1])")
+            #expect(lines[1].hasSuffix(" net=wifi"), "\(lines[1])")
+            await world.shutDown()
+        }
+    }
+
+    /// The tracker behind the live path monitor: `unknown` until the monitor's first report, then
+    /// what it reported, `none` included.
+    @Test func thePathTrackerIsUnknownUntilTheFirstReport() {
+        let tracker = NetworkPathTracker()
+        let client = NetworkPathClient.tracking(tracker)
+        #expect(client.current() == .unknown)
+        tracker.update(.cellular)
+        #expect(client.current() == .cellular)
+        tracker.update(.noNetwork)
+        #expect(client.current() == .noNetwork)
+        #expect(NetworkType.unknown.rawValue == "unknown")
+        #expect(NetworkType.noNetwork.rawValue == "none")
+    }
+
     // MARK: Building
 
     /// One phone and the hub, the hub online, the app not launched.
-    private static func world() async -> (AppWorld, Hub, Phone) {
+    private static func world(networkReported: Bool = true) async -> (AppWorld, Hub, Phone) {
         let world = AppWorld()
-        let alice = world.phone("alice", usesPropagationNode: false)
+        let alice = world.phone("alice", usesPropagationNode: false, networkReported: networkReported)
         let hub = world.hub()
         await hub.start()
         return (world, hub, alice)

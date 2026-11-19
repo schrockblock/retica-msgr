@@ -12,6 +12,10 @@ public enum NetworkType: String, Codable, Equatable, Sendable {
     case wifi, cellular, wired, other
     /// No usable route at all.
     case noNetwork = "none"
+    /// The path monitor has not reported yet. Not `none`: right after `start` an `NWPathMonitor`'s
+    /// `currentPath` reads unsatisfied with no interfaces even on Wi-Fi (half a second later it is
+    /// satisfied), and the first dial after a relaunch is the row the history exists for.
+    case unknown
 
     /// `path` as one of the five: unsatisfied is `none`; otherwise the first of Wi-Fi, cellular,
     /// wired Ethernet the path uses, else `other` (a VPN alone, loopback, …).
@@ -40,26 +44,48 @@ public struct NetworkPathClient: Sendable {
     public init(current: @escaping @Sendable () -> NetworkType) {
         self.current = current
     }
+
+    /// What `tracker` was last told; `unknown` until it is told anything.
+    public static func tracking(_ tracker: NetworkPathTracker) -> NetworkPathClient {
+        NetworkPathClient(current: { tracker.current })
+    }
+
+    /// Starts the live path monitor now (the app calls this at start, before `.onLaunch`), so its
+    /// first report has the best chance of landing before the launch's dial is stamped. Never waits.
+    public static func startLiveMonitor() {
+        _ = LivePathMonitor.shared
+    }
 }
 
-/// One `NWPathMonitor`, started on first use, holding the latest path it reported.
+/// The latest network a path monitor reported. Before the first report it reads `unknown`: a
+/// monitor's own `currentPath` at that point is not a reading of the network.
+public final class NetworkPathTracker: Sendable {
+    private let latest = LockIsolated<NetworkType?>(nil)
+
+    public init() {}
+
+    /// The monitor reported `type`.
+    public func update(_ type: NetworkType) { latest.setValue(type) }
+
+    public var current: NetworkType { latest.value ?? .unknown }
+}
+
+/// One `NWPathMonitor`, started on first use (`NetworkPathClient.startLiveMonitor`), feeding a
+/// tracker.
 private final class LivePathMonitor: @unchecked Sendable {
     static let shared = LivePathMonitor()
     private let monitor = NWPathMonitor()
-    private let latest = LockIsolated<NetworkType?>(nil)
+    let tracker = NetworkPathTracker()
 
     private init() {
-        let latest = latest
-        monitor.pathUpdateHandler = { latest.setValue(NetworkType(path: $0)) }
+        let tracker = tracker
+        monitor.pathUpdateHandler = { tracker.update(NetworkType(path: $0)) }
         monitor.start(queue: DispatchQueue(label: "com.reticamsgr.network-path"))
     }
-
-    /// The last reported path; before the first report, the monitor's current path.
-    var current: NetworkType { latest.value ?? NetworkType(path: monitor.currentPath) }
 }
 
 extension NetworkPathClient: DependencyKey {
-    public static let liveValue = NetworkPathClient(current: { LivePathMonitor.shared.current })
+    public static let liveValue = NetworkPathClient(current: { LivePathMonitor.shared.tracker.current })
     public static let testValue = NetworkPathClient(current: { .other })
 }
 
