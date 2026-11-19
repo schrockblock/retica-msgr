@@ -351,6 +351,60 @@ struct AppDialScenarioTests {
         }
     }
 
+    // MARK: The end of a push wake
+
+    /// Bob's phone is locked; a push wakes the app, which redials the hub and takes in the
+    /// message. When the wake's hold runs out the phone is still locked, so the app closes the
+    /// connection again, and Alice's next message is pushed rather than written into a socket a
+    /// suspended app never reads.
+    @Test func aPushWakeEndingWhileLockedClosesTheHubConnectionSoTheNextMessageIsPushed() async throws {
+        try await withMainSerialExecutor {
+            let net = await Self.pushNet()
+            let (world, alice, bob) = (net.world, net.alice, net.bob)
+            await alice.openChat(with: bob)
+            await Self.lock(bob, in: world)
+
+            _ = try await alice.send("first", to: bob)
+            let pushed = await world.run(until: { !world.pushesWaiting(for: bob).isEmpty })
+            #expect(pushed, "nothing was pushed to the locked phone")
+            await bob.receiveWaitingPushes()
+            let arrived = try await world.advance(upTo: 60) {
+                try await bob.rows(with: alice).contains { $0.body == "first" }
+            }
+            #expect(arrived, "the wake did not take in the message")
+            let redialed = await world.advance(upTo: 20) { bob.hubSocketOpen }
+            #expect(redialed, "the wake did not redial the hub")
+
+            await bob.endWakeHold()
+            let closed = await world.advance(upTo: 30) { !bob.hubSocketOpen }
+            #expect(closed, "the hub connection stayed open after the wake")
+
+            _ = try await alice.send("second", to: bob)
+            let pushedAgain = await world.run(until: { !world.pushesWaiting(for: bob).isEmpty })
+            #expect(pushedAgain, "the second message was not pushed")
+            await world.shutDown()
+        }
+    }
+
+    /// A push wakes the app and the person opens it before the hold runs out: the end of the hold
+    /// leaves the connection open.
+    @Test func aPushWakeEndingAfterThePersonOpenedTheAppKeepsTheConnection() async throws {
+        try await withMainSerialExecutor {
+            let net = await Self.pushNet()
+            let (world, bob) = (net.world, net.bob)
+            await Self.lock(bob, in: world)
+            await bob.pushWake()
+            let redialed = await world.advance(upTo: 20) { bob.hubSocketOpen }
+            #expect(redialed, "the wake did not redial the hub")
+            await bob.foreground()
+
+            await bob.endWakeHold()
+            await world.advance(seconds: 30)
+            #expect(bob.hubSocketOpen, "the end of the hold closed the open app's connection")
+            await world.shutDown()
+        }
+    }
+
     // MARK: Building
 
     /// Alice and Bob launched on the hub with the propagation node beside it, Bob registered for

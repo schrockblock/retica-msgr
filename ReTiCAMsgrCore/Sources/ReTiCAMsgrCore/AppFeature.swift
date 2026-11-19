@@ -844,6 +844,11 @@ public struct AppFeature {
         /// A background push woke the process (AppDelegate). Re-dials like `foregrounded`, then
         /// drains the push inbox.
         case pushWake
+        /// The time a background push wake holds the process ran out (AppRuntime, iOS only). Still
+        /// in the background, the app closes its hub socket as `.backgrounded` does: the wake's
+        /// re-dial would otherwise leave a socket open in a suspended process, and the hub writes
+        /// into it instead of pushing. Nothing when the person opened the app meanwhile.
+        case pushWakeEnded
         /// A propagated push arrived while the app is in front (AppDelegate `willPresent`): the hub
         /// says mail is waiting at a propagation node. Syncs from the configured node (A1).
         case propagatedPush
@@ -1606,6 +1611,14 @@ public struct AppFeature {
 
             case .push:
                 return .none
+
+            case .pushWakeEnded:
+                // The wake's hold ran out. Opened meanwhile, the app keeps its connection; still in
+                // the background, it closes the socket the wake re-dialled exactly as leaving the
+                // screen does (sends in flight borrow background time first), or the push hub keeps
+                // writing into it once iOS suspends the process and pushes nothing.
+                guard !state.isForeground else { return .none }
+                fallthrough
 
             case .backgrounded:
                 // Amendment A5: a message arriving into the open thread from now on is not viewed.

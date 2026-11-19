@@ -152,10 +152,11 @@ debugging" for the recipes):
 - **Open:** a registration link in flight when the app backgrounds dies with the socket and the
   attempt reports a failure; it is retried only on the next launch or token change. Rare, but a
   retry on the next `.foregrounded` would close it.
-- **Open:** after a content-available background wake the re-dialled socket is left open when the
-  hold ends and iOS suspends the process again, reopening the no-push window. Closing it when the
-  hold ends and the app is still in the background would need an `applicationState` probe in
-  `AppRuntime.pushWake`.
+- **Fixed 2026-11-19:** after a content-available background wake the re-dialled socket was left
+  open when the hold ended and iOS suspended the process again, reopening the no-push window. On
+  iOS `AppRuntime.pushWake` now sends `.pushWakeEnded` when the last running hold ends, and the
+  reducer closes the hub sockets as `.backgrounded` does unless the app came to the foreground
+  meanwhile (`AppDialScenarioTests.aPushWakeEnding…`).
 - **Open (product):** link-based senders need a propagation node to reach a suspended ReTiCAMsgr.
   The app already syncs from its configured propagation node on every reconnect, including the
   one a push wake triggers, so the push from a failed link request can be the wake that fetches
