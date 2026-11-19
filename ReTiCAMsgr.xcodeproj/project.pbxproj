@@ -518,7 +518,7 @@
 				CODE_SIGN_ENTITLEMENTS = ReTiCAMsgr/ReTiCAMsgr.entitlements;
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = "ReTiCAMsgr/ReTiCAMsgr-macOS.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 12;
+				CURRENT_PROJECT_VERSION = 13;
 				DEVELOPMENT_TEAM = HK6WSAR793;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -560,7 +560,7 @@
 				CODE_SIGN_ENTITLEMENTS = ReTiCAMsgr/ReTiCAMsgr.entitlements;
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = "ReTiCAMsgr/ReTiCAMsgr-macOS.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 12;
+				CURRENT_PROJECT_VERSION = 13;
 				DEVELOPMENT_TEAM = HK6WSAR793;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -691,7 +691,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = ReTiCAMsgrNotificationService/ReTiCAMsgrNotificationService.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 12;
+				CURRENT_PROJECT_VERSION = 13;
 				DEVELOPMENT_TEAM = HK6WSAR793;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = ReTiCAMsgrNotificationService/Info.plist;
@@ -720,7 +720,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = ReTiCAMsgrNotificationService/ReTiCAMsgrNotificationService.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 12;
+				CURRENT_PROJECT_VERSION = 13;
 				DEVELOPMENT_TEAM = HK6WSAR793;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = ReTiCAMsgrNotificationService/Info.plist;
