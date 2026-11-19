@@ -85,6 +85,10 @@ import ReTiCAMsgrPushService
 // announce of the phone's delivery destination); `framesLost(from:)` lists what either lost.
 // The phone's app believes it sent them.
 //
+// A slow node (`NodeHost.holdAnswers(forSeconds:)`): the propagation node's answers to requests
+// (message list, download, purge) wait for a while, and what it writes after them waits behind
+// them; link set-up is not held, so a sync sends its list request and stays "request sent".
+//
 // What this does NOT model:
 //  - The push hub's path keeping. The real push hub (rns-push, /Users/ell/development/python/
 //    rns-push/rns_push/) gives every REGISTERED destination a "standby" interface as soon as
@@ -223,6 +227,9 @@ final class WorldPort {
     fileprivate var deafWindow: Range<TestClock<Duration>.Instant>?
     /// How many frames were lost to the deaf hub.
     fileprivate(set) var framesLostToDeafHub = 0
+    /// Until this instant of the world clock, a frame this store writes that holds a request's
+    /// answer (`PacketContext.response`) is not carried yet (`NodeHost.holdAnswers`).
+    fileprivate var answersHeldUntil: TestClock<Duration>.Instant?
 
     fileprivate init(name: String, isHub: Bool, wiring: Wiring) {
         self.name = name
@@ -489,6 +496,12 @@ final class AppWorld {
         phone.port.announceToLose = phone.address
     }
 
+    /// Whether `frame` holds the answer to a request on a link.
+    fileprivate static func holdsAnswer(_ frame: Data) -> Bool {
+        var deframer = HDLCDeframer()
+        return deframer.ingest(frame).contains { raw in Packet(raw: raw)?.context == .response }
+    }
+
     /// Whether `frame` holds an announce of `destination`.
     private static func holdsAnnounce(of destination: Data, _ frame: Data) -> Bool {
         var deframer = HDLCDeframer()
@@ -522,6 +535,11 @@ final class AppWorld {
                 let frames = socket.out.value
                 while sender.carried[socket.key, default: 0] < frames.count {
                     let (written, writtenAt) = frames[sender.carried[socket.key, default: 0]]
+                    // A held answer (`NodeHost.holdAnswers`) waits, and everything written after
+                    // it on this connection waits behind it, as on one TCP stream.
+                    if let until = sender.answersHeldUntil, clock.now < until, AppWorld.holdsAnswer(written) {
+                        break
+                    }
                     sender.carried[socket.key, default: 0] += 1
                     moved = true
                     guard sender.reachable, !socket.down.value else { continue }
@@ -1106,6 +1124,14 @@ final class NodeHost {
         }.count
     }
 
+    /// For the next `seconds` of world time the node is slow to answer: every answer to a request
+    /// it writes (a sync's message list, a download, a purge) waits, with whatever it writes after
+    /// it, and arrives once the time is up. Link set-up is not held, so a sync gets its link and
+    /// sends its list request, then stays "request sent".
+    func holdAnswers(forSeconds seconds: Int) {
+        port.answersHeldUntil = world.clock.now.advanced(by: .seconds(seconds))
+    }
+
     /// Every link the node holds that someone else opened to it, identified or not.
     var openResponderLinks: Int {
         store.state.client.endpoint.links.filter { $0.role == .responder && $0.status != .closed }.count
@@ -1495,11 +1521,15 @@ final class Phone {
     fileprivate(set) var pushRegistered = true
     /// "Propagated" pushes the hub has sent this phone, whether or not its app was running.
     private(set) var propagatedPushesReceived = 0
+    /// For each "propagated" push the running app got, in order: whether a sync was under way (as
+    /// the app last heard from the library) at the moment the push reached it.
+    private(set) var syncUnderWayAtPropagatedPush: [Bool] = []
 
     /// A "propagated" push reaches the phone (see the top of this file for what each case mirrors).
     fileprivate func receivePropagatedPush() async {
         propagatedPushesReceived += 1
         guard let store = running else { return }
+        syncUnderWayAtPropagatedPush.append(store.state.propagationSyncInProgress)
         if platform == .iOS, store.state.isForeground {
             await store.send(.push(.drainInbox))
             await store.send(.propagatedPush)

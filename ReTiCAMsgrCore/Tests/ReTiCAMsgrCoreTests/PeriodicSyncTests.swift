@@ -493,9 +493,11 @@ func aWakeDuringASyncStillAsks(tcpUp: Bool) async throws {
 }
 
 /// Any other kind (BLE, a radio, Auto, an accepted connection) syncs on its connect only when no
-/// sync completed in the last `connectSyncWindow` and none is under way. A radio-only user's first
-/// connect syncs. The clock here is `\.date`, fixed: `settled` stamps "now".
-/// Mutation: drop the window → the connect right after a completed sync logs a sync.
+/// sync completed in the last `connectSyncWindow`. A sync under way does not hold it back (ReTiCA
+/// remembers it). A radio-only user's first connect syncs. The clock is the injected `\.date`:
+/// `settled` stamps "now". The connect's profile is `.ble` for every kind; the rule keys on the ID.
+/// Mutations: drop the window → the connect right after a completed sync logs a sync; hold back
+/// while busy → the last connect logs nothing.
 @MainActor @Test(arguments: [radioID, bleID, InterfaceID("tcpserver:9"), InterfaceID("auto:en0/fe80::1")])
 func anotherKindsConnectSyncsOncePerWindow(link: InterfaceID) async throws {
     let clock = TestClock()
@@ -522,7 +524,51 @@ func anotherKindsConnectSyncsOncePerWindow(link: InterfaceID) async throws {
     log.setValue([])
     now.withValue { $0.addTimeInterval(AppFeature.connectSyncWindow * 2) }
     await connect(store, link, .ble)
-    #expect(log.value.isEmpty, "\(link.rawValue) synced during a sync under way")
+    #expect(log.value == ["sync"], "\(link.rawValue)'s connect during a sync under way was dropped")
     await disconnect(store, link)
+    await store.finish()
+}
+
+/// A radio-only user switches propagation node while the radio is down, then the radio comes up
+/// within the window of the OLD node's last sync: it syncs (the new node has never been asked),
+/// and Settings no longer shows the old node's time. Clearing the node forgets it too.
+/// Mutation: keep the latch across a node change → the radio's connect logs nothing.
+@MainActor @Test func aNodeChangeForgetsTheLastSync() async throws {
+    let clock = TestClock()
+    let log = LockIsolated<[String]>([])
+    let now = LockIsolated(Date(timeIntervalSince1970: 1_700_000_000))
+    let store = try makeStore(clock: clock, log: log, date: now) { $0.$nodes.withLock { $0 = [] } }
+    await connect(store, radioID, .ble)
+    await store.send(.node(.client(.delegate(.propagationTransferStateChanged(.complete, lastResult: 1)))))
+    #expect(store.state.lastSyncCompletedAt != nil)
+    await disconnect(store, radioID)
+
+    now.withValue { $0.addTimeInterval(10) }
+    await store.send(.setPropagationNode(String(repeating: "d", count: 32)))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.lastSyncCompletedAt == nil)
+    #expect(store.state.lastMailSync == nil)
+    #expect(PropagationSyncText.describe(.idle, lastResult: nil, lastSyncAt: store.state.lastSyncCompletedAt,
+                                         lastMail: store.state.lastMailSync) == nil,
+            "Settings still shows the old node's last sync")
+    // The switch's own request gave up (the radio is down): reported as such.
+    await store.send(.node(.client(.delegate(.propagationTransferStateChanged(.linkFailed, lastResult: nil)))))
+    log.setValue([])
+    now.withValue { $0.addTimeInterval(10) }
+    await connect(store, radioID, .ble)
+    #expect(log.value == ["sync"], "the radio's connect did not sync the new node")
+    await disconnect(store, radioID)
+
+    // The same node again: the latch stays.
+    await store.send(.node(.client(.delegate(.propagationTransferStateChanged(.complete, lastResult: 0)))))
+    let latched = store.state.lastSyncCompletedAt
+    #expect(latched != nil)
+    await store.send(.setPropagationNode(String(repeating: "d", count: 32)))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.lastSyncCompletedAt == latched)
+    // Cleared: forgotten.
+    await store.send(.setPropagationNode(""))
+    await store.skipReceivedActions(strict: false)
+    #expect(store.state.lastSyncCompletedAt == nil)
     await store.finish()
 }

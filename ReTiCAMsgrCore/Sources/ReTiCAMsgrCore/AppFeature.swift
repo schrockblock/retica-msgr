@@ -304,12 +304,13 @@ public struct AppFeature {
         /// Whether `interfaceID` coming up syncs from the node (a node configured is checked by the
         /// caller). A TCP client always: that is the reconnect to the hub, after which stored mail
         /// matters most. Anything else (a radio, a BLE or Auto peer, an accepted connection) only
-        /// when no sync is under way and none completed in the last `connectSyncWindow`, so a peer
-        /// that comes and goes does not cost a link handshake each time, while a radio-only user
-        /// still syncs when the radio first comes up.
+        /// when no sync completed in the last `connectSyncWindow`, so a peer that comes and goes
+        /// does not cost a link handshake each time, while a radio-only user still syncs when the
+        /// radio first comes up. A sync under way does not hold it back: ReTiCA remembers the
+        /// request (or folds it into the running sync's list request), and if that sync fails it
+        /// runs it again on a new link, which may be the one that just came up.
         func interfaceConnectSyncs(_ interfaceID: InterfaceID, now: Date) -> Bool {
             if interfaceID.rawValue.hasPrefix("tcp:") { return true }
-            guard !propagationSyncInProgress else { return false }
             guard let last = lastSyncCompletedAt else { return true }
             return now.timeIntervalSince(last) >= AppFeature.connectSyncWindow
         }
@@ -1456,8 +1457,10 @@ public struct AppFeature {
                 // A push may say mail is waiting at the node (a "propagated" push), and the Mac app
                 // and an iOS app with its socket still up get nothing else from it: a connected
                 // interface is not redialed, so no `interfaceConnected` follows. Sync then, as a
-                // foreground does (`syncsOnWake`; an active iPhone gets `.propagatedPush` for the
-                // same push just before this, and the busy check keeps it to one sync).
+                // foreground does (`syncsOnWake`), even during a sync. An active iPhone gets
+                // `.propagatedPush` for the same push just before this, so it asks twice per push;
+                // ReTiCA folds the second into the first sync's list request when it has not gone out
+                // yet, else makes one follow-up sync on the same link.
                 let sync = state.syncsOnWake ? propagationSyncEffect(state) : .none
                 return .merge(redialDownNodes(&state, restartListener: false), .send(.push(.drainInbox)), sync)
 
@@ -3105,12 +3108,14 @@ public struct AppFeature {
                 let before = state.effectivePropagationNodeHex
                 state.$propagationNodeHex.withLock { $0 = hex }
                 // While the default is in effect the stored hex is kept for later but not applied.
+                forgetLastSyncIfNodeChanged(&state, from: before)
                 let periodicSync = periodicSyncEffect(&state)
                 return .merge(propagationChangeEffects(state, from: before), periodicSync)
 
             case let .setUsePropagationDefault(on):
                 let before = state.effectivePropagationNodeHex
                 state.$usePropagationDefault.withLock { $0 = on }
+                forgetLastSyncIfNodeChanged(&state, from: before)
                 let periodicSync = periodicSyncEffect(&state)
                 return .merge(propagationChangeEffects(state, from: before), periodicSync)
 
@@ -3897,6 +3902,17 @@ public struct AppFeature {
                 try await reloadThread(database, openPeer, send)
             }
         })
+    }
+
+    /// The latched last sync and last mail belong to the node that served them: when the effective
+    /// node changes (or is cleared), forget both, so Settings does not show the old node's times
+    /// and the connect rule's window (`interfaceConnectSyncs`) does not hold back a connect that
+    /// would reach the NEW node for the first time. (The identity, and so the profile, is fixed for
+    /// the life of the store.)
+    private func forgetLastSyncIfNodeChanged(_ state: inout State, from before: String) {
+        guard state.effectivePropagationNodeHex != before else { return }
+        state.lastSyncCompletedAt = nil
+        state.lastMailSync = nil
     }
 
     /// Starts the periodic sync timer when it is wanted and not running, stops it when it runs

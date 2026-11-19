@@ -712,14 +712,18 @@ struct AppLifecycleScenarioTests {
 
     /// Alice sends Bob a short and a long message during a detected outage (as in
     /// `aSendDuringAnOutageTheAppDetectsIsHeldAndDeliveredAfterTheRedial`), so both are stored on the
-    /// node seconds apart, and the hub pushes Bob twice. The second push arrives while the sync the
-    /// first one started may still run; the app must still ask (ReTiCA runs the remembered request
-    /// when that sync ends). Bob has BOTH within 60 s of the second being stored, each once. His
-    /// periodic sync is off, so no tick can be what fetched the second.
+    /// node one right after the other when her connection comes back (in this harness, in the same
+    /// instant), and the hub pushes Bob twice. The second push arrives while the sync the first
+    /// started is still running (asserted: `syncUnderWayAtPropagatedPush`); the app must still ask
+    /// (ReTiCA runs the remembered request when that sync ends). Bob has BOTH within 60 s of the
+    /// second being stored, each once. His periodic sync is off, so no tick can be what fetched it.
     ///
-    /// Before the fix the wake dropped a request made during a sync, and the second message waited
-    /// for the next tick (901 s in the reviewer's run). Bob's store is backgrounded in the third
-    /// case; its timers run, but his periodic sync is off.
+    /// The Mac and the backgrounded iPhone get only `.pushWake` per push: they fail if the wake holds
+    /// back during a sync. The foreground iPhone is the control: it also gets `.propagatedPush`,
+    /// which never held back, so it passes either way; it detects request doubling instead (two
+    /// requests per push must make no more than two syncs). Before the fix the second message
+    /// waited for the next tick (901 s in the reviewer's run). Bob's store is backgrounded in the
+    /// third case; its timers run, but his periodic sync is off.
     @Test(arguments: TwoPushRecipient.allCases)
     func twoMessagesStoredSecondsApartBothArriveOnThePushes(recipient: TwoPushRecipient) async throws {
         try await withMainSerialExecutor {
@@ -735,6 +739,7 @@ struct AppLifecycleScenarioTests {
             await bob.launch()
             await alice.openChat(with: bob)
             if recipient == .backgroundedIPhone { await bob.background() }
+            let start = world.elapsed
             alice.loseSocket()
             let short = TextSize.short.text(from: alice, to: bob, tag: "first ")
             let long = TextSize.long.text(from: alice, to: bob, tag: "second ")
@@ -755,6 +760,21 @@ struct AppLifecycleScenarioTests {
             let arrived = try await world.advance(upTo: 60, step: 1) { try await bob.rows(with: alice).count == 2 }
             #expect(arrived, "Bob did not have both within 60 s of the second being stored")
             #expect(bob.propagatedPushesReceived == 2)
+            // The key clause: the second push met the first push's sync still running, so its wake
+            // is the request a busy guard would drop. (Sampled in every case; it is what makes the
+            // Mac and backgrounded cases discriminate the app's wake path.)
+            #expect(bob.syncUnderWayAtPropagatedPush.count == 2)
+            #expect(bob.syncUnderWayAtPropagatedPush.last == true, "the second push did not meet a running sync")
+            if recipient == .foregroundIPhone {
+                // Control for two requests per push (`.propagatedPush` then `.pushWake`): four
+                // requests make TWO syncs, each of list + get + purge, so 6 requests on Bob's links.
+                // Against ReTiCA 3407ef0: the first push's wake folds into the first sync's list
+                // request; the second push lands after it went out, so both of its requests make
+                // one follow-up. A library that answered each request with its own sync would
+                // write more.
+                let requests = world.packetsWritten(by: bob).filter { $0.at >= start && $0.packet.context == .request }
+                #expect(requests.count <= 6, "Bob wrote \(requests.count) requests for two pushes")
+            }
             let atBob = try await bob.rows(with: alice)
             #expect(atBob.map(\.body).sorted() == [short, long].sorted())
             #expect(atBob.allSatisfy { $0.arrivalMethod == ArrivalMethod.propagated })
@@ -906,40 +926,40 @@ struct AppLifecycleScenarioTests {
         }
     }
 
-    /// The tick's busy guard, end to end. Bob is online; 3 s before a tick his signal goes (socket
-    /// still open, nothing carried) and he taps Sync: its link request is lost, so the sync is
-    /// still opening its link when the tick fires. The tick asks nothing (a tick, unlike a push,
-    /// says nothing new arrived). Once his signal is back the tapped sync gets its link and ends
-    /// complete, with ONE message-list request. Without the guard ReTiCA would remember the tick's
-    /// request and ask for the list a second time on the same link.
+    /// The tick's busy guard, end to end. 2 s before a tick Bob taps Sync while the node is slow to
+    /// answer (`holdAnswers`): his sync gets its link and SENDS its list request, then waits for the
+    /// answer, so the tick fires after the list request went out and while the sync still runs.
+    /// The tick asks nothing (a tick, unlike a push, says nothing new arrived). When the answer
+    /// comes the sync ends complete with ONE list request in all, and its link closes. Without the
+    /// guard ReTiCA (3407ef0 or later) would remember the tick's request, made after the list
+    /// request, and ask for the list a second time on the same link.
     ///
     /// No store is backgrounded.
     @Test func theTimerDoesNotStartASecondSyncWhileOneIsUnderWay() async throws {
         try await withMainSerialExecutor {
-            let (world, bob, _, _) = await onePhone(platform: .mac)
+            let (world, bob, node, _) = await onePhone(platform: .mac)
             let connectedAt = try #require(bob.lastHubConnect)
             let interval = AppLifecycleScenarioTests.interval
             let tick = connectedAt + .seconds(interval)
-            await world.advance(seconds: Int((tick - world.elapsed).components.seconds) - 3, step: 1)
+            await world.advance(seconds: Int((tick - world.elapsed).components.seconds) - 2, step: 1)
             #expect(bob.openPropagationLinks == 0, "the launch sync's link is still open")
-            bob.loseSocket()
+            let tapped = world.elapsed
+            node.holdAnswers(forSeconds: 5)
             await bob.store.send(.syncTapped)
             await world.settle()
-            let lostAt = world.elapsed
-            #expect(bob.store.state.propagationSyncInProgress)
-            #expect(world.propagationLinkRequests(from: bob).filter { $0 >= lostAt }.count == 1)
-            // Across the tick, the sync still under way.
-            await world.advance(seconds: 4, step: 1)
+            #expect(bob.store.state.propagationSyncState == .requestSent, "the list request did not go out")
+            #expect(requestsWritten(by: bob, in: world, since: tapped) == 1)
+            // Across the tick, the sync still waiting for its answer.
+            await world.advance(seconds: 3, step: 1)
             #expect(world.elapsed > tick)
             #expect(bob.store.state.propagationSyncInProgress, "the tapped sync ended before the tick")
-            #expect(requestsWritten(by: bob, in: world, since: lostAt) == 0)
+            #expect(requestsWritten(by: bob, in: world, since: tapped) == 1, "the tick asked for the list mid-sync")
 
-            bob.restoreSocket()
-            let done = await world.advance(upTo: 60, step: 1) { bob.store.state.propagationSyncState == .complete }
-            #expect(done, "the tapped sync did not complete once the signal was back")
+            let done = await world.advance(upTo: 30, step: 1) { bob.store.state.propagationSyncState == .complete }
+            #expect(done, "the tapped sync did not complete once the answer came")
             await world.advance(seconds: 15, step: 1)
-            #expect(requestsWritten(by: bob, in: world, since: lostAt) == 1,
-                    "list requests: \(requestsWritten(by: bob, in: world, since: lostAt)) (the tick's was remembered and run)")
+            #expect(requestsWritten(by: bob, in: world, since: tapped) == 1,
+                    "list requests: \(requestsWritten(by: bob, in: world, since: tapped)) (the tick's was remembered and run)")
             #expect(bob.openPropagationLinks == 0, "the sync's link did not close")
             await world.shutDown()
         }
@@ -1003,8 +1023,11 @@ struct AppLifecycleScenarioTests {
                 packets.map { "\($0.packet.packetType)/\($0.packet.context)" }.joined(separator: ", ")
             }
             print("one empty sync: the Mac wrote \(out.count) [\(describe(out))]; the hub wrote it \(back.count) [\(describe(back))]")
-            #expect(out.count == 5)
-            #expect(back.count == 2)
+            // Upper bounds, not a pin of the handshake's shape: the leaks that matter are asserted on
+            // their own (no keepalive here, one list request and one link request per tick, no link
+            // open 5 s before or after any tick). Measured against ReTiCA 3407ef0: exactly 5 and 2.
+            #expect(out.count <= 5)
+            #expect(back.count <= 2)
             #expect(!(out + back).contains { $0.packet.context == .keepalive })
             await world.shutDown()
         }
