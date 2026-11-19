@@ -285,6 +285,11 @@ final class AppRuntime {
     ///
     /// M2: `hold` defaults to `environment.wakeHold`; a notification TAP passes `.zero` — the user
     /// is already looking at the app by the time the tap handler runs, so nothing needs holding.
+    ///
+    /// When the last hold still running ends, iOS sends `.pushWakeEnded`: the reducer closes the
+    /// hub socket the wake opened unless the person opened the app meanwhile. A wake that arrives
+    /// during another's hold extends it rather than being cut short by the first one's end. Not on
+    /// the Mac, which is never suspended and keeps its sockets open.
     func pushWake(hold: Duration? = nil) async -> Bool {
         let hadStore = store != nil
         build()
@@ -294,10 +299,20 @@ final class AppRuntime {
         }
         let wait = hold ?? environment.wakeHold
         if wait > .zero {
+            wakeHolds += 1
             try? await Task.sleep(for: wait)
+            wakeHolds -= 1
+            #if os(iOS)
+            if wakeHolds == 0 {
+                store.send(.pushWakeEnded)
+            }
+            #endif
         }
         return true
     }
+
+    /// Push wakes whose hold is still running (`pushWake`).
+    @ObservationIgnored private var wakeHolds = 0
 
     func pushDeviceToken(_ token: Data) {
         store?.send(.pushDeviceToken(token))

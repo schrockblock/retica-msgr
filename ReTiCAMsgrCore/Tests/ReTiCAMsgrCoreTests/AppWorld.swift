@@ -1123,6 +1123,13 @@ final class Phone {
         await world.settle()
     }
 
+    /// The wake's hold ran out (`.pushWakeEnded`, as `AppRuntime.pushWake` sends it on iOS once
+    /// its 20 s are up and no other wake is holding).
+    func endWakeHold() async {
+        await store.send(.pushWakeEnded)
+        await world.settle()
+    }
+
     /// Entries in the push inbox (written by the extension, removed by the app once Transport took
     /// or refused the packet). 0 when the inbox folder does not exist yet.
     var inboxCount: Int { (try? pushStorage.inbox.count()) ?? 0 }
