@@ -235,6 +235,11 @@ public struct AppFeature {
         /// Whether ReTiCA's outbound retries are held (amendment A3): set when the background time
         /// ran out, released on foreground or the next `interfaceConnected`. Session-only.
         public var outboundHeld = false
+        /// Destinations whose path or identity was learned (`pathLearned`) since the learned table
+        /// was last written: what the 30 s debounce is waiting to save. A message from one of them
+        /// saves the table at once (`saveLearnedNow`), so the sender's identity reaches the database
+        /// with their message. Emptied by every write of the table. Session-only.
+        var learnedUnsaved: Set<Data> = []
         /// The propagation sync state as the library last reported it. Only the library sets it: a
         /// sync request, a connect or a foreground leaves it as it is until the next report. Not persisted.
         public var propagationSyncState: LXMFRouter.PropagationTransferState = .idle
@@ -827,6 +832,10 @@ public struct AppFeature {
         /// iOS, where the background means suspension and so re-dials or closes the sockets; a Mac
         /// app keeps running and must not close them, but still needs "nobody is looking".
         case activityChanged(isActive: Bool)
+        /// The Mac app is quitting (`applicationShouldTerminate`). It never goes to the background,
+        /// so this saves what `.backgrounded` would (the learned and known destinations, the own
+        /// ratchet ring, the drafts) before the process ends; the sockets close with the process.
+        case terminating
         /// iOS answered the background-time request `.backgrounded` made for sends in flight: the
         /// task's id, or nil when none was granted. Internal.
         case backgroundTaskBegan(Int?)
@@ -1244,6 +1253,17 @@ public struct AppFeature {
             reduceDialHistory(&state, action)
             return .none
         }
+        // A message whose sender's identity is still waiting for the learned-table debounce saves
+        // the table now: the message is in the database, so a quit, crash or kill in the next 30 s
+        // must not lose the identity its signature and a reply need. At most one write per
+        // destination learned, as a write empties `learnedUnsaved`; identities learned from
+        // announces alone still wait for the debounce. Every message counts (a reaction, a group
+        // invitation), as each is stored or applied below.
+        Reduce { state, action in
+            guard case let .node(.client(.delegate(.messageReceived(message, _, _)))) = action,
+                  state.learnedUnsaved.contains(message.sourceHash) else { return .none }
+            return saveLearnedNow(&state)
+        }
         Reduce { state, action in
             switch action {
             case .onLaunch:
@@ -1630,9 +1650,8 @@ public struct AppFeature {
                 // before the process is suspended; the debounce timer cannot run while suspended,
                 // so without this flush up to ~30 s of path learning is lost on every background
                 // cycle. Cancel the pending debounce so it doesn't fire redundantly on resume.
-                let learnedToFlush = state.node.client.endpoint.learned
                 // The known-destination table (link costs) rides the same flush.
-                let knownToFlush = state.node.client.endpoint.knownDestinations
+                let saveLearned = saveLearnedNow(&state)
                 // Close the hub socket NOW, while the process still runs. A suspended app's socket
                 // stays open from the hub's side (the kernel keeps answering keepalives and ACKing
                 // writes), so the push hub keeps writing packets into a socket nobody reads and
@@ -1675,14 +1694,10 @@ public struct AppFeature {
                 let periodicSync = periodicSyncEffect(&state)
                 return .merge(
                     periodicSync,
-                    .cancel(id: CancelID.learnedDebounce),
+                    saveLearned,
                     closeOrFinishSending,
                     // iOS only: AutoInterface has no background mode (spec 2026-11-10 §8.5).
                     autoInterfaceBackgroundStop(state),
-                    .run { [database] _ in
-                        try await writeLearnedDestinations(learnedToFlush, to: database)
-                        try await writeKnownDestinations(knownToFlush, to: database)
-                    },
                     // File storage writes a second after the last edit; write the drafts now, in
                     // case the process is suspended and killed before that second passes.
                     .run { [drafts = state.$drafts] _ in try await drafts.save() }
@@ -1696,6 +1711,16 @@ public struct AppFeature {
                 let wasForeground = state.isForeground
                 state.isForeground = isActive
                 return isActive && !wasForeground ? viewOpenThreadEffect(state) : .none
+
+            case .terminating:
+                // The Mac app is quitting: what `.backgrounded` saves, without its iOS-only parts
+                // (background time, closing the hub sockets, AutoInterface, the periodic sync). The
+                // app target waits for these writes before letting the process end.
+                saveOwnRatchetRing(state)
+                return .merge(
+                    saveLearnedNow(&state),
+                    .run { [drafts = state.$drafts] _ in try await drafts.save() }
+                )
 
             case let .backgroundTaskBegan(id):
                 // A grant replacing one still held gives the old one back. Only its `end`: the
@@ -1759,6 +1784,7 @@ public struct AppFeature {
                 // destination (e.g. a changed link cost) WITHOUT winning the path is saved at the
                 // next flush or at backgrounding, not 30 s later.
                 let knownToWrite = state.node.client.endpoint.knownDestinations
+                state.learnedUnsaved = []
                 return .run { [database] _ in
                     try await writeLearnedDestinations(learnedToWrite, to: database)
                     try await writeKnownDestinations(knownToWrite, to: database)
@@ -2642,6 +2668,8 @@ public struct AppFeature {
                     peerToStore = nil
                 }
                 state.reachablePeers.insert(h.hexString)
+                // Waiting for the debounce below; a message from them saves it sooner.
+                state.learnedUnsaved.insert(h)
                 // Spec §3 "Deferred copies": this member may have group copies waiting for a path.
                 // Merged with the re-check of this sender's unverified rows (spec 2026-10-28): the
                 // announce that taught us the path also gave us the identity to check them against.
@@ -5482,6 +5510,24 @@ extension AppFeature {
             return .none
         }
         return .send(.node(.client(.endpoint(.setTunnelIdentity(identity)))))
+    }
+
+    /// Writes the learned- and known-destination tables now, instead of when the 30 s debounce
+    /// fires, and cancels that debounce (this write covers what it would). Used where the app may end
+    /// before the debounce can run (`.backgrounded`, `.terminating`) and when a message arrives from
+    /// a sender still in `learnedUnsaved`. The cancel is built here, only when a save is wanted:
+    /// constructing `.cancel(id:)` cancels.
+    func saveLearnedNow(_ state: inout State) -> Effect<Action> {
+        let learned = state.node.client.endpoint.learned
+        let known = state.node.client.endpoint.knownDestinations
+        state.learnedUnsaved = []
+        return .merge(
+            .cancel(id: CancelID.learnedDebounce),
+            .run { [database] _ in
+                try await writeLearnedDestinations(learned, to: database)
+                try await writeKnownDestinations(known, to: database)
+            }
+        )
     }
 
     /// Writes Transport's current ring for the delivery destination to the Keychain, if there is

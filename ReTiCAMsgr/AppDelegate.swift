@@ -137,6 +137,17 @@ extension AppDelegate: NSApplicationDelegate {
         false
     }
 
+    /// A quit: the Mac app never goes to the background, so what an iPhone saves there (the
+    /// destinations learned in the last 30 s, the drafts, the ratchet ring) is saved now, and the
+    /// quit goes ahead once it is written (`AppRuntime.terminating` bounds the wait).
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        Task { @MainActor in
+            await runtime.terminating()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     // MARK: Token
 
     func application(_ application: NSApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {

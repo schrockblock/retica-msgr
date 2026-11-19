@@ -750,10 +750,7 @@ struct AppMessagingScenarioTests {
             // What the relaunch will start from.
             let saved = try await carol.savedIdentity(of: alice)
             switch ending {
-            case .diedWithoutBackgrounding:
-                withKnownIssue("a sender's identity learned less than 30 s before the app dies without backgrounding is never saved (the learned-destination flush waits on a 30 s debounce or a backgrounding)") {
-                    #expect(saved)
-                }
+            case .diedWithoutBackgrounding: #expect(saved)
             case .backgroundedThenKilled: #expect(saved, "backgrounding did not save Alice's identity")
             }
 
@@ -774,9 +771,8 @@ struct AppMessagingScenarioTests {
             #expect(atCarol.count == 1)
             #expect(atCarol.first?.arrivalMethod == ArrivalMethod.propagated)
             #expect(atCarol.first?.validated == true)
-            // `.diedWithoutBackgrounding`: Alice's identity was never saved (checked above), so the
-            // post arrived unverified; it joins the group once her identity is learned again and
-            // its signature checks.
+            // Alice's identity was saved before the app ended (checked above), so the post checks
+            // at once and goes into the group.
             #expect(atCarol.first?.groupHex == groupHex)
 
             await world.advance(seconds: 90, step: 10)

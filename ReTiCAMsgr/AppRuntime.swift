@@ -269,6 +269,20 @@ final class AppRuntime {
         store?.send(.backgrounded)
     }
 
+    /// The Mac app is quitting: save what `.backgrounded` would (it never goes to the background),
+    /// and return once those writes are done or after `limit`, whichever comes first, so a stuck
+    /// write cannot stop the quit.
+    func terminating(limit: Duration = .seconds(2)) async {
+        guard let store else { return }
+        let task = store.send(.terminating)
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await task.finish() }
+            group.addTask { try? await Task.sleep(for: limit) }
+            await group.next()
+            group.cancelAll()
+        }
+    }
+
     /// The Mac app went inactive or came back without being suspended: only "is anyone looking"
     /// changes, the sockets stay open (see `AppFeature.Action.activityChanged`).
     func activityChanged(isActive: Bool) {
