@@ -72,17 +72,28 @@ public enum GroupPostFiling {
     ///   re-timed to the filing time, so it sorts as the newest and counts unread. The sender's own
     ///   time stays in `senderTimestamp`; the arrival time is not kept.
     ///
+    /// The open, watched thread overrides all of that, as on the arrival path: when `watchedGroup`
+    /// (the group thread on screen, app frontmost, when the filing effect was built) is this
+    /// group, the person sees the post land, so it is read, the mark advanced to it.
+    ///
     /// Reactions keyed on its old hash move to the post id; one already keyed on the post id (it
     /// came in the group) wins.
+    ///
+    /// A post id already in the group: from the SAME sender, this row is a redundant copy
+    /// (`.duplicate`, the caller deletes it). From ANOTHER sender, this row is not filed and not
+    /// deleted: it stays the verified one-to-one message it is. A post id is unique within a group
+    /// (`messages_groupPost`) and reactions and replies key on it, so two senders cannot share
+    /// one; a member who claims another's post id first cannot make the genuine copy disappear.
     static func file(_ row: Message, groupHex: String, postHex: String, now: Date,
-                     _ db: GRDB.Database) throws -> Outcome {
+                     watchedGroup: String? = nil, _ db: GRDB.Database) throws -> Outcome {
         let senderHex = row.peerHex
         if try BlockedPeer.fetch(peerHex: senderHex.lowercased(), db) != nil { return .notFiled(waits: true) }
         guard let group = try ChatGroup.fetch(groupHex, db) else { return .notFiled(waits: true) }
         guard group.isOpen else { return .notFiled(waits: false) }
         guard try GroupMember.contains(groupHex, senderHex, db) else { return .notFiled(waits: true) }
-        let duplicate = try Message.where { $0.groupHex.eq(groupHex) && $0.groupPostId.eq(postHex) }.fetchOne(db)
-        if duplicate != nil { return .duplicate }
+        if let duplicate = try Message.where({ $0.groupHex.eq(groupHex) && $0.groupPostId.eq(postHex) }).fetchOne(db) {
+            return duplicate.peerHex == senderHex ? .duplicate : .notFiled(waits: false)
+        }
 
         let id = row.id
         let readInOneToOne = try #sql("""
@@ -109,6 +120,12 @@ public enum GroupPostFiling {
             try db.execute(sql: "UPDATE OR IGNORE reactions SET messageHash = ? WHERE messageHash = ?",
                            arguments: [postHex, oldHash])
             try db.execute(sql: "DELETE FROM reactions WHERE messageHash = ?", arguments: [oldHash])
+        }
+        if watchedGroup?.lowercased() == groupHex.lowercased() {
+            // On screen: read, as an arrival into the watched thread is (`markRead(uptoMessage:)`,
+            // which only ever advances the mark).
+            try ConversationRead.markRead(groupHex, uptoMessage: id, db)
+            return .filed
         }
         // The queries below look at the counted incoming posts of this group (as `UnreadCount`
         // counts them), other than this one.
@@ -230,6 +247,7 @@ public enum GroupPostFiling {
     /// whose group is closed stops waiting and stays one-to-one. Returns the filed message ids and
     /// the redundant rows (duplicates) for the caller to delete.
     static func fileWaiting(groupHex: String? = nil, senderHex: String? = nil, now: Date,
+                            watchedGroup: String? = nil,
                             _ db: GRDB.Database) throws -> (filed: [UUID], redundant: [(id: UUID, hash: String)]) {
         try prune(now: now, db)
         let waiting: [PendingGroupPost]
@@ -253,7 +271,8 @@ public enum GroupPostFiling {
                 try PendingGroupPost.where { $0.messageId.eq(id) }.delete().execute(db)
                 continue
             }
-            switch try file(message, groupHex: pending.groupHex, postHex: pending.postHex, now: now, db) {
+            switch try file(message, groupHex: pending.groupHex, postHex: pending.postHex, now: now,
+                            watchedGroup: watchedGroup, db) {
             case .filed:
                 filed.append(id)
                 try PendingGroupPost.where { $0.messageId.eq(id) }.delete().execute(db)

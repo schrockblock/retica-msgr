@@ -74,7 +74,7 @@ public enum UnverifiedRecheck {
     /// address to the name a group line shows (nil: the short-hex fallback).
     public static func run(_ database: any DatabaseWriter, attachmentStore: AttachmentStore,
                            sourceHex: String, identity: Identity,
-                           deliveryHash: Data?, now: Date = Date(),
+                           deliveryHash: Data?, now: Date = Date(), watchedGroup: String? = nil,
                            names: @escaping @Sendable (String) -> String? = { _ in nil })
         async throws -> (verified: Int, removed: [UUID], groups: GroupChanges) {
         guard let deliveryHash else { return (0, [], GroupChanges()) }
@@ -120,7 +120,8 @@ public enum UnverifiedRecheck {
                     .execute(db)
                 try UnverifiedPacket.where { $0.messageId.in(promoted) }.delete().execute(db)
                 (groups, superseded) = try applyGroupFields(verifiedRows, senderHex: sourceHex, me: me,
-                                                            now: now, names: names, db)
+                                                            now: now, watchedGroup: watchedGroup,
+                                                            names: names, db)
             }
             let discarded = forged + superseded
             let attachments = try MessagePurge.deleteRows(ids: discarded.map(\.id), hashes: discarded.map(\.hash), db)
@@ -163,7 +164,7 @@ public enum UnverifiedRecheck {
     ///   bumped roster it fans out (A7) settles everyone.
     /// Returns the changes and the rows to remove.
     static func applyGroupFields(_ verified: [(row: Message, message: LXMessage)], senderHex: String, me: String,
-                                 now: Date, names: (String) -> String?,
+                                 now: Date, watchedGroup: String? = nil, names: (String) -> String?,
                                  _ db: GRDB.Database) throws -> (GroupChanges, [(id: UUID, hash: String)]) {
         var changes = GroupChanges()
         var superseded: [(id: UUID, hash: String)] = []
@@ -178,7 +179,8 @@ public enum UnverifiedRecheck {
             switch GroupWire.decode(message.fields) {
             case let .post(gid, pid)?:
                 let groupHex = gid.hexString, postHex = pid.hexString
-                switch try GroupPostFiling.file(row, groupHex: groupHex, postHex: postHex, now: now, db) {
+                switch try GroupPostFiling.file(row, groupHex: groupHex, postHex: postHex, now: now,
+                                                watchedGroup: watchedGroup, db) {
                 case .filed:
                     break
                 case .duplicate:
@@ -230,7 +232,8 @@ public enum UnverifiedRecheck {
         // ends, never an intermediate one (rev 1 listing Bob, then rev 2 removing him, must not
         // file a post Bob sent after his removal).
         for groupHex in rosterApplied.sorted() {
-            let waited = try GroupPostFiling.fileWaiting(groupHex: groupHex, now: now, db)
+            let waited = try GroupPostFiling.fileWaiting(groupHex: groupHex, now: now,
+                                                         watchedGroup: watchedGroup, db)
             superseded += waited.redundant
         }
         return (changes, superseded)

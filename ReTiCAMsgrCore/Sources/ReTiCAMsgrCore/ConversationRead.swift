@@ -16,10 +16,19 @@ public struct ConversationRead: Equatable, Sendable {
         self.readAt = readAt
     }
 
-    /// Monotonic upsert: `readAt` only moves forward. Arrival effects run concurrently and can land
-    /// out of order (a photo whose file is written first, a slow arrival after the thread was marked
-    /// at a later `now`), and an older mark must not make newer, already-seen messages unread.
-    /// `delete` is the only reset.
+    /// Monotonic upsert: this call only moves `readAt` forward. Arrival effects run concurrently and
+    /// can land out of order (a photo whose file is written first, a slow arrival after the thread
+    /// was marked at a later `now`), and an older mark must not make newer, already-seen messages
+    /// unread.
+    ///
+    /// Two writes move it back: `delete`, and `GroupPostFiling.file`, which sets a group's mark to
+    /// just before an unread post it files behind the mark, so that post stays unread. A mark this
+    /// call writes later still only moves forward from there, and that leaves one race open: a
+    /// mark issued while the group was on screen, whose write lands AFTER the person left the
+    /// group and a filing moved the mark back, marks the filed post read though it was never
+    /// shown. It needs the open-group action and its write (milliseconds apart) to straddle both
+    /// the person leaving the group and the filing. Closing it would mean marking up to the rows
+    /// the thread actually showed, not up to a time.
     ///
     /// `readAt` and `messages.timestamp` are compared as text, so both must come from one encoder.
     /// The date is bound through StructuredQueries, as message rows are: GRDB's own date formatter

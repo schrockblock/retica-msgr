@@ -1095,6 +1095,131 @@ private func waiting(_ db: any DatabaseWriter) async throws -> [PendingGroupPost
     #expect(try await pendingCount(db) == 0)
 }
 
+// MARK: - Round 3: the watched group, eviction from the cache, post ids of other senders
+
+/// The group's thread is on screen (app frontmost) when the roster that admits Bob arrives: his
+/// waiting post lands in front of the person, so it is read, as an arrival into the watched
+/// thread is; the read mark (already past the post) is not moved back.
+@Test func aPostFiledIntoTheWatchedGroupByAnArrivingRosterIsRead() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), cy = Identity(), bob = Identity()
+    let early = makeGroupRecheckStore(db, identity: me, clock: TestClock())
+    await receiveVerified(early, post(from: bob, to: me, text: "bob here"))
+    try await db.write { try ConversationRead.markRead(dinnerHex, at: groupRecheckT0.addingTimeInterval(5), $0) }
+    let watching = makeGroupRecheckStore(db, identity: me, clock: TestClock(),
+                                         now: groupRecheckT0.addingTimeInterval(10)) { s in
+        s.openPeerHex = dinnerHex
+        s.openConversationKind = .group
+        s.chatVisible = true
+        s.isForeground = true
+    }
+    await receiveVerified(watching, roster(from: cy, to: me, members: [address(cy), address(bob), address(me)], revision: 1))
+    #expect(try await row(db, body: "bob here")?.groupHex == dinnerHex)
+    #expect(try await db.read { try UnreadCount.perConversation($0) }[dinnerHex] == nil, "filed unread into the open group")
+    let mark = try await db.read { try ConversationRead.where { $0.key.eq(dinnerHex) }.fetchOne($0) }?.readAt
+    #expect(mark == groupRecheckT0.addingTimeInterval(5), "the mark moved")
+}
+
+/// I made the group and have it open; I add Bob, and his waiting post files into the thread I am
+/// looking at: read.
+@Test func aPostFiledByMyOwnAddIntoTheWatchedGroupIsRead() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), cy = Identity(), bob = Identity()
+    let myHex = address(me), bobHex = address(bob)
+    try await seedGroup(db, creatorHex: myHex, members: [myHex, address(cy)])
+    let store = makeGroupRecheckStore(db, identity: me, clock: TestClock())
+    await receiveVerified(store, post(from: bob, to: me, text: "bob here"))
+    await store.send(.openGroupConversation(dinnerHex))
+    await settle(store)
+    // Opening the group marks it read at "now"; put the mark back before Bob's post, so the
+    // read can only come from the watched-thread rule.
+    try await db.write { try ConversationRead.delete(dinnerHex, $0) }
+    #expect(store.state.watchedThread == dinnerHex)
+    await store.send(.addGroupMembers([bobHex]))
+    await settle(store)
+    #expect(try await row(db, body: "bob here")?.groupHex == dinnerHex)
+    #expect(try await db.read { try UnreadCount.perConversation($0) }[dinnerHex] == nil)
+}
+
+/// My own roster change deletes a redundant waiting copy that has an attachment: its file goes
+/// and its image leaves the thumbnail cache, as on the roster and unblock paths.
+@Test func myOwnRosterChangeEvictsTheThumbnailsOfARemovedCopy() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), cy = Identity(), bob = Identity()
+    let myHex = address(me), bobHex = address(bob)
+    try await seedGroup(db, creatorHex: myHex, members: [myHex, address(cy)])
+    // Bob's post is already in the group (he was a member then) ...
+    let filed = Message(id: UUID(), peerHex: bobHex, isOutgoing: false, body: "bob here",
+                        timestamp: groupRecheckT0.addingTimeInterval(-50), status: MessageStatus.received,
+                        validated: true, messageHash: postId1.hexString, groupHex: dinnerHex, groupPostId: postId1.hexString)
+    // ... and a second copy of it, with an attachment, waits since he was removed.
+    let copy = Message(id: UUID(), peerHex: bobHex, isOutgoing: false, body: "bob here (copy)",
+                       timestamp: groupRecheckT0.addingTimeInterval(-40), status: MessageStatus.received,
+                       validated: true, messageHash: String(repeating: "c3", count: 32))
+    let attachment = Attachment(id: UUID(), messageId: copy.id, kind: AttachmentKind.file, name: "a.txt",
+                                format: "txt", size: 1, width: nil, height: nil, path: "")
+    try await db.write { db in
+        try Message.insert { filed }.execute(db)
+        try Message.insert { copy }.execute(db)
+        try Attachment.insert { attachment }.execute(db)
+        try GroupPostFiling.wait(copy, groupHex: dinnerHex, postHex: postId1.hexString, now: groupRecheckT0, db)
+    }
+    let evicted = LockIsolated<[UUID]>([])
+    let store = makeGroupRecheckStore(db, identity: me, clock: TestClock())
+    store.dependencies.attachmentCacheEvictor = AttachmentCacheEvictor { ids in evicted.withValue { $0.append(contentsOf: ids) } }
+    await store.send(.openGroupConversation(dinnerHex))
+    await settle(store)
+    await store.send(.addGroupMembers([bobHex]))
+    await settle(store)
+    #expect(try await row(db, body: "bob here (copy)") == nil, "the redundant copy stayed")
+    #expect(evicted.value == [attachment.id])
+}
+
+/// Mallory, a listed member, posts first under the id of Bob's post. Bob's genuine post, arriving
+/// later, is not filed (the id is taken) and is NOT dropped: it is stored, the one-to-one message
+/// it is, and the person sees it.
+@Test func aPostIdTakenByAnotherMemberDoesNotDropTheGenuinePostOnArrival() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), bob = Identity(), mallory = Identity()
+    let bobHex = address(bob), malloryHex = address(mallory)
+    try await seedGroup(db, creatorHex: bobHex, members: [bobHex, malloryHex, address(me)])
+    let store = makeGroupRecheckStore(db, identity: me, clock: TestClock())
+    await receiveVerified(store, post(from: mallory, to: me, text: "pre-empted", at: 1699999990))
+    await receiveVerified(store, post(from: bob, to: me, text: "bob here", at: 1699999991))
+    #expect(try await row(db, body: "pre-empted")?.groupHex == dinnerHex)
+    let genuine = try #require(try await row(db, body: "bob here"), "the genuine post was dropped")
+    #expect(genuine.groupHex == nil)
+    #expect(genuine.validated)
+}
+
+/// The same with the genuine post waiting: once the roster files Mallory's copy first, Bob's
+/// waiting copy is not deleted; it stays one-to-one and stops waiting.
+@Test func aPostIdTakenByAnotherMemberDoesNotDeleteTheGenuineWaitingCopy() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), cy = Identity(), bob = Identity(), mallory = Identity()
+    let store = makeGroupRecheckStore(db, identity: me, clock: TestClock())
+    await receiveVerified(store, post(from: mallory, to: me, text: "pre-empted", at: 1699999990))
+    await receiveVerified(store, post(from: bob, to: me, text: "bob here", at: 1699999991))
+    await receiveVerified(store, roster(from: cy, to: me,
+                                        members: [address(cy), address(bob), address(mallory), address(me)], revision: 1))
+    #expect(try await row(db, body: "pre-empted")?.groupHex == dinnerHex)
+    let genuine = try #require(try await row(db, body: "bob here"), "the genuine copy was deleted")
+    #expect(genuine.groupHex == nil)
+    #expect(try await pendingCount(db) == 0)
+}
+
+/// A same-sender duplicate is still dropped on arrival: one row.
+@Test func aSameSenderDuplicatePostIdIsStillDroppedOnArrival() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let me = Identity(), bob = Identity()
+    let bobHex = address(bob)
+    try await seedGroup(db, creatorHex: bobHex, members: [bobHex, address(me)])
+    let store = makeGroupRecheckStore(db, identity: me, clock: TestClock())
+    await receiveVerified(store, post(from: bob, to: me, text: "bob here", at: 1699999990))
+    await receiveVerified(store, post(from: bob, to: me, text: "bob here (copy)", at: 1699999991))
+    #expect(try await allRows(db).map(\.body) == ["bob here"])
+}
+
 // MARK: - Migration
 
 /// `createPendingGroupPosts` is additive: messages stored before it stay, the table starts empty,

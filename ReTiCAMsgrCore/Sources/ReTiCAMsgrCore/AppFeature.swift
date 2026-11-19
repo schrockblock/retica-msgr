@@ -613,6 +613,10 @@ public struct AppFeature {
 
         public var enabledNodes: [NodeEntry] { nodes.filter(\.enabled) }
 
+        /// The thread the person is looking at right now (chat on screen, app frontmost): what an
+        /// arrival marks read at once. A post filed into it is read the same way.
+        public var watchedThread: String? { isForeground && chatVisible ? openPeerHex : nil }
+
         /// The push status line for Settings: while a registration waits for the push node's socket
         /// (`pendingPushRegistration`), say so instead of an open-ended "Registering…" (backlog item 6).
         public var pushStatusText: String {
@@ -2790,8 +2794,8 @@ public struct AppFeature {
                         var stored = row
                         // A post goes into its group only from a current member of a known open
                         // group (spec §1 receive rules); anything else stays a one-to-one message
-                        // with the field ignored. A duplicate post id records its hash and stores
-                        // nothing. A group post never carries a timer (amendment A9).
+                        // with the field ignored. A duplicate post id from the same sender records
+                        // its hash and stores nothing. A group post never carries a timer (A9).
                         var isGroupPost = false
                         // A verified post for a group not known yet, or whose roster does not list
                         // the sender yet, waits for that roster (`PendingGroupPost`); meanwhile it
@@ -2812,12 +2816,18 @@ public struct AppFeature {
                                 }
                                 waitsFor = (gidHex, pidHex)
                             }
-                            if let group = known, group.isOpen, listed {
-                                let duplicate = try Message.where { $0.groupHex.eq(gidHex) && $0.groupPostId.eq(pidHex) }.fetchOne(db)
-                                if duplicate != nil {
-                                    try recordSeenHash(seenHashHex, at: seenNow, db)
-                                    return (nil, nil)
-                                }
+                            let duplicate = try Message.where { $0.groupHex.eq(gidHex) && $0.groupPostId.eq(pidHex) }.fetchOne(db)
+                            if let group = known, group.isOpen, listed, let duplicate, duplicate.peerHex == incomingPeer {
+                                // A second copy, from the same sender, of a post already there.
+                                try recordSeenHash(seenHashHex, at: seenNow, db)
+                                return (nil, nil)
+                            }
+                            // A post id another sender's row already holds in the group is not
+                            // filed (a post id is unique within a group, and reactions and
+                            // replies key on it) and not dropped: this copy stays the one-to-one
+                            // message it is, so a member who claimed the id first cannot make it
+                            // disappear.
+                            if let group = known, group.isOpen, listed, duplicate == nil {
                                 stored.groupHex = gidHex
                                 stored.groupPostId = pidHex
                                 stored.messageHash = pidHex   // amendment A2
@@ -3382,9 +3392,10 @@ public struct AppFeature {
             case let ._unblocked(hex):
                 let now = date.now
                 let openPeer = state.openPeerHex
+                let watched = state.watchedThread
                 let retryWaiting: Effect<Action> = .run { [database, attachmentStore, attachmentCacheEvictor] send in
                     let (changed, removed) = try await database.write { db -> (Bool, [Attachment]) in
-                        let result = try GroupPostFiling.fileWaiting(senderHex: hex, now: now, db)
+                        let result = try GroupPostFiling.fileWaiting(senderHex: hex, now: now, watchedGroup: watched, db)
                         let removed = try MessagePurge.deleteRows(ids: result.redundant.map(\.id),
                                                                   hashes: result.redundant.map(\.hash), db)
                         return (!result.filed.isEmpty || !result.redundant.isEmpty, removed)
@@ -3723,6 +3734,7 @@ public struct AppFeature {
         let names: @Sendable (String) -> String? = { hex in nameSnapshot.value.peerDisplayName(hex) }
         let signalsDirectory = senderDirectoryWriter.isEnabled
         let now = date.now
+        let watched = state.watchedThread
         return .run { [database, attachmentStore, attachmentCacheEvictor] send in
             let pending = Set(try await UnverifiedRecheck.pendingPeers(database))
             var changed = false
@@ -3734,7 +3746,8 @@ public struct AppFeature {
                 // then only costs its reads.
                 let result = try await UnverifiedRecheck.run(database, attachmentStore: attachmentStore,
                                                             sourceHex: check.hex, identity: check.identity,
-                                                            deliveryHash: deliveryHash, now: now, names: names)
+                                                            deliveryHash: deliveryHash, now: now,
+                                                            watchedGroup: watched, names: names)
                 changed = true
                 removed += result.removed
                 groups.rostersChanged.formUnion(result.groups.rostersChanged)
@@ -4179,6 +4192,7 @@ public struct AppFeature {
         // too: a message with no expiry of its own takes the local timer, stamped at once when
         // the thread is open and visible, exactly as the ordinary receive path does.
         let viewedNow: Date? = (incomingPeer == openPeer && state.isForeground && state.chatVisible) ? now : nil
+        let watched = state.watchedThread
         let attachmentStore = self.attachmentStore
         let attachmentCacheEvictor = self.attachmentCacheEvictor
         let signalsDirectory = senderDirectoryWriter.isEnabled
@@ -4212,7 +4226,8 @@ public struct AppFeature {
                         from: incomingPeer, names: names, validated: validated, now: now, db)
                     if case let .applied(groupHex, _) = outcome {
                         // Posts that arrived before this roster admitted their senders.
-                        let result = try GroupPostFiling.fileWaiting(groupHex: groupHex, now: now, db)
+                        let result = try GroupPostFiling.fileWaiting(groupHex: groupHex, now: now,
+                                                                     watchedGroup: watched, db)
                         let removed = try MessagePurge.deleteRows(ids: result.redundant.map(\.id),
                                                                   hashes: result.redundant.map(\.hash), db)
                         waited = (!result.filed.isEmpty || !result.redundant.isEmpty, removed)
@@ -4292,6 +4307,8 @@ public struct AppFeature {
         let avatarStore = self.avatarStore
         let signalsDirectory = senderDirectoryWriter.isEnabled
         let attachmentStore = self.attachmentStore
+        let attachmentCacheEvictor = self.attachmentCacheEvictor
+        let watched = state.watchedThread
         state.pendingHandOvers += 1
         let write: Effect<Action> = .run { [database] send in
             try await handingOver(send) {
@@ -4305,12 +4322,14 @@ public struct AppFeature {
                     try GroupDelivery.refreshDerivedStatus(messageId: row.id, db)
                     // My own roster change may admit senders whose posts wait for this group
                     // (I add Bob after his post arrived), exactly as an applied wire roster does.
-                    let waited = try GroupPostFiling.fileWaiting(groupHex: groupHex, now: now, db)
+                    let waited = try GroupPostFiling.fileWaiting(groupHex: groupHex, now: now,
+                                                                 watchedGroup: watched, db)
                     let removed = try MessagePurge.deleteRows(ids: waited.redundant.map(\.id),
                                                               hashes: waited.redundant.map(\.hash), db)
                     return (!waited.filed.isEmpty || !waited.redundant.isEmpty, removed)
                 }
                 MessagePurge.deleteFiles(of: removed, attachmentStore: attachmentStore)
+                if !removed.isEmpty { await attachmentCacheEvictor.evict(removed.map(\.id)) }
                 // A filed post moves out of its sender's chat and may count in the group's unread.
                 if moved { try await refreshBadge(database) }
                 // Right after the commit, so a failed dispatch below can't lose it.
