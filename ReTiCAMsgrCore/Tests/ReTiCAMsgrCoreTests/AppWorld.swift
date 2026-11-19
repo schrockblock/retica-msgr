@@ -1018,13 +1018,48 @@ final class AppWorld {
         return AppWorld.probeSafeStep
     }
 
+    /// `step`, shortened so that it never crosses a pending announce probe of a running app or a
+    /// correspondent, as ReTiCA's `MessagingWorld.advance` does: it ends where the earliest probe
+    /// is due (`LXMFNode.AnnounceProbe.dueAt`), and while any probe awaits its answer the world
+    /// steps 1 s at a time. The library probes every 30 minutes for as long as a hub uplink is
+    /// connected (fix/rows-4-8), and the hub's answer is carried only at the end of a step, so a
+    /// step longer than the 15 s answer window taken across a probe would make the app repair (a
+    /// full announce) for nothing. `dueAt` is read by reflection, so this file also builds against
+    /// a library without it (there the probe ends after its first answer, and only `awaitingEcho`
+    /// shortens a step).
+    private func probeAware(_ step: Int) -> Int {
+        guard let due = secondsToNextProbe() else { return step }
+        return min(step, due)
+    }
+
+    /// Whole seconds (at least 1) until the earliest probe is due, 1 while one awaits its answer,
+    /// nil when none is pending.
+    private func secondsToNextProbe() -> Int? {
+        let clients: [LXMFNode.State] = phones.filter { $0.port.online }.compactMap { $0.running?.state.node.client }
+            + correspondents.filter { $0.port.online }.map { $0.store.state }
+        let probes = clients.flatMap { Array($0.announceProbes.values) }
+        if probes.contains(where: { $0.phase == .awaitingEcho }) { return 1 }
+        let current = now
+        let dues = probes.compactMap { $0.phase == .waiting ? AppWorld.dueAt(of: $0) : nil }
+        guard let due = dues.filter({ $0 > current }).min() else { return nil }
+        return max(1, Int(due.timeIntervalSince(current).rounded(.up)))
+    }
+
+    /// `AnnounceProbe.dueAt` where the library has it, nil where it does not.
+    private static func dueAt(of probe: LXMFNode.AnnounceProbe) -> Date? {
+        for child in Mirror(reflecting: probe).children where child.label == "dueAt" {
+            return child.value as? Date
+        }
+        return nil
+    }
+
     /// Let virtual time pass, `step` seconds at a time (capped inside the probe window, see
     /// "Stepping virtual time"), running the network after each step. Use a large step where
     /// nothing has to arrive promptly: each step costs real time.
     func advance(seconds: Int, step: Int = 1) async {
         var left = seconds
         while left > 0 {
-            let now = min(safeStep(step), left)
+            let now = probeAware(min(safeStep(step), left))
             checkStep(now)
             await clock.advance(by: .seconds(now))
             await settle()
@@ -1063,7 +1098,7 @@ final class AppWorld {
         if try await run(until: done, timeout: .milliseconds(50)) { return true }
         var passed = 0
         while passed < seconds {
-            let now = min(safeStep(step), seconds - passed)
+            let now = probeAware(min(safeStep(step), seconds - passed))
             checkStep(now)
             await clock.advance(by: .seconds(now))
             passed += now
@@ -1200,7 +1235,9 @@ final class Hub {
     // (`LearnedDestination.learnedAt`) is FORGOTTEN: from then on the world drops every DATA or
     // LINKREQUEST packet the hub writes for that destination and every path response (an announce
     // with context `pathResponse`) it writes for it, which is what a hub without the path would
-    // not have sent. A newer announce the hub stores revives it as a fresh, unused path.
+    // not have sent. A newer announce the hub stores revives it as a fresh, unused path; one it
+    // stores BEFORE the cull (a full one, or a quiet PATH_RESPONSE refresh from the destination)
+    // moves the path's time, so the cull counts from it.
     // Not modelled: the cull's 5 s period (forgetting is exact here); the pool-size cull of unused
     // paths (`PATH_POOL_UNUSED_TARGET`, :1150); `mark_path_responsive`'s other effect (it also
     // moves the path's timestamp and expiry).
@@ -1257,14 +1294,23 @@ final class Hub {
                 use = PathUse(storedAt: entry.learnedAt, used: false)
                 continue
             }
-            // The cull removes it once `linger` has passed since its announce, unless a newer
-            // announce moved that time first.
             let cull = use.storedAt.addingTimeInterval(linger)
+            // A newer announce adopted before the cull (a quiet PATH_RESPONSE refresh from the
+            // destination counts: reference rewrites the entry's timestamp for it, :2510, :2726,
+            // and its rate limit skips PATH_RESPONSE, :2584) moved the path's time: the cull counts
+            // from it, whether or not a frame for the destination passed in between. (Only the
+            // hub's latest announce is visible, so one adopted before the cull and overtaken by
+            // another after it is not seen: the model would forget early there.) The same model as
+            // ReTiCA's `MessagingWorld.RelayHub.forgetsUnusedPaths`.
+            if entry.learnedAt > use.storedAt, entry.learnedAt <= cull {
+                use.storedAt = entry.learnedAt
+                continue
+            }
+            // The cull removes it once `linger` has passed since its announce.
             if !use.used, now > cull || entry.learnedAt > cull {
                 use.forgottenAt = cull
                 continue
             }
-            use.storedAt = max(use.storedAt, entry.learnedAt)
             break
         }
         return use
