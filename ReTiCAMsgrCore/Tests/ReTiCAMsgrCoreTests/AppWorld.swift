@@ -52,7 +52,8 @@ import ReTiCAMsgrPushService
 // The periodic sync. Besides the pushes, the app syncs every `AppFeature.propagationSyncInterval`
 // while a TCP or Auto interface is up and it is not backgrounded (iOS), timed from when that
 // started (normally the launch's connect). The timer runs on the world clock, so a long scenario
-// sees a sync (a link to the node, and today ten minutes of keepalives on it) every interval.
+// sees a sync every interval: a link to the node, opened for it and closed as soon as it completes
+// (with library main the link instead idles for ten minutes, sending keepalives).
 // A sync needs round trips inside the link's establishment timeout (6 s a hop): with the periodic
 // sync on, a step taken ACROSS a tick must be at most `probeSafeStep` (5 s), or that sync fails
 // silently inside the step; both `advance` functions record an issue when they take such a step

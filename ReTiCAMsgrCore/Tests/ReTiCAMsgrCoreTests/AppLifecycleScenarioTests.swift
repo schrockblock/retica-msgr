@@ -17,11 +17,13 @@ import ReTiCAPushCore
 @Suite(.serialized)
 struct AppLifecycleScenarioTests {
     /// Alice and Bob, both launched, with the world's hub and propagation node. `alicePropagation`:
-    /// whether Alice's app uses the node.
-    private func twoPhones(alicePropagation: Bool = true) async -> (AppWorld, Phone, Phone, Hub) {
+    /// whether Alice's app uses the node. `periodicSync`: each app's periodic sync from the node runs
+    /// (off where a scenario must not lean on a tick).
+    private func twoPhones(alicePropagation: Bool = true,
+                           periodicSync: (alice: Bool, bob: Bool) = (true, true)) async -> (AppWorld, Phone, Phone, Hub) {
         let world = AppWorld()
-        let alice = world.phone("alice", usesPropagationNode: alicePropagation)
-        let bob = world.phone("bob")
+        let alice = world.phone("alice", usesPropagationNode: alicePropagation, periodicSync: periodicSync.alice)
+        let bob = world.phone("bob", periodicSync: periodicSync.bob)
         let node = world.propagationNode()
         let hub = world.hub()
         await hub.start()
@@ -403,24 +405,34 @@ struct AppLifecycleScenarioTests {
         }
     }
 
-    /// Alice's phone loses signal silently for a minute, as above, but she writes only one short
-    /// message. Its copy for the node (handed over at the third direct attempt, about 20 s in)
-    /// goes as one packet over the link to the node opened at launch, which a silent outage does
-    /// not close. Each packet's proof is lost, and each loss is charged twice: once by the copy's
-    /// 10 s retry timer and once more by the link packet's receipt timeout (`rtt·6 + 11.25 s`),
-    /// which also asks for a retry for a copy for the node, though the direct copy refuses that
-    /// second charge. So its five attempts are spent about 55 s in and the message ends "failed";
-    /// with the retry timer alone the fifth send would go out at about 61 s, after the outage, and
-    /// the message would end "stored". (Reference LXMF does not charge a propagated message per
-    /// send on an active link: on the receipt timeout it tears the link down, returns the message
-    /// to the outbound queue and charges an attempt only when it opens a link again.) Outside
-    /// that: it is not left "sending", and it is not shown twice.
+    /// Alice's phone loses signal silently for a minute while she holds an OPEN link to the node
+    /// (she stored a first message for Bob there while his app was closed; a link opened for a
+    /// copy stays up while it idles, unlike a sync's). She writes Bob one short message. Its copy
+    /// for the node (handed over at the third direct attempt, about 20 s in) goes as one packet on
+    /// that open link, and its proof is lost. ReTiCA now treats that lost proof as reference LXMF
+    /// does: it closes the node link and charges the copy nothing, and the copy opens a link again
+    /// once the signal is back. So the message ends "stored", not "failed" (as it did when each
+    /// lost proof was charged twice, by the copy's retry timer and by the packet's receipt
+    /// timeout), and Bob gets it once. Against library main this test fails: the row ends "failed".
     ///
-    /// No store is backgrounded.
+    /// Periodic syncs are off (none may run in this window: one would reuse and then close the
+    /// open link). No store is backgrounded.
     @Test func aShortMessageSentDuringASilentMinuteOutageIsStoredNotFailed() async throws {
         try await withMainSerialExecutor {
-            let (world, alice, bob, _) = await twoPhones()
+            let (world, alice, bob, _) = await twoPhones(periodicSync: (false, false))
             await alice.openChat(with: bob)
+            // A first message for Bob while his app is closed: it goes to the node, on a link that
+            // stays open.
+            await bob.quit()
+            let first = TextSize.short.text(from: alice, to: bob, tag: "first ")
+            let firstHash = try await alice.send(first, to: bob)
+            try await world.advance(upTo: 300, step: 5) { try await alice.status(of: firstHash) == MessageStatus.propagated }
+            #expect(try await alice.status(of: firstHash) == MessageStatus.propagated)
+            await bob.relaunch()
+            try await world.advance(upTo: 60, step: 5) { try await bob.rows(with: alice).count == 1 }
+            // The path under test: the copy will go on this open link.
+            #expect(alice.openPropagationLinks == 1, "Alice holds no open link to the node when the outage begins")
+
             alice.loseSocket()
             let text = TextSize.short.text(from: alice, to: bob, tag: "alone ")
             let hash = try await alice.send(text, to: bob)
@@ -429,16 +441,14 @@ struct AppLifecycleScenarioTests {
 
             try await world.advance(upTo: 300, step: 5) { try await alice.status(of: hash) == MessageStatus.propagated }
             let status = try await alice.status(of: hash)
-            withKnownIssue("a stored-for-pickup copy sent as one link packet is charged twice for each lost proof (its retry timer and its receipt timeout), so a short message fails inside a one-minute silent outage") {
-                #expect(status == MessageStatus.propagated)
-            }
-            #expect([MessageStatus.propagated, MessageStatus.failed].contains(status), "the row ended \(status ?? "missing")")
+            #expect(status == MessageStatus.propagated, "the row ended \(status ?? "missing")")
+            try await world.advance(upTo: 120, step: 5) { try await bob.rows(with: alice).count == 2 }
             let atBob = try await bob.rows(with: alice)
-            #expect(atBob.count <= 1)
+            #expect(atBob.map(\.body).sorted() == [first, text].sorted())
 
             await world.advance(seconds: 90, step: 10)
             #expect(try await alice.status(of: hash) == status)
-            #expect(try await alice.rows(with: bob).count == 1)
+            #expect(try await alice.rows(with: bob).count == 2)
             #expect(try await bob.rows(with: alice) == atBob)
 
             await world.shutDown()
@@ -457,14 +467,16 @@ struct AppLifecycleScenarioTests {
     ///
     /// The hold alone may not be enough: the hand-off to the node is armed at the third direct
     /// attempt (about 20 s), before the failure is detected at about 25 s, so with a hold on
-    /// last-interface-down the messages may still end "stored" rather than "delivered". The
-    /// wrapped expectation may also need the library change recorded for the short message in a
-    /// silent outage (a copy for the node charged twice per lost proof).
+    /// last-interface-down the messages may still end "stored" rather than "delivered".
+    ///
+    /// The two are stored seconds apart, so Bob's app gets two "propagated" pushes, the second
+    /// while the first's sync may still run; both must reach him without a periodic tick (his is
+    /// off here), as the wake no longer drops a request during a sync.
     ///
     /// No store is backgrounded.
     @Test func aSendDuringAnOutageTheAppDetectsIsHeldAndDeliveredAfterTheRedial() async throws {
         try await withMainSerialExecutor {
-            let (world, alice, bob, hub) = await twoPhones()
+            let (world, alice, bob, hub) = await twoPhones(periodicSync: (true, false))
             await alice.openChat(with: bob)
             alice.loseSocket()
             let short = TextSize.short.text(from: alice, to: bob, tag: "dropped ")
@@ -511,8 +523,9 @@ struct AppLifecycleScenarioTests {
 
     /// Alice's message for Bob goes to the node while Bob is online: her phone loses signal
     /// silently for a minute after she sends a long message, so its direct link never opens, and
-    /// it is handed to the node once she is back. (Long, because a short message alone fails in
-    /// this outage: see `aShortMessageSentDuringASilentMinuteOutageIsStoredNotFailed`.) Returns the
+    /// it is handed to the node once she is back. (Long, as when this was written a short message
+    /// alone failed in this outage; a short copy on an open node link is now
+    /// `aShortMessageSentDuringASilentMinuteOutageIsStoredNotFailed`'s case.) Returns the
     /// world, both phones, the node, the text and its hash once Alice's row shows "stored". The
     /// hub's push for it goes out in that same instant, so Bob's app may already be fetching it.
     private func aMessageStoredWhileTheRecipientIsOnline(
@@ -687,6 +700,73 @@ struct AppLifecycleScenarioTests {
         }
     }
 
+    /// Who gets two stored messages seconds apart.
+    enum TwoPushRecipient: String, CaseIterable, Sendable {
+        /// A push-registered iPhone with the app in front: `.propagatedPush` and `.pushWake` per push.
+        case foregroundIPhone
+        /// A push-registered Mac app, not frontmost: `.pushWake` per push, its socket up.
+        case mac
+        /// A push-registered iPhone in the pocket: each push wakes the backgrounded app.
+        case backgroundedIPhone
+    }
+
+    /// Alice sends Bob a short and a long message during a detected outage (as in
+    /// `aSendDuringAnOutageTheAppDetectsIsHeldAndDeliveredAfterTheRedial`), so both are stored on the
+    /// node seconds apart, and the hub pushes Bob twice. The second push arrives while the sync the
+    /// first one started may still run; the app must still ask (ReTiCA runs the remembered request
+    /// when that sync ends). Bob has BOTH within 60 s of the second being stored, each once. His
+    /// periodic sync is off, so no tick can be what fetched the second.
+    ///
+    /// Before the fix the wake dropped a request made during a sync, and the second message waited
+    /// for the next tick (901 s in the reviewer's run). Bob's store is backgrounded in the third
+    /// case; its timers run, but his periodic sync is off.
+    @Test(arguments: TwoPushRecipient.allCases)
+    func twoMessagesStoredSecondsApartBothArriveOnThePushes(recipient: TwoPushRecipient) async throws {
+        try await withMainSerialExecutor {
+            let world = AppWorld()
+            let alice = world.phone("alice", periodicSync: false)
+            let bob = world.phone("bob", platform: recipient == .mac ? .mac : .iOS, pushRegistered: true,
+                                  periodicSync: false)
+            let node = world.propagationNode()
+            let hub = world.hub()
+            await hub.start()
+            await node.start()
+            await alice.launch()
+            await bob.launch()
+            await alice.openChat(with: bob)
+            if recipient == .backgroundedIPhone { await bob.background() }
+            alice.loseSocket()
+            let short = TextSize.short.text(from: alice, to: bob, tag: "first ")
+            let long = TextSize.long.text(from: alice, to: bob, tag: "second ")
+            let shortHash = try await alice.send(short, to: bob)
+            await world.advance(seconds: 2)
+            let longHash = try await alice.send(long, to: bob)
+            await world.advance(seconds: 23, step: 5)
+            hub.drop(alice, refusingRedialsForSeconds: 35)
+            alice.restoreSocket()
+            await world.settle()
+
+            // Both stored, the second some seconds after the first: from then, 60 s.
+            let stored = try await world.advance(upTo: 300, step: 1) {
+                let a = try await alice.status(of: shortHash), b = try await alice.status(of: longHash)
+                return a == MessageStatus.propagated && b == MessageStatus.propagated
+            }
+            #expect(stored, "both were not stored on the node: the scenario's premise")
+            let arrived = try await world.advance(upTo: 60, step: 1) { try await bob.rows(with: alice).count == 2 }
+            #expect(arrived, "Bob did not have both within 60 s of the second being stored")
+            #expect(bob.propagatedPushesReceived == 2)
+            let atBob = try await bob.rows(with: alice)
+            #expect(atBob.map(\.body).sorted() == [short, long].sorted())
+            #expect(atBob.allSatisfy { $0.arrivalMethod == ArrivalMethod.propagated })
+            if recipient == .backgroundedIPhone { #expect(!bob.store.state.isForeground, "Bob opened the app") }
+
+            await world.advance(seconds: 90, step: 5)
+            #expect(try await bob.rows(with: alice) == atBob, "a copy was shown twice")
+            #expect(node.store.state.pn.store.entries(forDestination: bob.address).isEmpty, "the node still holds one")
+            await world.shutDown()
+        }
+    }
+
     /// Bob also added a second node that never answers (with several nodes, one down is the normal
     /// state): its slot redials and never connects. A message is stored for him while he is online
     /// over the hub. The Mac's push wake still syncs over the hub at once: he has it within 30 s,
@@ -826,10 +906,12 @@ struct AppLifecycleScenarioTests {
         }
     }
 
-    /// The busy guard, end to end. Bob is online; shortly before a tick his signal goes (socket
-    /// still open, nothing carried) and he taps Sync on the link still open: the request is lost,
-    /// so the sync stays "request sent". The tick finds it under way and writes no second request.
-    /// Once his signal is back, the following tick syncs normally.
+    /// The tick's busy guard, end to end. Bob is online; 3 s before a tick his signal goes (socket
+    /// still open, nothing carried) and he taps Sync: its link request is lost, so the sync is
+    /// still opening its link when the tick fires. The tick asks nothing (a tick, unlike a push,
+    /// says nothing new arrived). Once his signal is back the tapped sync gets its link and ends
+    /// complete, with ONE message-list request. Without the guard ReTiCA would remember the tick's
+    /// request and ask for the list a second time on the same link.
     ///
     /// No store is backgrounded.
     @Test func theTimerDoesNotStartASecondSyncWhileOneIsUnderWay() async throws {
@@ -838,39 +920,27 @@ struct AppLifecycleScenarioTests {
             let connectedAt = try #require(bob.lastHubConnect)
             let interval = AppLifecycleScenarioTests.interval
             let tick = connectedAt + .seconds(interval)
-            // To 60 s before the first tick: the connect's link has closed by then (600 s).
-            await world.advance(seconds: Int((tick - world.elapsed).components.seconds) - 60, step: 60)
-            #expect(bob.openPropagationLinks == 0)
-            // A sync that opens a fresh link and completes.
-            await bob.store.send(.syncTapped)
-            await world.run(until: { bob.store.state.propagationSyncState == .complete })
-            #expect(bob.openPropagationLinks == 1)
-            // To 3 s before the tick: the link's keepalives go unanswered once the signal is gone,
-            // and it is closed as stale about ten seconds later, so the lost sync must be recent.
             await world.advance(seconds: Int((tick - world.elapsed).components.seconds) - 3, step: 1)
-            // On that open link, a sync whose request is lost.
+            #expect(bob.openPropagationLinks == 0, "the launch sync's link is still open")
             bob.loseSocket()
             await bob.store.send(.syncTapped)
             await world.settle()
-            #expect(bob.store.state.propagationSyncState == .requestSent)
             let lostAt = world.elapsed
-            #expect(requestsWritten(by: bob, in: world, since: lostAt) == 1)
-            // Across the tick.
+            #expect(bob.store.state.propagationSyncInProgress)
+            #expect(world.propagationLinkRequests(from: bob).filter { $0 >= lostAt }.count == 1)
+            // Across the tick, the sync still under way.
             await world.advance(seconds: 4, step: 1)
             #expect(world.elapsed > tick)
-            #expect(bob.store.state.propagationSyncInProgress, "the lost sync ended before the tick")
-            #expect(requestsWritten(by: bob, in: world, since: lostAt) == 1, "the tick sent a second request mid-sync")
-            #expect(world.propagationLinkRequests(from: bob).filter { $0 >= lostAt }.isEmpty)
+            #expect(bob.store.state.propagationSyncInProgress, "the tapped sync ended before the tick")
+            #expect(requestsWritten(by: bob, in: world, since: lostAt) == 0)
 
-            // The link is closed as stale (the lost sync fails), Bob's signal comes back, and the
-            // next tick syncs normally, once.
-            await world.advance(seconds: 30, step: 1)
-            #expect(!bob.store.state.propagationSyncInProgress)
             bob.restoreSocket()
-            await world.advance(seconds: interval, step: 5)
-            #expect(bob.store.state.propagationSyncState == .complete)
-            #expect(requestsWritten(by: bob, in: world, since: lostAt) == 2,
-                    "the next tick did not sync: \(world.packetsWritten(by: bob).filter { $0.at >= lostAt && $0.packet.context != .keepalive }.map { "\($0.at) \($0.packet.packetType)/\($0.packet.context)" }) state \(bob.store.state.propagationSyncState)")
+            let done = await world.advance(upTo: 60, step: 1) { bob.store.state.propagationSyncState == .complete }
+            #expect(done, "the tapped sync did not complete once the signal was back")
+            await world.advance(seconds: 15, step: 1)
+            #expect(requestsWritten(by: bob, in: world, since: lostAt) == 1,
+                    "list requests: \(requestsWritten(by: bob, in: world, since: lostAt)) (the tick's was remembered and run)")
+            #expect(bob.openPropagationLinks == 0, "the sync's link did not close")
             await world.shutDown()
         }
     }
@@ -891,9 +961,11 @@ struct AppLifecycleScenarioTests {
     }
 
     /// The Mac app left running for three hours with nothing to fetch syncs once at its connect
-    /// and once every interval (3 h / `propagationSyncInterval` ticks), each on a link of its own that closes
-    /// again: between ticks the node holds no link from the Mac, and at the end the Mac holds
-    /// none either. Also measures what one empty sync costs on the wire.
+    /// and once every interval (3 h / `propagationSyncInterval` ticks), each on a link of its own
+    /// that closes within seconds, as soon as the sync completes: 5 s before each tick, and 5 s
+    /// after it, neither end holds a link from the Mac. Also measures what one empty sync costs on
+    /// the wire: 7 packets, the Mac writing 5 (link request, RTT, identify, list request, close)
+    /// and the hub writing it 2 (proof, answer), no keepalives.
     ///
     /// No store is backgrounded.
     @Test func anIdleMacSyncsEveryIntervalForThreeHoursAndLeaksNoLink() async throws {
@@ -902,53 +974,38 @@ struct AppLifecycleScenarioTests {
             let connectedAt = try #require(bob.lastHubConnect)
             let interval = AppLifecycleScenarioTests.interval
             let threeHours = 3 * 60 * 60
-            #expect(node.openLinks(from: bob) <= 1)
-            var maxOpen = 0
-            var idleChecks = 0
-            // In steps of 5 s, checking just before each tick that the last sync's link is gone.
+            var checks = 0
             for tick in 1...(threeHours / interval) {
                 let due = connectedAt + .seconds(tick * interval)
-                // Large steps between ticks: nothing then needs a round trip inside a step (the
-                // link's inactivity close and keepalive do not wait on an answer).
+                // Large steps between ticks (nothing is open then); fine across each tick.
                 await world.advance(seconds: Int((due - world.elapsed).components.seconds) - 5, step: 60)
-                maxOpen = max(maxOpen, node.openLinks(from: bob))
-                #expect(node.openLinks(from: bob) == 0, "a link from the Mac is still open before tick \(tick)")
-                #expect(bob.openPropagationLinks == 0, "the Mac still holds a node link before tick \(tick)")
-                idleChecks += 1
+                #expect(node.openLinks(from: bob) == 0, "a link from the Mac is open before tick \(tick)")
+                #expect(bob.openPropagationLinks == 0, "the Mac holds a node link before tick \(tick)")
                 await world.advance(seconds: 10, step: 5)
-                maxOpen = max(maxOpen, node.openLinks(from: bob))
+                #expect(node.openLinks(from: bob) == 0, "the node still holds tick \(tick)'s link 5 s on")
+                #expect(bob.openPropagationLinks == 0, "the Mac still holds tick \(tick)'s link 5 s on")
+                checks += 1
             }
-            #expect(idleChecks == threeHours / interval)
-            // At most one at a time. (Seen at all only while it is open 5 s after a tick, which
-            // holds today, where the link idles for ten minutes, and not once the library closes it
-            // as the sync completes; the link requests below are what show each tick synced.)
-            #expect(maxOpen <= 1, "never more than one link from the Mac at the node")
+            #expect(checks == threeHours / interval)
             let opened = world.propagationLinkRequests(from: bob)
             #expect(opened.count == 1 + threeHours / interval, "link requests: \(opened.count)")
             #expect(requestsWritten(by: bob, in: world) == 1 + threeHours / interval)
-            #expect(bob.store.state.propagationSyncLastResult == 0 || bob.store.state.propagationSyncState == .idle)
+            #expect(bob.store.state.propagationSyncState == .complete)
+            #expect(bob.store.state.propagationSyncLastResult == 0)
 
-            // One empty sync on the wire: what the Mac and the hub wrote for it, from the link
-            // request of the last tick to its link's close (the link's inactivity close, 600 s on).
+            // One empty sync on the wire: what the Mac and the hub wrote from the last tick's link
+            // request to 10 s on (the sync and its close take an instant here).
             let last = try #require(opened.last)
-            await world.advance(seconds: 600, step: 5)
-            let window = last..<(last + .seconds(605))
+            let window = last..<(last + .seconds(10))
             let out = world.packetsWritten(by: bob).filter { window.contains($0.at) }
             let back = world.packetsWritten(to: bob).filter { window.contains($0.at) }
             let describe = { (packets: [(packet: Packet, at: Duration)]) in
                 packets.map { "\($0.packet.packetType)/\($0.packet.context)" }.joined(separator: ", ")
             }
-            // The link's keepalives are most of it: ReTiCA keeps the node link open until its
-            // 600 s inactivity close, and an idle link sends a keepalive every
-            // max(5 s, 205 × RTT); here the RTT is nil, so every 5 s.
-            let isKeepalive = { (entry: (packet: Packet, at: Duration)) in entry.packet.context == .keepalive }
-            let syncOut = out.filter { !isKeepalive($0) }
-            let syncBack = back.filter { !isKeepalive($0) }
-            print("one empty sync: the Mac wrote \(syncOut.count) [\(describe(syncOut))] and \(out.count - syncOut.count) keepalives; the hub wrote it \(syncBack.count) [\(describe(syncBack))] and \(back.count - syncBack.count) keepalives")
-            #expect(syncOut.count <= 6)
-            #expect(syncBack.count <= 6)
-            #expect(node.openLinks(from: bob) == 0)
-            #expect(bob.openPropagationLinks == 0)
+            print("one empty sync: the Mac wrote \(out.count) [\(describe(out))]; the hub wrote it \(back.count) [\(describe(back))]")
+            #expect(out.count == 5)
+            #expect(back.count == 2)
+            #expect(!(out + back).contains { $0.packet.context == .keepalive })
             await world.shutDown()
         }
     }
