@@ -836,6 +836,9 @@ public struct AppFeature {
         /// so this saves what `.backgrounded` would (the learned and known destinations, the own
         /// ratchet ring, the drafts) before the process ends; the sockets close with the process.
         case terminating
+        /// These senders' identities were just learned and each has a stored unverified message:
+        /// save the learned table now if any of them is still in `learnedUnsaved`. Internal.
+        case storedSendersIdentified(Set<Data>)
         /// iOS answered the background-time request `.backgrounded` made for sends in flight: the
         /// task's id, or nil when none was granted. Internal.
         case backgroundTaskBegan(Int?)
@@ -1266,6 +1269,13 @@ public struct AppFeature {
         }
         Reduce { state, action in
             switch action {
+            case let .storedSendersIdentified(senders):
+                // The other order: their message came first and was stored unverified, and the
+                // identity it needs arrived after it. Bounded like the arm above: only a sender still
+                // waiting for the debounce writes.
+                guard !state.learnedUnsaved.isDisjoint(with: senders) else { return .none }
+                return saveLearnedNow(&state)
+
             case .onLaunch:
                 // The service node's peering config comes from the stored settings before anything
                 // can reach it, so an announce never meets a default the user turned off. Node mode
@@ -3913,6 +3923,10 @@ public struct AppFeature {
             var changed = false
             var removed: [UUID] = []
             var groups = UnverifiedRecheck.GroupChanges()
+            let withStoredMessages = Set(checks.filter { pending.contains($0.hex) }.compactMap { Data(hexString: $0.hex) })
+            // Their identity is what these stored messages need: save it now if it is still waiting
+            // for the learned-table debounce (`.storedSendersIdentified`).
+            if !withStoredMessages.isEmpty { await send(.storedSendersIdentified(withStoredMessages)) }
             for check in checks where pending.contains(check.hex) {
                 // A pending sender's stored rows are verified or removed, so it usually changed;
                 // a blocked sender is skipped by `run` and changes nothing, and the reload below

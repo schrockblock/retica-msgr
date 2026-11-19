@@ -100,6 +100,53 @@ private func savedWithoutWaiting(_ db: any DatabaseWriter, _ hashes: Set<String>
     await store.skipReceivedActions(strict: false)
 }
 
+/// A message arrives from someone the app has not heard yet, so it is stored unverified. Their
+/// announce comes seconds later: their identity is in the database at once, not 30 s later, so the
+/// app dying right after does not lose what the stored message needs to be checked and answered.
+@MainActor @Test func aSendersIdentityLearnedAfterTheirMessageIsSavedAtOnce() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let clock = TestClock()
+    let me = Identity()
+    let sender = Identity()
+    let senderHash = LXMessage.deliveryHash(identityHash: sender.hash)
+    let store = makeStore(db, identity: me, clock: clock)
+
+    await store.send(.node(.client(.delegate(.messageReceived(message: message(from: sender, to: me),
+                                                              signatureValidated: false, method: .opportunistic)))))
+    await store.finish()
+    await store.skipReceivedActions(strict: false)
+    await store.send(.node(.client(.endpoint(.transport(.rehydrateLearnedDestinations([senderHash: learned(sender)]))))))
+    await store.send(.node(.client(.endpoint(.delegate(.pathLearned(destinationHash: senderHash, hops: 1))))))
+
+    let saved = try await savedWithoutWaiting(db, [senderHash.hexString])
+    #expect(saved, "the identity of a sender with a stored message waited for the debounce")
+
+    await clock.advance(by: .seconds(30))
+    await store.finish()
+    await store.skipReceivedActions(strict: false)
+}
+
+/// An identity learned for someone with no stored message still waits for the debounce: one write
+/// per 30 s window, not one per announce.
+@MainActor @Test func anIdentityWithNoStoredMessageWaitsForTheDebounce() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let clock = TestClock()
+    let me = Identity()
+    let peer = Identity()
+    let peerHash = LXMessage.deliveryHash(identityHash: peer.hash)
+    let store = makeStore(db, identity: me, clock: clock)
+
+    await store.send(.node(.client(.endpoint(.transport(.rehydrateLearnedDestinations([peerHash: learned(peer)]))))))
+    await store.send(.node(.client(.endpoint(.delegate(.pathLearned(destinationHash: peerHash, hops: 1))))))
+    let early = try await savedWithoutWaiting(db, [peerHash.hexString])
+    #expect(!early, "an announce alone was saved before the debounce")
+
+    await clock.advance(by: .seconds(30))
+    await store.finish()
+    await store.skipReceivedActions(strict: false)
+    #expect(try await savedLearned(db).contains(peerHash.hexString))
+}
+
 /// The Mac app quits (it never goes to the background): what was learned in the last 30 s is saved
 /// before the process ends.
 @MainActor @Test func aMacQuitSavesWhatWasLearned() async throws {
