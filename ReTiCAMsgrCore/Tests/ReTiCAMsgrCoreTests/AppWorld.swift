@@ -121,6 +121,10 @@ import ReTiCAMsgrPushService
 // live socket. The hub itself stays a ReTiCA relay: like reference, it updates its path on a
 // quiet announce and does not pass the announce on.
 //
+// `correspondent(_:)` is someone on another LXMF app: a real library `LXMFNode` store on the hub
+// that announces itself and sends through the propagation node by choice (`sendViaPropagation`),
+// as Sideband or MeshChat let a person do whether or not the recipient is online.
+//
 // `observer()` is a client of the hub that runs nothing: `floodedAnnounces(of:)` counts the
 // distinct full announces the hub passed on to it, the announces the rest of the network hears.
 
@@ -349,6 +353,8 @@ final class AppWorld {
     private(set) var phones: [Phone] = []
     private var hubs: [Hub] = []
     private var nodeHosts: [NodeHost] = []
+    /// Outside correspondents (`correspondent(_:)`).
+    private var correspondents: [Correspondent] = []
     private let draws = LockIsolated<UInt64>(0)
     /// Raw packets the hub pushed for each phone (by name) and no push has carried yet, oldest first.
     private var pushes: [String: [Data]] = [:]
@@ -531,6 +537,31 @@ final class AppWorld {
         host.reEnablesNodeModeOnReconnect = reEnablesNodeModeOnReconnect
         nodeHosts.append(host)
         return host
+    }
+
+    /// Someone on another LXMF app (as Sideband or MeshChat users can, whether or not the recipient
+    /// is online) who sends through the propagation node by choice: a real library `LXMFNode` store,
+    /// connected to the hub, pointed at the world's node. Make it before the hub; `start()` it after
+    /// the hub and before the node, so it hears the node's announce.
+    func correspondent(_ name: String) -> Correspondent {
+        precondition(hubs.isEmpty, "make the correspondent before the hub")
+        let port = makePort(name, sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost, clock: clock)])
+        let wiring = port.wiring
+        let identity = Identity()
+        let endpoint = TransportEndpoint.State(tcpClients: [
+            TCPEndpoint.State(host: AppWorld.hubHost, port: WorldSocket.port, reconnectOnDrop: true,
+                              interfaceID: InterfaceID("tcp:\(AppWorld.hubHost)")),
+        ])
+        let store = TestStore(initialState: LXMFNode.State(identity: identity, endpoint: endpoint)) {
+            LXMFNode()
+        } withDependencies: {
+            wiring.apply(&$0)
+            $0.uuid = .incrementing
+        }
+        store.exhaustivity = .off
+        let correspondent = Correspondent(name: name, identity: identity, store: store, port: port, world: self)
+        correspondents.append(correspondent)
+        return correspondent
     }
 
     /// The owner of `port` is up and dials: its connection reports `.connected` (buffered until the
@@ -885,6 +916,7 @@ final class AppWorld {
     private func drain() async {
         for phone in phones { await phone.running?.skipReceivedActions(strict: false) }
         for host in nodeHosts { await host.store.skipReceivedActions(strict: false) }
+        for friend in correspondents { await friend.store.skipReceivedActions(strict: false) }
         for hub in hubs { await hub.store.skipReceivedActions(strict: false) }
     }
 
@@ -1048,6 +1080,7 @@ final class AppWorld {
             await phone.running?.send(.node(.client(.endpoint(.stop))))
         }
         for host in nodeHosts where host.port.online { await host.store.send(.client(.endpoint(.stop))) }
+        for friend in correspondents where friend.port.online { await friend.store.send(.endpoint(.stop)) }
         for hub in hubs where hub.port.online { await hub.store.send(.stop) }
         await settle()
         for port in ports { port.online = false }
@@ -1387,6 +1420,58 @@ final class NodeHost {
         await store.send(.setNodeMode(true))
         return true
     }
+}
+
+// MARK: - An outside correspondent
+
+/// Someone on another LXMF app, sending through the propagation node by choice (`AppWorld.correspondent`).
+@MainActor
+final class Correspondent {
+    let name: String
+    let identity: Identity
+    let store: TestStoreOf<LXMFNode>
+    let port: WorldPort
+    private unowned let world: AppWorld
+
+    fileprivate init(name: String, identity: Identity, store: TestStoreOf<LXMFNode>, port: WorldPort, world: AppWorld) {
+        self.name = name
+        self.identity = identity
+        self.store = store
+        self.port = port
+        self.world = world
+    }
+
+    /// Their `lxmf.delivery` address, which the app files their messages under.
+    var address: Data { LXMessage.deliveryHash(identityHash: identity.hash) }
+
+    /// Their app starts and connects to the hub, pointed at the world's propagation node. Start the
+    /// hub first, and this before the node, so the node's announce reaches it.
+    func start() async {
+        precondition(world.hubIsOnline, "start the hub first")
+        await store.send(.endpoint(.start))
+        world.connect(port)
+        await world.settle()
+        await store.send(.setPropagationNode(destinationHash: world.propagationNodeAddress))
+        await world.settle()
+    }
+
+    /// They announce themselves (their delivery destination, with a display name): whoever is
+    /// online hears who they are, so a message from them can be checked and filed.
+    func announce() async {
+        await store.send(.setDisplayName(name, stampCost: nil))
+        await store.send(.registerDelivery)
+        await world.settle()
+    }
+
+    /// They send `text` to `phone` by way of the propagation node (the propagated method), as a
+    /// person does who picks "send via propagation node". Needs `phone`'s announce heard first.
+    func sendThroughTheNode(_ text: String, to phone: Phone) async {
+        await store.send(.sendViaPropagation(destinationHash: phone.address, title: Data(), content: Data(text.utf8)))
+        await world.settle()
+    }
+
+    /// Whether this store has heard `phone`'s identity (its announce).
+    func knows(_ phone: Phone) -> Bool { store.state.endpoint.recall(destinationHash: phone.address) != nil }
 }
 
 // MARK: - A phone
@@ -2004,6 +2089,14 @@ final class Phone {
 
     /// The messages of the conversation with `other`, as the chat lists them: oldest first.
     func rows(with other: Phone) async throws -> [Message] {
+        let hex = other.address.hexString
+        return try await database.read { db in
+            try Message.where { $0.peerHex.eq(hex) }.order(by: \.timestamp).fetchAll(db)
+        }
+    }
+
+    /// The messages of the conversation with an outside correspondent, oldest first.
+    func rows(with other: Correspondent) async throws -> [Message] {
         let hex = other.address.hexString
         return try await database.read { db in
             try Message.where { $0.peerHex.eq(hex) }.order(by: \.timestamp).fetchAll(db)
