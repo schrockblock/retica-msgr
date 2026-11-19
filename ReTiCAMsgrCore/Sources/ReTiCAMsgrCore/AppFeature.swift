@@ -232,9 +232,18 @@ public struct AppFeature {
         /// The background time held while sends finish after `.backgrounded` (amendment A4), nil
         /// when none is held. Ended when the last send settles, the time runs out, or on foreground.
         public var backgroundTaskID: Int? = nil
-        /// Whether ReTiCA's outbound retries are held (amendment A3): set when the background time
-        /// ran out, released on foreground or the next `interfaceConnected`. Session-only.
+        /// Whether ReTiCA's outbound retries are held: what the library was last told
+        /// (`holdOutbound`). On while either reason below is; `applyOutboundHold` keeps it so.
+        /// Session-only.
         public var outboundHeld = false
+        /// Held for the background (amendment A3): the background time ran out, or a send was handed
+        /// over after the sockets closed for it. Lifted on foreground and on the next
+        /// `interfaceConnected`. Session-only.
+        var heldForBackground = false
+        /// Held because the last connected interface went down: nothing can carry an attempt, so
+        /// none is spent (a send stays "sending"). Lifted only by an `interfaceConnected`, never by
+        /// the foreground. Also set at launch, before any interface has come up. Session-only.
+        var heldForNoInterface = false
         /// Destinations whose path or identity was learned (`pathLearned`) since the learned table
         /// was last written: what the 30 s debounce is waiting to save. A message from one of them
         /// saves the table at once (`saveLearnedNow`), so the sender's identity reaches the database
@@ -1307,6 +1316,12 @@ public struct AppFeature {
                 recordDials(Self.startDialIDs(state), .launch, &state)
                 let enableRatchets = enableOwnRatchetsEffect(&state)
                 let tunnelIdentity = setTunnelIdentityEffect(state)
+                // Nothing is connected yet, and a send can already be made: a reaction, a timer
+                // change or a retry tap is not behind the Send gate. Held from the start, on the same
+                // rule as a later outage, until the first `interfaceConnected`; the hold goes first,
+                // before `.endpoint(.start)` can bring an interface up.
+                if state.connectedInterfaces.isEmpty { state.heldForNoInterface = true }
+                let launchHold = applyOutboundHold(&state)
                 // Every `reannounceInterval` for the life of the store (see the constant), timed
                 // from launch itself rather than from the end of the launch reads below.
                 // `announceDelivery` is a documented no-op before `registerDelivery`, so a tick
@@ -1318,6 +1333,7 @@ public struct AppFeature {
                 }
                 .cancellable(id: CancelID.reannounce, cancelInFlight: true)
                 return .merge(reannounce, .concatenate(
+                    launchHold,
                     // The tunnel identity likewise reaches Transport before `.endpoint(.start)`: a TCP
                     // client synthesizes its tunnel on connect, and one that connected first would
                     // send nothing until its next reconnect.
@@ -1528,11 +1544,11 @@ public struct AppFeature {
                 let resumed = state.suspendedSinceForeground
                 state.suspendedSinceForeground = false
                 let expiryCatchUp = viewOpenThreadEffect(state)
-                // Background time is no longer needed, and a hold must not outlive the background
-                // (amendment A3): opened with no connectivity, it would stop every send from ever
-                // failing or falling back.
-                let release: Effect<Action> = state.outboundHeld ? .send(.node(.client(.holdOutbound(false)))) : .none
-                state.outboundHeld = false
+                // Background time is no longer needed, and the background's hold ends with it
+                // (amendment A3). A hold for no interface stays: with nothing connected an attempt
+                // would only be spent, so the sends wait for the redial's `interfaceConnected`.
+                state.heldForBackground = false
+                let release = applyOutboundHold(&state)
                 state.hubSocketsClosed = false
                 // With a fast interface already up, ask the node now (`syncsOnWake`); with none, the
                 // redial's `interfaceConnected` syncs.
@@ -1764,9 +1780,10 @@ public struct AppFeature {
                 guard state.backgroundTaskID != nil else { return .none }
                 // Hold FIRST: ReTiCA's hold protects an attempt only if it is already on when the
                 // link-closed events of the closing sockets reach the router (`holdOutbound` doc).
-                state.outboundHeld = true
+                state.heldForBackground = true
+                let hold = applyOutboundHold(&state)
                 let close = closeHubSockets(&state)
-                return .concatenate(.send(.node(.client(.holdOutbound(true)))), close, endBackgroundTask(&state))
+                return .concatenate(hold, close, endBackgroundTask(&state))
 
             case .handOverEnded:
                 // Sent after the hand-over's `sendMessage`, so its hash is already in flight; a
@@ -1901,12 +1918,13 @@ public struct AppFeature {
                     .send(.node(.client(.endpoint(
                         .registerRequestHandler(path: AppFeature.publicKeyRequestPath, policy: .all))))),
                 ]
-                // Amendment A3: an interface is back, so held retries resume from where they stood.
+                // Amendment A3: an interface is back, so held retries resume from where they stood,
+                // whichever reason held them. After Transport registered the interface (the child
+                // reducers ran first), so the release's resends have it to go out on.
                 state.hubSocketsClosed = false
-                if state.outboundHeld {
-                    state.outboundHeld = false
-                    effects.append(.send(.node(.client(.holdOutbound(false)))))
-                }
+                state.heldForBackground = false
+                state.heldForNoInterface = false
+                effects.append(applyOutboundHold(&state))
                 // Group copies waiting on members whose persisted path just became usable. On the
                 // first interface of a launch, the previous run's orphans go first: their group
                 // copies go back to waiting, so this same dispatch sends them to reachable members.
@@ -1957,10 +1975,17 @@ public struct AppFeature {
                 // `.connected` as long as another interface remains — so one BLE peer dropping no
                 // longer marks the whole app offline while TCP is healthy. Only when the set empties
                 // (the last interface departed) does the app become `.disconnected`.
-                state.connectedInterfaces.remove(interfaceID)
+                let departed = state.connectedInterfaces.remove(interfaceID) != nil
                 state.connection = state.connectedInterfaces.isEmpty ? .disconnected : .connected
+                // The last interface of any kind gone: hold outbound until one connects, in the
+                // foreground too. Nothing can carry an attempt now, and spending them would end a
+                // message "stored" or "failed" during an outage the redial is about to end. The
+                // copy already on its way to the node (armed at the third attempt) is held too.
+                // Only on a real departure, so a stray report before any connect holds nothing.
+                if departed, state.connectedInterfaces.isEmpty { state.heldForNoInterface = true }
+                let hold = applyOutboundHold(&state)
                 // The last TCP or Auto interface gone: no periodic sync over what is left.
-                let periodicSync = periodicSyncEffect(&state)
+                let periodicSync = Effect.merge(hold, periodicSyncEffect(&state))
                 // A radio going away re-announces us on every TCP interface still up. Peers that
                 // heard our radio-up announce route to us over the radio; a newer announce over TCP
                 // moves them off it now, instead of after a failed send. TCP and BLE departures
@@ -3716,9 +3741,9 @@ public struct AppFeature {
                 // an interface or the foreground comes back (A3). Not while time is held or still
                 // being asked for: the sockets are open then, and the send should go.
                 guard !state.isForeground, state.backgroundTaskID == nil, state.hubSocketsClosed,
-                      !state.outboundHeld else { return .none }
-                state.outboundHeld = true
-                return .send(.node(.client(.holdOutbound(true))))
+                      !state.heldForBackground else { return .none }
+                state.heldForBackground = true
+                return applyOutboundHold(&state)
 
             case let .node(.client(.endpoint(.delegate(.ratchetsChanged(destinationHash, ring))))):
                 // The whole ring after a rotation, private keys: replace the saved one at once, in
@@ -5524,6 +5549,16 @@ extension AppFeature {
             return .none
         }
         return .send(.node(.client(.endpoint(.setTunnelIdentity(identity)))))
+    }
+
+    /// Tells ReTiCA to hold or release outbound when what the reasons want (`heldForBackground`,
+    /// `heldForNoInterface`) differs from what it was last told (`outboundHeld`). One flag in the
+    /// library, two reasons here: lifting one reason releases only when the other is off too.
+    func applyOutboundHold(_ state: inout State) -> Effect<Action> {
+        let wanted = state.heldForBackground || state.heldForNoInterface
+        guard wanted != state.outboundHeld else { return .none }
+        state.outboundHeld = wanted
+        return .send(.node(.client(.holdOutbound(wanted))))
     }
 
     /// Writes the learned- and known-destination tables now, instead of when the 30 s debounce

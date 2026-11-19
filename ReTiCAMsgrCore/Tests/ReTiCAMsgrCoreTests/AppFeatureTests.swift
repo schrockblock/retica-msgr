@@ -1412,6 +1412,9 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     await store2.skipReceivedActions(strict: false)
     #expect(store2.state.node.client.learnedPeers[peerDeliveryHash]?.stampCost == stampCost,
             "learnedPeers must carry the persisted stamp cost after rehydration")
+    // The hub connects, as before any real send: outbound is held until an interface is up.
+    await store2.send(.node(.client(.endpoint(.transport(.interfaceConnected(gaefuID, .tcp))))))
+    await store2.skipReceivedActions(strict: false)
 
     // Send a message to the peer. With a stamp cost of 8, generation takes ~milliseconds.
     // `.sendTapped` → `deliverySend` starts an async stamp search → completes → `.router(.send)`
@@ -1488,6 +1491,9 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     try await Task.sleep(nanoseconds: 50_000_000)
     await store2.skipReceivedActions(strict: false)
     #expect(store2.state.node.client.outboundTickets[peerHash]?.ticket == ticketBytes)
+    // The hub connects, as before any real send: outbound is held until an interface is up.
+    await store2.send(.node(.client(.endpoint(.transport(.interfaceConnected(gaefuID, .tcp))))))
+    await store2.skipReceivedActions(strict: false)
 
     await store2.send(.sendTapped)
     var opportunisticPayload: Data?

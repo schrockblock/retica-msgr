@@ -259,7 +259,9 @@ private func runDumpFlow() async -> DumpFlowOutcome {
     await store.send(.meshCoreKeyDidChange(keyStore.paste(MeshCoreKeyText(mcHexB))))
     await store.send(.meshCoreCopyKeyTapped)
     await store.send(.onLaunch)
-    await store.receive { if case .conversationsLoaded = $0 { return true }; return false }
+    // Every action and state is dumped on the way, which is slow on a loaded machine (the launch's
+    // reads missed the default 1 s once in a full run, 2026-11-19): wait for the work, up to 10 s.
+    await store.receive({ if case .conversationsLoaded = $0 { return true }; return false }, timeout: .seconds(10))
     await store.skipReceivedActions(strict: false)
 
     let keys = [mcHexG, mcHexA, mcHexB].flatMap(spellings(of:))

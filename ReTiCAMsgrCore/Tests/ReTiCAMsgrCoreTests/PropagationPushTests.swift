@@ -569,6 +569,148 @@ private func waitUntil(_ condition: @Sendable () -> Bool) async {
     #expect(store.state.inFlightSends == [message.hash])
 }
 
+// MARK: - Held while no interface is connected
+
+private let otherID = InterfaceID("tcp:other.example:1")
+
+private func connected(_ id: InterfaceID) -> AppFeature.Action {
+    .node(.client(.endpoint(.transport(.interfaceConnected(id, .tcp)))))
+}
+
+private func disconnected(_ id: InterfaceID) -> AppFeature.Action {
+    .node(.client(.endpoint(.transport(.interfaceDisconnected(id)))))
+}
+
+/// The holds and releases the store sent, in order.
+private func holds(_ log: LockIsolated<[String]>) -> [String] {
+    log.value.filter { $0.hasPrefix("hold(") }
+}
+
+/// The app launches with nothing connected yet: outbound is held from the start (a reaction or a
+/// retry tap made now has nothing to go out on), and the first interface up releases it.
+/// Mutation: no hold at launch → the log starts with no `holdOutbound(true)`.
+@MainActor @Test func theAppLaunchesHeldUntilTheFirstInterfaceConnects() async throws {
+    let log = LockIsolated<[String]>([])
+    let store = makeStore(try AppDatabase.makeInMemory(), log: log)
+    await store.send(.onLaunch)
+    await store.skipReceivedActions(strict: false)
+    #expect(holds(log) == ["hold(true)"])
+    #expect(store.state.outboundHeld)
+    #expect(store.state.node.client.router.held, "the library was not told")
+
+    await store.send(connected(gaefuID))
+    await store.skipReceivedActions(strict: false)
+    #expect(holds(log) == ["hold(true)", "hold(false)"])
+    #expect(store.state.node.client.router.held == false)
+}
+
+/// The app is open and its last interface goes down (the phone lost signal): outbound is held at
+/// once, so the attempts a message has left are not spent while nothing can carry them.
+/// Mutation: no hold on the last interface down → no `holdOutbound(true)`.
+@MainActor @Test func theLastInterfaceGoingDownInTheForegroundHolds() async throws {
+    let log = LockIsolated<[String]>([])
+    let store = makeStore(try AppDatabase.makeInMemory(), log: log)
+    await store.send(connected(gaefuID))
+    await store.send(disconnected(gaefuID))
+    await store.skipReceivedActions(strict: false)
+    #expect(holds(log) == ["hold(true)"])
+    #expect(store.state.outboundHeld)
+}
+
+/// One of two interfaces going down leaves the other to carry the sends: nothing is held.
+/// Mutation: hold on any interface down → a `holdOutbound(true)` is sent.
+@MainActor @Test func anInterfaceGoingDownWhileAnotherIsUpDoesNotHold() async throws {
+    let log = LockIsolated<[String]>([])
+    let store = makeStore(try AppDatabase.makeInMemory(), log: log)
+    await store.send(connected(gaefuID))
+    await store.send(connected(otherID))
+    await store.send(disconnected(otherID))
+    await store.skipReceivedActions(strict: false)
+    #expect(holds(log).isEmpty)
+    #expect(store.state.outboundHeld == false)
+}
+
+/// An interface connecting again releases the hold, so the held sends go out on it.
+/// Mutation: no release on connect → no `holdOutbound(false)`.
+@MainActor @Test func anInterfaceConnectingReleasesTheNoInterfaceHold() async throws {
+    let log = LockIsolated<[String]>([])
+    let store = makeStore(try AppDatabase.makeInMemory(), log: log)
+    await store.send(connected(gaefuID))
+    await store.send(disconnected(gaefuID))
+    await store.send(connected(gaefuID))
+    await store.skipReceivedActions(strict: false)
+    #expect(holds(log) == ["hold(true)", "hold(false)"])
+    #expect(store.state.outboundHeld == false)
+}
+
+/// Held for no interface, the app goes to the background and comes back still with no interface:
+/// coming back lifts only the background's reason, so the hold stays until an interface connects.
+/// Mutation: the foreground releases whatever the reason → a `holdOutbound(false)` on foreground.
+@MainActor @Test func foregroundingWithNoInterfaceKeepsTheHold() async throws {
+    let log = LockIsolated<[String]>([])
+    let store = makeStore(try AppDatabase.makeInMemory(), log: log)
+    await store.send(connected(gaefuID))
+    await store.send(disconnected(gaefuID))
+    await store.send(.backgrounded)
+    await store.send(.foregrounded)
+    await store.skipReceivedActions(strict: false)
+    #expect(holds(log) == ["hold(true)"])
+    #expect(store.state.outboundHeld)
+
+    await store.send(connected(gaefuID))
+    await store.skipReceivedActions(strict: false)
+    #expect(holds(log) == ["hold(true)", "hold(false)"])
+    #expect(store.state.outboundHeld == false)
+}
+
+/// The background time runs out (held for the background) and the sockets close, so no interface
+/// is left either. Back in front with still no interface (no signal), the hold stays; the first
+/// interface up releases it, once.
+/// Mutation: the foreground releases whatever the reason → a `holdOutbound(false)` on foreground.
+@MainActor @Test func aBackgroundHoldEndingWithNoInterfaceStaysHeld() async throws {
+    let log = LockIsolated<[String]>([])
+    let task = BackgroundTaskStub(granted: 7)
+    let store = await backgroundStore(try AppDatabase.makeInMemory(), task: task, inFlight: true, log: log)
+    await store.send(connected(gaefuID))
+    await store.send(.backgrounded)
+    await store.receive(.backgroundTaskBegan(7))
+    let expire = try #require(task.onExpire.value)
+    expire()
+    await store.receive(.backgroundTimeExpired)
+    await store.receive(isDisconnect)
+    await store.send(disconnected(gaefuID))
+    await store.send(.foregrounded)
+    await store.skipReceivedActions(strict: false)
+    #expect(holds(log) == ["hold(true)"])
+    #expect(store.state.outboundHeld)
+
+    await store.send(connected(gaefuID))
+    await store.skipReceivedActions(strict: false)
+    #expect(holds(log) == ["hold(true)", "hold(false)"])
+    #expect(store.state.outboundHeld == false)
+}
+
+/// In the background with its sockets closed and held, a push wake's redial connects (the
+/// background's hold is released, A3) and that interface drops again: held again at once, for no
+/// interface, without waiting for a send to ask.
+/// Mutation: no hold on the last interface down → only the first hold and the release.
+@MainActor @Test func anInterfaceDroppingAfterAWakeInTheBackgroundHoldsAgain() async throws {
+    let log = LockIsolated<[String]>([])
+    let task = BackgroundTaskStub(granted: 7)
+    let store = await backgroundStore(try AppDatabase.makeInMemory(), task: task, inFlight: true, log: log)
+    await store.send(.backgrounded)
+    await store.receive(.backgroundTaskBegan(7))
+    let expire = try #require(task.onExpire.value)
+    expire()
+    await store.receive(.backgroundTimeExpired)
+    await store.receive(isDisconnect)
+    await store.send(connected(gaefuID))
+    await store.send(disconnected(gaefuID))
+    await store.skipReceivedActions(strict: false)
+    #expect(holds(log) == ["hold(true)", "hold(false)", "hold(true)"])
+    #expect(store.state.outboundHeld)
+}
+
 /// A `BackgroundTaskClient` whose n-th `begin` waits for `open(n)`, or for its effect's
 /// cancellation (an `AsyncStream` wait ends then), and grants 7 + n.
 private final class GatedBackgroundTask: Sendable {

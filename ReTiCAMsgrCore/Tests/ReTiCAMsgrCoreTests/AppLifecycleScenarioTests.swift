@@ -459,15 +459,12 @@ struct AppLifecycleScenarioTests {
     /// message just after. This time the outage is one a real phone sees: about 25 s in, its TCP
     /// user timeout fails the connection (`TCPConnection` sets a 24 s user timeout and keepalives),
     /// and the app redials every 5 s into a hub it cannot reach until the minute is over. Once the
-    /// connection is back, both messages should be delivered to Bob, who was online throughout.
-    /// Today the app does not hold outbound when its last interface goes down (it does on
-    /// background), so the attempts left at the failure are spent while nothing can carry them,
-    /// and both end "stored". Outside that: the app redials, nothing fails, nothing is lost, and
-    /// Bob (an iPhone registered with the hub) gets each once.
-    ///
-    /// The hold alone may not be enough: the hand-off to the node is armed at the third direct
-    /// attempt (about 20 s), before the failure is detected at about 25 s, so with a hold on
-    /// last-interface-down the messages may still end "stored" rather than "delivered".
+    /// connection is back, both messages are delivered to Bob, who was online throughout: the app
+    /// holds outbound from the moment its last interface goes down until the redial connects, so
+    /// the attempts left at the failure are not spent while nothing can carry them. The hand-off to
+    /// the node armed at the third direct attempt (about 20 s) is held too, and the direct copy's
+    /// proof on release makes the row "delivered". The app redials, nothing fails, nothing is lost,
+    /// and Bob (an iPhone registered with the hub) gets each once.
     ///
     /// The two are stored seconds apart, so Bob's app gets two "propagated" pushes, the second
     /// while the first's sync may still run; both must reach him without a periodic tick (his is
@@ -497,12 +494,8 @@ struct AppLifecycleScenarioTests {
             #expect(!alice.hubSocketIsClosed, "the app never got its connection back")
             let shortStatus = try await alice.status(of: shortHash)
             let longStatus = try await alice.status(of: longHash)
-            withKnownIssue("the app does not hold outbound when its last interface goes down, so a send made during a detected outage spends its direct attempts and is only stored") {
-                #expect(shortStatus == MessageStatus.delivered)
-            }
-            withKnownIssue("the app does not hold outbound when its last interface goes down, so a send made during a detected outage spends its direct attempts and is only stored") {
-                #expect(longStatus == MessageStatus.delivered)
-            }
+            #expect(shortStatus == MessageStatus.delivered)
+            #expect(longStatus == MessageStatus.delivered)
             #expect([MessageStatus.delivered, MessageStatus.propagated].contains(shortStatus), "short ended \(shortStatus ?? "missing")")
             #expect([MessageStatus.delivered, MessageStatus.propagated].contains(longStatus), "long ended \(longStatus ?? "missing")")
             try await world.advance(upTo: 120) { try await bob.rows(with: alice).count == 2 }
@@ -710,54 +703,61 @@ struct AppLifecycleScenarioTests {
         case backgroundedIPhone
     }
 
-    /// Alice sends Bob a short and a long message during a detected outage (as in
-    /// `aSendDuringAnOutageTheAppDetectsIsHeldAndDeliveredAfterTheRedial`), so both are stored on the
-    /// node one right after the other when her connection comes back (in this harness, in the same
-    /// instant), and the hub pushes Bob twice. The second push arrives while the sync the first
-    /// started is still running (asserted: `syncUnderWayAtPropagatedPush`); the app must still ask
-    /// (ReTiCA runs the remembered request when that sync ends). Bob has BOTH within 60 s of the
-    /// second being stored, each once. His periodic sync is off, so no tick can be what fetched it.
+    /// A friend on another LXMF app (Dana) sends Bob two messages by way of the propagation node,
+    /// as such apps let a person choose whether or not the recipient is online, three seconds apart.
+    /// The node is slow to answer for a few seconds (a loaded node, a slow link), so the sync the
+    /// first push starts has sent its list request and is still waiting when the second message is
+    /// stored and pushed (asserted: `syncUnderWayAtPropagatedPush`). That list does not hold the
+    /// second message, so the app must still ask on the second push (ReTiCA runs the remembered
+    /// request when the running sync ends). Bob has BOTH within 60 s of the second being stored, each
+    /// once, filed under Dana (whose announce he heard). His periodic sync is off, so no tick can be
+    /// what fetched it.
     ///
     /// The Mac and the backgrounded iPhone get only `.pushWake` per push: they fail if the wake holds
-    /// back during a sync. The foreground iPhone is the control: it also gets `.propagatedPush`,
-    /// which never held back, so it passes either way; it detects request doubling instead (two
-    /// requests per push must make no more than two syncs). Before the fix the second message
-    /// waited for the next tick (901 s in the reviewer's run). Bob's store is backgrounded in the
-    /// third case; its timers run, but his periodic sync is off.
+    /// back during a sync. The foreground iPhone also gets `.propagatedPush`, which never held back;
+    /// it detects request doubling instead (two requests per push must make no more than two
+    /// syncs). Before the fix the second message waited for the next tick (901 s in the reviewer's
+    /// run). Bob's store is backgrounded in the third case; its timers run, but his periodic sync is
+    /// off.
     @Test(arguments: TwoPushRecipient.allCases)
-    func twoMessagesStoredSecondsApartBothArriveOnThePushes(recipient: TwoPushRecipient) async throws {
+    func twoMessagesAFriendSendsThroughTheNodeSecondsApartBothArriveOnThePushes(recipient: TwoPushRecipient) async throws {
         try await withMainSerialExecutor {
             let world = AppWorld()
-            let alice = world.phone("alice", periodicSync: false)
             let bob = world.phone("bob", platform: recipient == .mac ? .mac : .iOS, pushRegistered: true,
                                   periodicSync: false)
+            let dana = world.correspondent("Dana")
             let node = world.propagationNode()
             let hub = world.hub()
             await hub.start()
+            await dana.start()
             await node.start()
-            await alice.launch()
             await bob.launch()
-            await alice.openChat(with: bob)
+            let danaHeardBob = await world.advance(upTo: 30) { dana.knows(bob) }
+            #expect(danaHeardBob, "Dana's app never heard Bob's announce")
+            await dana.announce()
+            let heard = await world.advance(upTo: 30) {
+                bob.store.state.node.client.endpoint.learned[dana.address] != nil
+            }
+            #expect(heard, "Bob's app never heard Dana's announce")
             if recipient == .backgroundedIPhone { await bob.background() }
             let start = world.elapsed
-            alice.loseSocket()
-            let short = TextSize.short.text(from: alice, to: bob, tag: "first ")
-            let long = TextSize.long.text(from: alice, to: bob, tag: "second ")
-            let shortHash = try await alice.send(short, to: bob)
-            await world.advance(seconds: 2)
-            let longHash = try await alice.send(long, to: bob)
-            await world.advance(seconds: 23, step: 5)
-            hub.drop(alice, refusingRedialsForSeconds: 35)
-            alice.restoreSocket()
-            await world.settle()
+            @MainActor func heldForBob() -> Int { node.store.state.pn.store.entries(forDestination: bob.address).count }
 
-            // Both stored, the second some seconds after the first: from then, 60 s.
-            let stored = try await world.advance(upTo: 300, step: 1) {
-                let a = try await alice.status(of: shortHash), b = try await alice.status(of: longHash)
-                return a == MessageStatus.propagated && b == MessageStatus.propagated
+            node.holdAnswers(forSeconds: 10)
+            let first = "dinner at eight? (first)"
+            let second = "bring the map (second)"
+            await dana.sendThroughTheNode(first, to: bob)
+            let firstStored = await world.advance(upTo: 5) { heldForBob() == 1 }
+            #expect(firstStored, "the node never stored Dana's first message")
+            await world.advance(seconds: 3)
+            await dana.sendThroughTheNode(second, to: bob)
+            // Both stored, seconds apart, before Bob has fetched either: from then, 60 s.
+            let stored = try await world.advance(upTo: 5) {
+                let fetched = try await bob.rows(with: dana)
+                return heldForBob() == 2 && fetched.isEmpty
             }
-            #expect(stored, "both were not stored on the node: the scenario's premise")
-            let arrived = try await world.advance(upTo: 60, step: 1) { try await bob.rows(with: alice).count == 2 }
+            #expect(stored, "the node did not hold both of Dana's messages before Bob fetched either: the scenario's premise")
+            let arrived = try await world.advance(upTo: 60, step: 1) { try await bob.rows(with: dana).count == 2 }
             #expect(arrived, "Bob did not have both within 60 s of the second being stored")
             #expect(bob.propagatedPushesReceived == 2)
             // The key clause: the second push met the first push's sync still running, so its wake
@@ -775,13 +775,14 @@ struct AppLifecycleScenarioTests {
                 let requests = world.packetsWritten(by: bob).filter { $0.at >= start && $0.packet.context == .request }
                 #expect(requests.count <= 6, "Bob wrote \(requests.count) requests for two pushes")
             }
-            let atBob = try await bob.rows(with: alice)
-            #expect(atBob.map(\.body).sorted() == [short, long].sorted())
+            let atBob = try await bob.rows(with: dana)
+            #expect(atBob.map(\.body).sorted() == [first, second].sorted())
             #expect(atBob.allSatisfy { $0.arrivalMethod == ArrivalMethod.propagated })
+            #expect(atBob.allSatisfy { $0.validated }, "Dana's messages were not checked against her identity")
             if recipient == .backgroundedIPhone { #expect(!bob.store.state.isForeground, "Bob opened the app") }
 
             await world.advance(seconds: 90, step: 5)
-            #expect(try await bob.rows(with: alice) == atBob, "a copy was shown twice")
+            #expect(try await bob.rows(with: dana) == atBob, "a copy was shown twice")
             #expect(node.store.state.pn.store.entries(forDestination: bob.address).isEmpty, "the node still holds one")
             await world.shutDown()
         }
