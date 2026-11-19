@@ -488,6 +488,10 @@ struct AppLifecycleScenarioTests {
             alice.restoreSocket()
             await world.settle()
             #expect(alice.hubSocketIsClosed)
+            // What Alice sees under each bubble while the connection is down: it is waiting, not
+            // "Trying again" or "Leaving it for pickup", neither of which is happening.
+            let labels = try await alice.rows(with: bob).compactMap { alice.store.state.sendStage(for: $0)?.label }
+            #expect(labels == ["Waiting for a connection…", "Waiting for a connection…"], "Alice sees \(labels)")
 
             try await world.advance(upTo: 300, step: 5) { try await bothDelivered(shortHash, longHash, on: alice) }
             #expect(alice.refusedDials >= 1, "the app never redialed while the hub refused it")

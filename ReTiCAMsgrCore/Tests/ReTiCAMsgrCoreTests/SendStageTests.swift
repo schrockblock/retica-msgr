@@ -111,6 +111,53 @@ private func row(peerHex: String = destHexUpper, isOutgoing: Bool = true, status
     #expect(stage(c) == .waitingForConnection)
 }
 
+/// Held because nothing is connected (the phone lost signal after a few tries): the bubble says it
+/// is waiting for a connection, not "Trying again (3 of 5)", which is not happening.
+/// Mutation: check the retry rule before the held rule.
+@Test func heldRetryShowsWaitingNotTryingAgain() {
+    var c = freshClient()
+    c.router.pendingDeliveries[.delivery(h)] = pending(.retrying, attempts: 3)
+    c.router.held = true
+    #expect(stage(c, .disconnected) == .waitingForConnection)
+    #expect(stage(c, .disconnected).label == "Waiting for a connection…")
+}
+
+/// Held with the copy for the node armed but not going anywhere: waiting for a connection, not
+/// "Leaving it for pickup…".
+/// Mutation: check the pickup rule before the held rule.
+@Test func heldPickupCopyShowsWaitingNotLeavingForPickup() {
+    var c = freshClient()
+    c.router.pendingPropagatedCopies = [h]
+    c.router.pendingDeliveries[.propagated(h)] = pending(.retrying, attempts: 0)
+    c.router.held = true
+    #expect(stage(c, .disconnected) == .waitingForConnection)
+}
+
+/// Held with the recipient's path request parked (the outage scenario's case): waiting for a
+/// connection, not "Looking for them…" or "Connecting…".
+/// Mutation: check the link rules before the held rule.
+@Test func heldLinkWaitShowsWaitingNotLookingForThem() {
+    var c = freshClient()
+    c.router.held = true
+    c.router.directLinks[dest] = .awaitingPath
+    #expect(stage(c, .disconnected) == .waitingForConnection)
+    c.router.directLinks[dest] = .establishing
+    #expect(stage(c, .disconnected) == .waitingForConnection)
+}
+
+/// A copy really moving while held (a transfer the hold does not stop) still shows its progress.
+/// Mutation: put the held rule above the transferring rules.
+@Test func heldButTransferringStillShowsProgress() {
+    var c = freshClient()
+    c.router.held = true
+    c.router.pendingDeliveries[.propagated(h)] = pending(.transferring, attempts: 1)
+    c.transferProgress[.propagated(h)] = 0.3
+    #expect(stage(c) == .leavingForPickup(fraction: 0.3))
+    c.router.pendingDeliveries[.delivery(h)] = pending(.transferring, attempts: 1)
+    c.transferProgress[.delivery(h)] = 0.6
+    #expect(stage(c) == .sending(fraction: 0.6))
+}
+
 /// Mutation: skip the stamp-search rule.
 @Test func stampSearchShowsPreparing() {
     var c = freshClient()

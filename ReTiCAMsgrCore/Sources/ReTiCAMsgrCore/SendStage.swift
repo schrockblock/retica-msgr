@@ -51,6 +51,13 @@ public enum SendStage: Equatable, Sendable {
         if delivery?.phase == .transferring {
             return .sending(fraction: clamped(client.transferProgress[.delivery(messageHash)]))
         }
+        if router.pendingDeliveries[.propagated(messageHash)]?.phase == .transferring {
+            return .leavingForPickup(fraction: clamped(client.transferProgress[.propagated(messageHash)]))
+        }
+        // Held (nothing connected, or the app's sockets closed for the background): no retry, link,
+        // path request or pickup copy moves until it is released, so none of those is what is
+        // happening. Only a transfer already moving (above) is.
+        if router.held { return .waitingForConnection }
         // Above the link rules: the router hands the pickup copy over from inside link
         // establishment, while the recipient's link is still parked or opening.
         if router.pendingPropagatedCopies.contains(messageHash)
@@ -65,7 +72,7 @@ public enum SendStage: Equatable, Sendable {
         if let delivery, delivery.phase == .retrying, delivery.attempts >= 2 {
             return .tryingAgain(attempt: delivery.attempts, of: LXMFDelivery.maxAttempts)
         }
-        if connection != .connected || router.held { return .waitingForConnection }
+        if connection != .connected { return .waitingForConnection }
         // `reportedPreparing`: the node said this send is waiting for the peer's stamp cost or
         // stamping, which `inFlightDeliveryStamps` does not cover (the wait).
         if reportedPreparing || client.inFlightDeliveryStamps.contains(messageHash) { return .preparing }
