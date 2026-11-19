@@ -666,7 +666,8 @@ private func holds(_ log: LockIsolated<[String]>) -> [String] {
 /// The background time runs out (held for the background) and the sockets close, so no interface
 /// is left either. Back in front with still no interface (no signal), the hold stays; the first
 /// interface up releases it, once.
-/// Mutation: the foreground releases whatever the reason → a `holdOutbound(false)` on foreground.
+/// Mutations: the foreground releases whatever the reason → a `holdOutbound(false)` on foreground;
+/// no hold on the background time's expiry → the log lacks `hold(true)` before the close.
 @MainActor @Test func aBackgroundHoldEndingWithNoInterfaceStaysHeld() async throws {
     let log = LockIsolated<[String]>([])
     let task = BackgroundTaskStub(granted: 7)
@@ -678,6 +679,9 @@ private func holds(_ log: LockIsolated<[String]>) -> [String] {
     expire()
     await store.receive(.backgroundTimeExpired)
     await store.receive(isDisconnect)
+    await store.skipReceivedActions(strict: false)
+    // The background's hold, before the sockets close (A3); the socket's own drop comes after.
+    #expect(log.value.filter { $0 != "sync" } == ["expired", "hold(true)", "disconnect"])
     await store.send(disconnected(gaefuID))
     await store.send(.foregrounded)
     await store.skipReceivedActions(strict: false)
