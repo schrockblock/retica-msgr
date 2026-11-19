@@ -26,6 +26,16 @@ private func message(from sender: Identity, to me: Identity) -> LXMessage {
     return LXMessage.unpack(built.packed)!
 }
 
+/// A message that names `sender` as its source but whose signature is junk: what anyone without
+/// the sender's key can send.
+private func forgedMessage(from sender: Identity, to me: Identity) -> LXMessage {
+    var bytes = message(from: sender, to: me).packed
+    let start = 2 * LXMessage.destinationLength
+    bytes.replaceSubrange(start..<(start + LXMessage.signatureLength),
+                          with: Data(repeating: 0x5a, count: LXMessage.signatureLength))
+    return LXMessage.unpack(bytes)!
+}
+
 @MainActor
 private func makeStore(_ db: any DatabaseWriter, identity: Identity,
                        clock: TestClock<Duration>) -> TestStoreOf<AppFeature> {
@@ -145,6 +155,55 @@ private func savedWithoutWaiting(_ db: any DatabaseWriter, _ hashes: Set<String>
     await store.finish()
     await store.skipReceivedActions(strict: false)
     #expect(try await savedLearned(db).contains(peerHash.hexString))
+}
+
+/// Someone sends messages that claim to come from a destination that has just announced, without
+/// its key. None of them is genuine, so none saves the learned table early: the announce waits for
+/// the debounce as any other does. (A flood of them would otherwise rewrite the table once each.)
+@MainActor @Test func forgedMessagesNamingAJustAnnouncedSenderSaveNothingEarly() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let clock = TestClock()
+    let me = Identity()
+    let sender = Identity()
+    let senderHash = LXMessage.deliveryHash(identityHash: sender.hash)
+    let store = makeStore(db, identity: me, clock: clock)
+
+    await store.send(.node(.client(.endpoint(.transport(.rehydrateLearnedDestinations([senderHash: learned(sender)]))))))
+    await store.send(.node(.client(.endpoint(.delegate(.pathLearned(destinationHash: senderHash, hops: 1))))))
+    for _ in 0..<3 {
+        await store.send(.node(.client(.delegate(.messageReceived(message: forgedMessage(from: sender, to: me),
+                                                                  signatureValidated: false, method: .opportunistic)))))
+    }
+    let early = try await savedWithoutWaiting(db, [senderHash.hexString])
+    #expect(!early, "a forged message saved the learned table before the debounce")
+
+    await clock.advance(by: .seconds(30))
+    await store.finish()
+    await store.skipReceivedActions(strict: false)
+    #expect(try await savedLearned(db).contains(senderHash.hexString), "the debounce did not save it")
+}
+
+/// Two snapshots of the learned and known tables, the newer one written first (an early save that
+/// overtook a debounce write already under way): the older one must not overwrite it.
+@Test func anOlderDestinationSnapshotNeverOverwritesANewerOne() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let gate = DestinationSnapshotGate()
+    let a = Identity(), b = Identity()
+    let hashA = LXMessage.deliveryHash(identityHash: a.hash)
+    let hashB = LXMessage.deliveryHash(identityHash: b.hash)
+    let older = gate.next()
+    let newer = gate.next()
+    try await writeDestinationSnapshot(learned: [hashA: learned(a), hashB: learned(b)], known: [:],
+                                       generation: newer, gate: gate, to: db)
+    try await writeDestinationSnapshot(learned: [hashA: learned(a)], known: [:],
+                                       generation: older, gate: gate, to: db)
+    #expect(try await savedLearned(db) == [hashA.hexString, hashB.hexString])
+
+    // In order, the newer one replaces the older as before.
+    let third = gate.next()
+    try await writeDestinationSnapshot(learned: [hashB: learned(b)], known: [:],
+                                       generation: third, gate: gate, to: db)
+    #expect(try await savedLearned(db) == [hashB.hexString])
 }
 
 /// The Mac app quits (it never goes to the background): what was learned in the last 30 s is saved

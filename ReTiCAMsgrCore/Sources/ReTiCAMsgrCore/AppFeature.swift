@@ -845,8 +845,8 @@ public struct AppFeature {
         /// so this saves what `.backgrounded` would (the learned and known destinations, the own
         /// ratchet ring, the drafts) before the process ends; the sockets close with the process.
         case terminating
-        /// These senders' identities were just learned and each has a stored unverified message:
-        /// save the learned table now if any of them is still in `learnedUnsaved`. Internal.
+        /// These senders' identities were just learned and verified a stored unverified message of
+        /// theirs: save the learned table now if any of them is still in `learnedUnsaved`. Internal.
         case storedSendersIdentified(Set<Data>)
         /// iOS answered the background-time request `.backgrounded` made for sends in flight: the
         /// task's id, or nil when none was granted. Internal.
@@ -1146,6 +1146,9 @@ public struct AppFeature {
     @Dependency(\.tunnelIdentityStore) var tunnelIdentityStore
     /// The network the device is on, for the dial history.
     @Dependency(\.networkPath) var networkPath
+    /// Orders this store's snapshot writes of the learned and known tables (one per store, as the
+    /// writes race only within one process). See `writeDestinationSnapshot`.
+    let destinationSnapshots = DestinationSnapshotGate()
 
     /// Path expiry for pruning `learnedDestinationRows`, taken from the library rather than copied.
     ///
@@ -1265,23 +1268,29 @@ public struct AppFeature {
             reduceDialHistory(&state, action)
             return .none
         }
-        // A message whose sender's identity is still waiting for the learned-table debounce saves
-        // the table now: the message is in the database, so a quit, crash or kill in the next 30 s
-        // must not lose the identity its signature and a reply need. At most one write per
-        // destination learned, as a write empties `learnedUnsaved`; identities learned from
-        // announces alone still wait for the debounce. Every message counts (a reaction, a group
-        // invitation), as each is stored or applied below.
+        // A verified message whose sender's identity is still waiting for the learned-table debounce
+        // saves the table now, alongside the message's own write (the main reducer's effects for
+        // the same action), so a quit, crash or kill in the next 30 s does not lose the identity its
+        // signature and a reply need. Only a valid signature counts: anyone can name a source that
+        // has just announced, and an unverified message has its own path (`.storedSendersIdentified`,
+        // once its bytes verify). At most one write per destination learned, as a write empties
+        // `learnedUnsaved`; identities learned from announces alone still wait for the debounce.
+        // Every verified message counts (a reaction, a group invitation). The write is the whole
+        // snapshot (`saveLearnedNow`), not the sender's row alone: a single-row write would be
+        // undone by an older full snapshot landing after it, which the snapshot gate prevents only
+        // between snapshots.
         Reduce { state, action in
-            guard case let .node(.client(.delegate(.messageReceived(message, _, _)))) = action,
-                  state.learnedUnsaved.contains(message.sourceHash) else { return .none }
+            guard case let .node(.client(.delegate(.messageReceived(message, validated, _)))) = action,
+                  validated, state.learnedUnsaved.contains(message.sourceHash) else { return .none }
             return saveLearnedNow(&state)
         }
         Reduce { state, action in
             switch action {
             case let .storedSendersIdentified(senders):
                 // The other order: their message came first and was stored unverified, and the
-                // identity it needs arrived after it. Bounded like the arm above: only a sender still
-                // waiting for the debounce writes.
+                // identity it needs arrived after it and verified it (`senders` holds only senders
+                // with a row that verified). Bounded like the arm above: only a sender still waiting
+                // for the debounce writes.
                 guard !state.learnedUnsaved.isDisjoint(with: senders) else { return .none }
                 return saveLearnedNow(&state)
 
@@ -1812,9 +1821,11 @@ public struct AppFeature {
                 // next flush or at backgrounding, not 30 s later.
                 let knownToWrite = state.node.client.endpoint.knownDestinations
                 state.learnedUnsaved = []
-                return .run { [database] _ in
-                    try await writeLearnedDestinations(learnedToWrite, to: database)
-                    try await writeKnownDestinations(knownToWrite, to: database)
+                let generation = destinationSnapshots.next()
+                return .run { [database, destinationSnapshots] _ in
+                    try await writeDestinationSnapshot(learned: learnedToWrite, known: knownToWrite,
+                                                       generation: generation, gate: destinationSnapshots,
+                                                       to: database)
                 }
 
             case .connectTapped:
@@ -3948,10 +3959,10 @@ public struct AppFeature {
             var changed = false
             var removed: [UUID] = []
             var groups = UnverifiedRecheck.GroupChanges()
-            let withStoredMessages = Set(checks.filter { pending.contains($0.hex) }.compactMap { Data(hexString: $0.hex) })
-            // Their identity is what these stored messages need: save it now if it is still waiting
-            // for the learned-table debounce (`.storedSendersIdentified`).
-            if !withStoredMessages.isEmpty { await send(.storedSendersIdentified(withStoredMessages)) }
+            // Senders with a stored message that verified just now: their identity is what it needs,
+            // so it is saved now if still waiting for the learned-table debounce
+            // (`.storedSendersIdentified`). A forged row (removed, nothing verified) saves nothing.
+            var verifiedSenders = Set<Data>()
             for check in checks where pending.contains(check.hex) {
                 // A pending sender's stored rows are verified or removed, so it usually changed;
                 // a blocked sender is skipped by `run` and changes nothing, and the reload below
@@ -3964,7 +3975,9 @@ public struct AppFeature {
                 removed += result.removed
                 groups.rostersChanged.formUnion(result.groups.rostersChanged)
                 groups.creatorResends.formUnion(result.groups.creatorResends)
+                if result.verified > 0, let hash = Data(hexString: check.hex) { verifiedSenders.insert(hash) }
             }
+            if !verifiedSenders.isEmpty { await send(.storedSendersIdentified(verifiedSenders)) }
             guard changed else { return }
             // As `receiveGroupControl` does for a control message verified on arrival.
             for groupHex in groups.creatorResends.sorted() { await send(.groupRosterChanged(groupHex: groupHex)) }
@@ -5499,15 +5512,55 @@ private func purgeAndReschedule(_ database: any DatabaseWriter, _ attachmentStor
 /// used for `LearnedPeerRow` and `SeenHashRow`. See `LearnedDestinationRow` for the ruling.
 /// Short form: path updates are continuous on a meshed network; per-event writes here would mean
 /// continuous disk traffic. The debounce caps that at one write per 30 s.
-private func writeLearnedDestinations(_ learned: [Data: LearnedDestination],
-                                      to database: any DatabaseWriter) async throws {
+private func writeLearnedDestinations(_ learned: [Data: LearnedDestination], _ db: Database) throws {
     let rows = learned.compactMap { hash, dest in LearnedDestinationRow(hash: hash, destination: dest) }
+    // Full replace: delete all rows, then insert the current snapshot.
+    try LearnedDestinationRow.all.delete().execute(db)
+    for row in rows {
+        try LearnedDestinationRow.insert { row }.execute(db)
+    }
+}
+
+/// Hands out snapshot generations in the order the reducer takes snapshots, and remembers the
+/// newest one written. Each snapshot write is its own effect, and GRDB runs write transactions in
+/// the order they arrive, not the order their snapshots were taken: a debounce write already under
+/// way and an early save taken just after it can land the wrong way round, and the older full
+/// replace would delete what the newer one wrote.
+final class DestinationSnapshotGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var issued = 0
+    private var written = 0
+
+    /// The generation of a snapshot taken now. Called in the reducer, where snapshots are taken.
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        issued += 1
+        return issued
+    }
+
+    /// Whether a snapshot of `generation` may be written: true, and remembered, only when it is newer
+    /// than every snapshot written so far. Called inside the write transaction, so the check and the
+    /// write are one step in GRDB's order.
+    func claim(_ generation: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation > written else { return false }
+        written = generation
+        return true
+    }
+}
+
+/// Writes one snapshot of the learned- and known-destination tables, both in one transaction, unless
+/// a newer snapshot was already written (`DestinationSnapshotGate`), which holds everything this one
+/// would.
+func writeDestinationSnapshot(learned: [Data: LearnedDestination], known: [Data: KnownDestination],
+                              generation: Int, gate: DestinationSnapshotGate,
+                              to database: any DatabaseWriter) async throws {
     try await database.write { db in
-        // Full replace: delete all rows, then insert the current snapshot.
-        try LearnedDestinationRow.all.delete().execute(db)
-        for row in rows {
-            try LearnedDestinationRow.insert { row }.execute(db)
-        }
+        guard gate.claim(generation) else { return }
+        try writeLearnedDestinations(learned, db)
+        try writeKnownDestinations(known, db)
     }
 }
 
@@ -5570,11 +5623,12 @@ extension AppFeature {
         let learned = state.node.client.endpoint.learned
         let known = state.node.client.endpoint.knownDestinations
         state.learnedUnsaved = []
+        let generation = destinationSnapshots.next()
         return .merge(
             .cancel(id: CancelID.learnedDebounce),
-            .run { [database] _ in
-                try await writeLearnedDestinations(learned, to: database)
-                try await writeKnownDestinations(known, to: database)
+            .run { [database, destinationSnapshots] _ in
+                try await writeDestinationSnapshot(learned: learned, known: known, generation: generation,
+                                                   gate: destinationSnapshots, to: database)
             }
         )
     }
@@ -5594,14 +5648,11 @@ extension AppFeature {
 /// Persist the full `knownDestinations` snapshot to `knownDestinationRows`, replacing the table
 /// atomically. Called beside `writeLearnedDestinations` on both of its paths (the debounce and
 /// `.backgrounded`); same full-replace policy. See `KnownDestinationRow`.
-private func writeKnownDestinations(_ known: [Data: KnownDestination],
-                                    to database: any DatabaseWriter) async throws {
+private func writeKnownDestinations(_ known: [Data: KnownDestination], _ db: Database) throws {
     let rows = known.compactMap { hash, dest in KnownDestinationRow(hash: hash, destination: dest) }
-    try await database.write { db in
-        try KnownDestinationRow.all.delete().execute(db)
-        for row in rows {
-            try KnownDestinationRow.insert { row }.execute(db)
-        }
+    try KnownDestinationRow.all.delete().execute(db)
+    for row in rows {
+        try KnownDestinationRow.insert { row }.execute(db)
     }
 }
 
