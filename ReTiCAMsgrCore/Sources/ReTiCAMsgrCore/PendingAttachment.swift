@@ -85,7 +85,7 @@ public enum AttachmentPreparation {
     public static func prepare(_ item: PickedItem, original: Bool, now: Date) -> Result<PendingAttachment, PreparationError> {
         if item.kind == AttachmentKind.image {
             do {
-                let encoded = try ImageEncoder.encodeJPEG(item.data, preset: original ? .original : .standard)
+                let encoded = try ImageEncoder.encodeJPEG(item.data, preset: original ? .original : .high)
                 let name = item.name.isEmpty ? imageName(at: now) : item.name
                 return .success(PendingAttachment(
                     kind: AttachmentKind.image, name: name, format: AttachmentWire.sentImageFormat,

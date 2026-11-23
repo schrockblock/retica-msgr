@@ -7,14 +7,67 @@ import CoreGraphics
 private func isRed(_ p: (r: UInt8, g: UInt8, b: UInt8)?) -> Bool { (p?.r ?? 0) > 200 && (p?.b ?? 255) < 60 }
 private func isBlue(_ p: (r: UInt8, g: UInt8, b: UInt8)?) -> Bool { (p?.b ?? 0) > 200 && (p?.r ?? 255) < 60 }
 
-@Test func imageEncoderConstantsMatchSpec() {
-    #expect(ImageEncoder.standardMaxPixels == 1280)
-    #expect(ImageEncoder.standardQuality == 0.75)
-    #expect(ImageEncoder.originalQuality == 0.92)
+/// Spec 2026-11-22: the four sizes, their caps, qualities and the menu's copy.
+@Test func imageEncoderPresetTableMatchesSpec() {
+    #expect(ImageEncoder.Preset.allCases == [.low, .medium, .high, .original])
+    #expect(ImageEncoder.Preset.allCases.map(\.rawValue) == ["low", "medium", "high", "original"])
+    #expect(ImageEncoder.Preset.allCases.map(\.maxPixels) == [320, 640, 1280, nil])
+    #expect(ImageEncoder.Preset.allCases.map(\.quality) == [0.5, 0.65, 0.75, 0.92])
+    #expect(ImageEncoder.Preset.allCases.map(\.title) == ["Low", "Medium", "High", "Original"])
+    #expect(ImageEncoder.Preset.allCases.map(\.menuTitle)
+            == ["Low (320)", "Medium (640)", "High (1280)", "Original"])
 }
 
-@Test func imageEncoderStandardDownscalesTo1280LongEdge() throws {
-    let out = try ImageEncoder.encodeJPEG(TestImages.png(width: 3000, height: 2000), preset: .standard)
+@Test func imageEncoderTargetLongEdgeNeverUpscales() {
+    #expect(ImageEncoder.Preset.low.targetLongEdge(for: 4000) == 320)
+    #expect(ImageEncoder.Preset.low.targetLongEdge(for: 100) == 100)
+    #expect(ImageEncoder.Preset.medium.targetLongEdge(for: 640) == 640)
+    #expect(ImageEncoder.Preset.original.targetLongEdge(for: 4000) == 4000)
+}
+
+@Test func imageEncoderLowAndMediumDownscaleTheLongEdge() throws {
+    let source = TestImages.png(width: 3000, height: 1500)
+    let low = try ImageEncoder.encodeJPEG(source, preset: .low)
+    #expect(low.width == 320 && low.height == 160)
+    let medium = try ImageEncoder.encodeJPEG(source, preset: .medium)
+    #expect(medium.width == 640 && medium.height == 320)
+    let tall = try ImageEncoder.encodeJPEG(TestImages.png(width: 1000, height: 4000), preset: .low)
+    #expect(tall.width == 80 && tall.height == 320)
+    let d = try #require(ImageEncoder.dimensions(of: low.data))
+    #expect(d.width == 320 && d.height == 160)
+}
+
+/// Review Focus 1: a photo already under the cap is not blown up to it. This pins the whole
+/// encode, and it passes even without `targetLongEdge`'s `min`, because ImageIO does not upscale
+/// a thumbnail past its source (checked by mutation 2026-11-23). The guard itself is covered by
+/// `imageEncoderTargetLongEdgeNeverUpscales`.
+@Test func imageEncoderSmallPhotoKeepsItsSizeAtLow() throws {
+    let out = try ImageEncoder.encodeJPEG(TestImages.png(width: 100, height: 80), preset: .low)
+    #expect(out.width == 100 && out.height == 80)
+}
+
+/// Same pixels (the source is under every cap), so only the quality differs.
+@Test func imageEncoderBytesFallWithTheSize() throws {
+    let source = TestImages.png(width: 300, height: 200)
+    let sizes = try ImageEncoder.Preset.allCases.map { try ImageEncoder.encodeJPEG(source, preset: $0).data.count }
+    #expect(sizes[0] < sizes[1])
+    #expect(sizes[1] < sizes[2])
+    #expect(sizes[2] < sizes[3])
+}
+
+/// Review Focus 2: a phone photo (stored landscape, orientation 6, with GPS) sent at Low is
+/// portrait in its pixels and carries no metadata.
+@Test func imageEncoderLowBakesOrientationAndStripsLocation() throws {
+    let source = TestImages.jpeg(width: 3000, height: 1500, orientation: 6, withGPS: true)
+    let out = try ImageEncoder.encodeJPEG(source, preset: .low)
+    #expect(out.width == 160 && out.height == 320)
+    #expect(!ImageEncoder.hasLocationOrOrientationMetadata(out.data))
+    #expect(isRed(TestImages.pixel(in: out.data, x: 140, y: 60)))
+    #expect(isBlue(TestImages.pixel(in: out.data, x: 140, y: 260)))
+}
+
+@Test func imageEncoderHighDownscalesTo1280LongEdge() throws {
+    let out = try ImageEncoder.encodeJPEG(TestImages.png(width: 3000, height: 2000), preset: .high)
     #expect(out.width == 1280)
     #expect(out.height == 853)
     #expect(ImageEncoder.containerType(of: out.data) == "public.jpeg")
@@ -22,16 +75,16 @@ private func isBlue(_ p: (r: UInt8, g: UInt8, b: UInt8)?) -> Bool { (p?.b ?? 0) 
     #expect(d.width == 1280)
     #expect(d.height == 853)
     // Portrait sources scale on the long edge too.
-    let tall = try ImageEncoder.encodeJPEG(TestImages.png(width: 1000, height: 4000), preset: .standard)
+    let tall = try ImageEncoder.encodeJPEG(TestImages.png(width: 1000, height: 4000), preset: .high)
     #expect(tall.width == 320)
     #expect(tall.height == 1280)
 }
 
 @Test func imageEncoderNeverUpscales() throws {
-    let small = try ImageEncoder.encodeJPEG(TestImages.png(width: 100, height: 80), preset: .standard)
+    let small = try ImageEncoder.encodeJPEG(TestImages.png(width: 100, height: 80), preset: .high)
     #expect(small.width == 100)
     #expect(small.height == 80)
-    let exact = try ImageEncoder.encodeJPEG(TestImages.png(width: 1280, height: 720), preset: .standard)
+    let exact = try ImageEncoder.encodeJPEG(TestImages.png(width: 1280, height: 720), preset: .high)
     #expect(exact.width == 1280)
     #expect(exact.height == 720)
 }
@@ -46,7 +99,7 @@ private func isBlue(_ p: (r: UInt8, g: UInt8, b: UInt8)?) -> Bool { (p?.b ?? 0) 
     // that is already ≤ 1280 on its long edge. The gradients in `TestImages` give the quantiser
     // something to drop, so the two sizes differ by more than header noise.
     let source = TestImages.png(width: 1200, height: 800)
-    let standard = try ImageEncoder.encodeJPEG(source, preset: .standard)
+    let standard = try ImageEncoder.encodeJPEG(source, preset: .high)
     let original = try ImageEncoder.encodeJPEG(source, preset: .original)
     #expect(original.width == standard.width && original.height == standard.height)
     #expect(original.data.count > standard.data.count)
@@ -63,7 +116,7 @@ private func isBlue(_ p: (r: UInt8, g: UInt8, b: UInt8)?) -> Bool { (p?.b ?? 0) 
     // arithmetic is wrong — not `ImageEncoder`.
     #expect(isRed(TestImages.pixel(in: source, x: 1900, y: 300)))
     #expect(isBlue(TestImages.pixel(in: source, x: 1900, y: 2700)))
-    let out = try ImageEncoder.encodeJPEG(source, preset: .standard)
+    let out = try ImageEncoder.encodeJPEG(source, preset: .high)
     #expect(out.width == 853)
     #expect(out.height == 1280)
     // The output carries no orientation tag (or 1), and the raw pixels are already rotated, so
@@ -72,7 +125,7 @@ private func isBlue(_ p: (r: UInt8, g: UInt8, b: UInt8)?) -> Bool { (p?.b ?? 0) 
     #expect(isRed(TestImages.pixel(in: out.data, x: 800, y: 300)))
     #expect(isBlue(TestImages.pixel(in: out.data, x: 800, y: 980)))
     // Sanity: an untagged source keeps left = red (read in the bright top rows).
-    let plain = try ImageEncoder.encodeJPEG(TestImages.png(width: 400, height: 200), preset: .standard)
+    let plain = try ImageEncoder.encodeJPEG(TestImages.png(width: 400, height: 200), preset: .high)
     #expect(isRed(TestImages.pixel(in: plain.data, x: 100, y: 20)))
     #expect(isBlue(TestImages.pixel(in: plain.data, x: 300, y: 20)))
 }
@@ -86,7 +139,7 @@ private func isBlue(_ p: (r: UInt8, g: UInt8, b: UInt8)?) -> Bool { (p?.b ?? 0) 
         .flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] })
     #expect(sourceProps[kCGImagePropertyGPSDictionary] != nil)
     #expect(ImageEncoder.hasLocationOrOrientationMetadata(source))
-    let standard = try ImageEncoder.encodeJPEG(source, preset: .standard)
+    let standard = try ImageEncoder.encodeJPEG(source, preset: .high)
     let original = try ImageEncoder.encodeJPEG(source, preset: .original)
     #expect(!ImageEncoder.hasLocationOrOrientationMetadata(standard.data))
     #expect(!ImageEncoder.hasLocationOrOrientationMetadata(original.data))
@@ -106,7 +159,7 @@ private func isBlue(_ p: (r: UInt8, g: UInt8, b: UInt8)?) -> Bool { (p?.b ?? 0) 
     #expect(!ImageEncoder.isDecodable(junk))
     #expect(ImageEncoder.containerType(of: junk) == nil)
     #expect(throws: ImageEncoder.Failure.undecodable) {
-        try ImageEncoder.encodeJPEG(junk, preset: .standard)
+        try ImageEncoder.encodeJPEG(junk, preset: .high)
     }
     #expect(throws: ImageEncoder.Failure.undecodable) {
         try ImageEncoder.encodeJPEG(Data(), preset: .original)

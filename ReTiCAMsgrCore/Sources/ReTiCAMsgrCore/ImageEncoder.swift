@@ -6,18 +6,54 @@ import UniformTypeIdentifiers
 /// Turns picked image bytes into the JPEG we send (spec 2026-09-28 §2). ImageIO only — no UIKit —
 /// so it lives in the core package and `swift test` covers it on macOS.
 ///
-/// Both presets bake the EXIF orientation into the pixels (Sideband ignores orientation tags) and
-/// write NO metadata (no GPS leaves the phone). `standard` scales the long edge to at most
-/// `standardMaxPixels`, never upscaling; `original` keeps the source size.
+/// Every preset bakes the EXIF orientation into the pixels (Sideband ignores orientation tags) and
+/// writes NO metadata (no GPS leaves the phone). `low`, `medium` and `high` scale the long edge to
+/// at most their `maxPixels`, never upscaling; `original` keeps the source size.
 public enum ImageEncoder {
-    public enum Preset: Equatable, Sendable {
-        case standard
-        case original
-    }
+    /// The sizes the composer offers (spec 2026-11-22). The pixel caps match MeshChatX's; the
+    /// quality falls with the size because bytes are what a LoRa link is short of. The raw value
+    /// is what the remembered choice is stored as.
+    public enum Preset: String, CaseIterable, Equatable, Sendable {
+        case low, medium, high, original
 
-    public static let standardMaxPixels = 1280
-    public static let standardQuality = 0.75
-    public static let originalQuality = 0.92
+        /// The cap on the displayed long edge; nil keeps the source size.
+        public var maxPixels: Int? {
+            switch self {
+            case .low: return 320
+            case .medium: return 640
+            case .high: return 1280
+            case .original: return nil
+            }
+        }
+
+        public var quality: Double {
+            switch self {
+            case .low: return 0.5
+            case .medium: return 0.65
+            case .high: return 0.75
+            case .original: return 0.92
+            }
+        }
+
+        public var title: String {
+            switch self {
+            case .low: return "Low"
+            case .medium: return "Medium"
+            case .high: return "High"
+            case .original: return "Original"
+            }
+        }
+
+        /// The size menu's item: the title with the cap, `Low (320)`; `Original` has none.
+        public var menuTitle: String {
+            maxPixels.map { "\(title) (\($0))" } ?? title
+        }
+
+        /// The long edge to encode at: the cap, but never more than the source has.
+        public func targetLongEdge(for longEdge: Int) -> Int {
+            maxPixels.map { min($0, longEdge) } ?? longEdge
+        }
+    }
 
     public struct Encoded: Equatable, Sendable {
         public var data: Data
@@ -38,15 +74,8 @@ public enum ImageEncoder {
     }
 
     public static func encodeJPEG(_ source: Data, preset: Preset) throws -> Encoded {
-        let maxPixels: (Int) -> Int = { longEdge in
-            switch preset {
-            case .standard: return min(standardMaxPixels, longEdge)
-            case .original: return longEdge
-            }
-        }
-        let image = try orientedImage(source, maxPixels: maxPixels)
-        let quality = preset == .standard ? standardQuality : originalQuality
-        let data = try jpegData(image, quality: quality)
+        let image = try orientedImage(source, maxPixels: preset.targetLongEdge(for:))
+        let data = try jpegData(image, quality: preset.quality)
         return Encoded(data: data, width: image.width, height: image.height)
     }
 
