@@ -3383,14 +3383,38 @@ private func pickAndLand(_ store: TestStoreOf<AppFeature>, _ clock: TestClock<Du
     store.exhaustivity = .off
 }
 
-/// The choice is remembered the moment it is made, not when its encode lands.
+/// A chosen size is remembered on the device, under the key `imageSendSize`, once its encode lands.
 @MainActor @Test func attachSendSizeChoiceIsSaved() async {
     let clock = TestClock()
+    let defaults = UserDefaults.inMemory
     let store = makeStore(try! AppDatabase.makeInMemory(), identity: Identity(), clock: clock,
-                          appStorage: .inMemory) { s in s.openPeerHex = peerA }
+                          appStorage: defaults) { s in s.openPeerHex = peerA }
     await pickAndLand(store, clock)
     await store.send(.attachmentSizeChosen(.low))
+    await clock.advance(by: .milliseconds(1))
+    await store.receive { if case .attachmentPrepared = $0 { return true }; return false }
     #expect(store.state.imageSendSize == .low)
+    #expect(defaults.string(forKey: "imageSendSize") == "low")
+}
+
+/// Final review I1 (spec: "a failed encode does not" save): a size whose encode fails is not
+/// remembered. Otherwise every later pick would start at the failing size, and with no pending
+/// photo there is no menu to change it.
+@MainActor @Test func attachSendSizeChoiceWhoseEncodeFailsIsNotSaved() async {
+    let clock = TestClock()
+    var broken = pendingImage()
+    broken.originalSource = Data("not an image".utf8)   // the re-encode cannot read this
+    let store = makeStore(try! AppDatabase.makeInMemory(), identity: Identity(), clock: clock,
+                          appStorage: .inMemory) { s in
+        s.openPeerHex = peerA
+        s.pendingAttachment = broken
+    }
+    await store.send(.attachmentSizeChosen(.original))
+    await clock.advance(by: .milliseconds(1))
+    await store.receive { if case .attachmentFailed = $0 { return true }; return false }
+    #expect(store.state.attachmentError == AttachmentPreparation.undecodableImage)
+    #expect(store.state.imageSendSize == .high)
+    #expect(store.state.attachmentSizeRequested == nil)
 }
 
 /// Review Focus 4: a photo picked after a size was chosen earlier uses that size.

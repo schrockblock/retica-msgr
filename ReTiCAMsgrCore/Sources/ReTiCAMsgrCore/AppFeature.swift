@@ -2654,8 +2654,6 @@ public struct AppFeature {
                       let source = pending.originalSource,
                       (state.attachmentSizeRequested ?? pending.imageSize) != size
                 else { return .none }
-                // Remembered at once (not when the encode lands): the next photo starts here.
-                state.$imageSendSize.withLock { $0 = size }
                 state.attachmentPreparing = true
                 state.attachmentSizeRequested = size
                 // The name is passed through so a size change never renames the photo.
@@ -2664,6 +2662,12 @@ public struct AppFeature {
                                      size: size)
 
             case let .attachmentPrepared(pending):
+                // A chosen size is remembered once its encode lands, so the next photo starts at
+                // it. One whose encode fails is not: with no pending photo there is no menu, and
+                // every later pick would fail at the same size.
+                if state.attachmentSizeRequested != nil, let size = pending.imageSize {
+                    state.$imageSendSize.withLock { $0 = size }
+                }
                 state.pendingAttachment = pending
                 state.attachmentPreparing = false
                 state.attachmentError = nil

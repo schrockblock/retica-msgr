@@ -332,6 +332,8 @@ struct AttachmentComposerBar: View {
         }
         .menuStyle(.button)
         .buttonStyle(.borderless)
+        // The label draws its own chevron; without this macOS adds the system one beside it.
+        .menuIndicator(.hidden)
         .fixedSize()
         .disabled(preparing)
         .accessibilityLabel("Image size")

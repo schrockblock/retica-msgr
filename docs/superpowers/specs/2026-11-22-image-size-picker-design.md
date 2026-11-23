@@ -61,6 +61,10 @@ two choices: 1280 px at quality 0.75, or an "Original" toggle (full size, qualit
 - The chosen size is saved on the device and used for the next photo picked in any
   conversation. A fresh install starts at High. Only an explicit menu choice saves; a failed
   encode does not.
+  - Amendment A1 (2026-11-23, final review): the size is saved when its encode lands, not when
+    it is chosen. Saving at the choice kept a size whose encode had failed, and with no pending
+    photo there is no menu to change it. A choice removed or replaced before it lands is
+    therefore not remembered either.
 - The 256 KB and 1 MB notes, the generated file name, and the wire format are unchanged.
 - The menu is shown on macOS too, where the toggle is shown today.
 
