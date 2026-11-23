@@ -253,18 +253,18 @@ struct TransferProgressBar: View {
 
 // MARK: - Composer bar
 
-/// The pending attachment above the text field: preview, name · size, size note, Original toggle
+/// The pending attachment above the text field: preview, name · size, size note, the size menu
 /// for a photo, and × to remove. Also shows the preparing spinner and the last error.
 struct AttachmentComposerBar: View {
     let pending: PendingAttachment?
     let preparing: Bool
     let error: String?
     let onRemove: () -> Void
-    let onOriginalToggled: (Bool) -> Void
+    let onSizeChosen: (ImageEncoder.Preset) -> Void
 
     @State private var preview: PlatformImage?
 
-    /// The pending preview's cache key: name, size and preset identify one encode (a toggle
+    /// The pending preview's cache key: name, size and preset identify one encode (the size menu
     /// changes the preset, a new pick the name or size). `Data.hashValue` would hash only the
     /// first 80 bytes, which two JPEGs with the same headers share.
     private var previewKey: String? {
@@ -281,12 +281,8 @@ struct AttachmentComposerBar: View {
                     if let note = AttachmentSizeNote.note(for: pending.size) {
                         Text(note).font(.caption2).foregroundStyle(.orange).lineLimit(2)
                     }
-                    if pending.isImage, pending.originalSource != nil {
-                        Toggle("Original", isOn: Binding(get: { pending.imageSize == .original }, set: onOriginalToggled))
-                            .font(.caption)
-                            .toggleStyle(.switch)
-                            .controlSize(.mini)
-                            .disabled(preparing)
+                    if pending.isImage, pending.originalSource != nil, let size = pending.imageSize {
+                        sizeMenu(size)
                     }
                 } else if preparing {
                     Text("Preparing…").font(.caption).foregroundStyle(.secondary)
@@ -313,6 +309,33 @@ struct AttachmentComposerBar: View {
             guard let pending, pending.isImage, let previewKey else { return }
             preview = await ThumbnailCache.shared.image(for: pending.data, key: previewKey, maxPixels: 160)
         }
+    }
+
+    /// The four sizes (spec 2026-11-22), the current one checked. Choosing one re-encodes the
+    /// photo, so the KB figure above it changes. Off while an encode is in flight.
+    private func sizeMenu(_ size: ImageEncoder.Preset) -> some View {
+        Menu {
+            Picker("Image size", selection: Binding(get: { size }, set: onSizeChosen)) {
+                ForEach(ImageEncoder.Preset.allCases, id: \.self) { preset in
+                    Text(preset.menuTitle).tag(preset)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 3) {
+                Text("Size: \(size.title)")
+                Image(systemName: "chevron.up.chevron.down").imageScale(.small)
+            }
+            .font(.caption)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.borderless)
+        .fixedSize()
+        .disabled(preparing)
+        .accessibilityLabel("Image size")
+        .accessibilityValue(size.title)
     }
 
     @ViewBuilder

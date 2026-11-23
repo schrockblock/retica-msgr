@@ -440,7 +440,7 @@ struct ChatView: View {
                 preparing: store.attachmentPreparing,
                 error: store.attachmentError,
                 onRemove: { store.send(.attachmentRemoved) },
-                onOriginalToggled: { store.send(.attachmentSizeChosen($0 ? .original : .high)) }
+                onSizeChosen: { store.send(.attachmentSizeChosen($0)) }
             )
         }
     }
