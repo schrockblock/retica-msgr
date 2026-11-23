@@ -497,7 +497,7 @@ private func isHold(_ on: Bool, _ action: AppFeature.Action) -> Bool {
 
 private let pendingPDF = PendingAttachment(kind: AttachmentKind.file, name: "Trail map.pdf", format: "pdf",
                                            data: Data("%PDF fake".utf8), width: nil, height: nil,
-                                           originalSource: nil, isOriginal: false)
+                                           originalSource: nil, imageSize: nil)
 
 /// Polls `condition` for at most five seconds (the caller's expectation then reports a shortfall).
 private func waitUntil(_ condition: @Sendable () -> Bool) async {

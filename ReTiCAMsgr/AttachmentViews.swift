@@ -268,7 +268,7 @@ struct AttachmentComposerBar: View {
     /// changes the preset, a new pick the name or size). `Data.hashValue` would hash only the
     /// first 80 bytes, which two JPEGs with the same headers share.
     private var previewKey: String? {
-        pending.map { "pending-\($0.name)-\($0.size)-\($0.isOriginal)" }
+        pending.map { "pending-\($0.name)-\($0.size)-\($0.imageSize?.rawValue ?? "file")" }
     }
 
     var body: some View {
@@ -282,7 +282,7 @@ struct AttachmentComposerBar: View {
                         Text(note).font(.caption2).foregroundStyle(.orange).lineLimit(2)
                     }
                     if pending.isImage, pending.originalSource != nil {
-                        Toggle("Original", isOn: Binding(get: { pending.isOriginal }, set: onOriginalToggled))
+                        Toggle("Original", isOn: Binding(get: { pending.imageSize == .original }, set: onOriginalToggled))
                             .font(.caption)
                             .toggleStyle(.switch)
                             .controlSize(.mini)

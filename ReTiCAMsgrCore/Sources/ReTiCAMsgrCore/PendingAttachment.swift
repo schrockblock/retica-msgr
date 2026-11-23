@@ -26,12 +26,13 @@ public struct PendingAttachment: Equatable, Sendable {
     public var data: Data
     public var width: Int?
     public var height: Int?
-    /// Images: the picker's bytes, kept so the Original toggle can re-encode. nil for files.
+    /// Images: the picker's bytes, kept so the size menu can re-encode. nil for files.
     public var originalSource: Data?
-    public var isOriginal: Bool
+    /// Images: the size `data` was encoded at (spec 2026-11-22). nil for files.
+    public var imageSize: ImageEncoder.Preset?
 
     public init(kind: String, name: String, format: String, data: Data, width: Int?, height: Int?,
-                originalSource: Data?, isOriginal: Bool) {
+                originalSource: Data?, imageSize: ImageEncoder.Preset?) {
         self.kind = kind
         self.name = name
         self.format = format
@@ -39,7 +40,7 @@ public struct PendingAttachment: Equatable, Sendable {
         self.width = width
         self.height = height
         self.originalSource = originalSource
-        self.isOriginal = isOriginal
+        self.imageSize = imageSize
     }
 
     public var isImage: Bool { kind == AttachmentKind.image }
@@ -82,15 +83,16 @@ public enum AttachmentPreparation {
         public init(message: String) { self.message = message }
     }
 
-    public static func prepare(_ item: PickedItem, original: Bool, now: Date) -> Result<PendingAttachment, PreparationError> {
+    /// `size` is the image size to encode at; a file ignores it and passes through unchanged.
+    public static func prepare(_ item: PickedItem, size: ImageEncoder.Preset, now: Date) -> Result<PendingAttachment, PreparationError> {
         if item.kind == AttachmentKind.image {
             do {
-                let encoded = try ImageEncoder.encodeJPEG(item.data, preset: original ? .original : .high)
+                let encoded = try ImageEncoder.encodeJPEG(item.data, preset: size)
                 let name = item.name.isEmpty ? imageName(at: now) : item.name
                 return .success(PendingAttachment(
                     kind: AttachmentKind.image, name: name, format: AttachmentWire.sentImageFormat,
                     data: encoded.data, width: encoded.width, height: encoded.height,
-                    originalSource: item.data, isOriginal: original))
+                    originalSource: item.data, imageSize: size))
             } catch ImageEncoder.Failure.encodingFailed {
                 // ImageIO read the image but could not write the JPEG: not the user's file's fault.
                 return .failure(PreparationError(message: encodingFailed))
@@ -101,7 +103,7 @@ public enum AttachmentPreparation {
         let name = AttachmentWire.sanitizedFileName(item.name)
         return .success(PendingAttachment(
             kind: AttachmentKind.file, name: name, format: AttachmentWire.fileExtension(name),
-            data: item.data, width: nil, height: nil, originalSource: nil, isOriginal: false))
+            data: item.data, width: nil, height: nil, originalSource: nil, imageSize: nil))
     }
 
     /// `IMG_yyyyMMdd_HHmmss.jpg` in UTC, so the name is the same wherever the phone is.

@@ -194,9 +194,12 @@ public struct AppFeature {
         public var pendingAttachment: PendingAttachment? = nil
         public var attachmentPreparing = false
         public var attachmentError: String? = nil
-        /// The Original value last asked for while a toggle's re-encode is in flight, nil when idle,
-        /// so toggling back before the first re-encode lands is compared with what was asked for.
-        public var attachmentOriginalRequested: Bool? = nil
+        /// The size last asked for while a size choice's re-encode is in flight, nil when idle, so
+        /// choosing the old size again before the re-encode lands is compared with what was asked for.
+        public var attachmentSizeRequested: ImageEncoder.Preset? = nil
+        /// The image size last chosen in the composer's size menu (spec 2026-11-22): every new
+        /// photo, in any conversation, is first encoded at it. High until the user picks another.
+        @Shared(.appStorage("imageSendSize")) public var imageSendSize: ImageEncoder.Preset = .high
         /// Outgoing transfer progress by message hash hex, from `deliveryProgress`: monotonic, and
         /// cleared by every terminal delivery outcome. Session-only.
         public var outgoingProgress: [String: Double] = [:]
@@ -1023,8 +1026,8 @@ public struct AppFeature {
         case attachmentFailed(String)
         /// The × on the attachment bar.
         case attachmentRemoved
-        /// The Original toggle on a pending photo: re-encode from the picker's bytes.
-        case attachmentOriginalToggled(Bool)
+        /// The size menu on a pending photo: remember the size and re-encode from the picker's bytes.
+        case attachmentSizeChosen(ImageEncoder.Preset)
         /// Long-press → Cancel Send on an outgoing message still sending.
         case cancelSendTapped(Message.ID)
         /// Long-press → Retry on an outgoing message that failed (brief 2026-10-21): a one-to-one
@@ -2060,7 +2063,7 @@ public struct AppFeature {
                 state.pendingAttachment = nil
                 state.attachmentPreparing = false
                 state.attachmentError = nil
-                state.attachmentOriginalRequested = nil
+                state.attachmentSizeRequested = nil
                 return .merge(
                     .cancel(id: CancelID.attachmentPreparation),
                     .run { [database, attachmentStore, attachmentCacheEvictor, now = date.now] send in
@@ -2095,7 +2098,7 @@ public struct AppFeature {
                 state.pendingAttachment = nil
                 state.attachmentPreparing = false
                 state.attachmentError = nil
-                state.attachmentOriginalRequested = nil
+                state.attachmentSizeRequested = nil
                 return .cancel(id: CancelID.attachmentPreparation)
 
             case let .deleteConversation(key, isGroup):
@@ -2135,7 +2138,7 @@ public struct AppFeature {
                 state.pendingAttachment = nil
                 state.attachmentPreparing = false
                 state.attachmentError = nil
-                state.attachmentOriginalRequested = nil
+                state.attachmentSizeRequested = nil
                 // No first-view stamp and no purge: timers are one-to-one only in v1.
                 return .merge(
                     .cancel(id: CancelID.attachmentPreparation),
@@ -2186,7 +2189,7 @@ public struct AppFeature {
                 state.pendingAttachment = nil
                 state.attachmentPreparing = false
                 state.attachmentError = nil
-                state.attachmentOriginalRequested = nil
+                state.attachmentSizeRequested = nil
                 let reachable = others.intersection(state.reachablePeers)
                 let identity = state.identity
                 let myName = state.myName
@@ -2352,7 +2355,7 @@ public struct AppFeature {
                 state.pendingAttachment = nil
                 state.attachmentPreparing = false
                 state.attachmentError = nil
-                state.attachmentOriginalRequested = nil
+                state.attachmentSizeRequested = nil
                 return .merge(
                     .cancel(id: CancelID.attachmentPreparation),
                     .run { [database, attachmentStore, attachmentCacheEvictor, now = date.now] send in
@@ -2631,8 +2634,8 @@ public struct AppFeature {
                 state.pendingAttachment = nil
                 state.attachmentError = nil
                 state.attachmentPreparing = true
-                state.attachmentOriginalRequested = nil
-                return prepareEffect(item, original: false)
+                state.attachmentSizeRequested = nil
+                return prepareEffect(item, size: state.imageSendSize)
 
             case let .attachmentLoadStarted(peerHex):
                 // The spinner shows while the picker reads (an iCloud photo can take a while). Any
@@ -2641,35 +2644,37 @@ public struct AppFeature {
                 state.pendingAttachment = nil
                 state.attachmentError = nil
                 state.attachmentPreparing = true
-                state.attachmentOriginalRequested = nil
+                state.attachmentSizeRequested = nil
                 return .cancel(id: CancelID.attachmentPreparation)
 
-            case let .attachmentOriginalToggled(original):
-                // Compared with the value last ASKED for while a re-encode is in flight, so toggling
-                // back before it lands is not mistaken for "already in that state".
+            case let .attachmentSizeChosen(size):
+                // Compared with the size last ASKED for while a re-encode is in flight, so choosing
+                // the old size again before it lands is not mistaken for "already that size".
                 guard let pending = state.pendingAttachment, pending.isImage,
                       let source = pending.originalSource,
-                      (state.attachmentOriginalRequested ?? pending.isOriginal) != original
+                      (state.attachmentSizeRequested ?? pending.imageSize) != size
                 else { return .none }
+                // Remembered at once (not when the encode lands): the next photo starts here.
+                state.$imageSendSize.withLock { $0 = size }
                 state.attachmentPreparing = true
-                state.attachmentOriginalRequested = original
-                // The name is passed through so a toggle never renames the photo.
+                state.attachmentSizeRequested = size
+                // The name is passed through so a size change never renames the photo.
                 return prepareEffect(PickedItem(kind: AttachmentKind.image, name: pending.name, data: source,
                                                 peerHex: state.openPeerHex ?? ""),
-                                     original: original)
+                                     size: size)
 
             case let .attachmentPrepared(pending):
                 state.pendingAttachment = pending
                 state.attachmentPreparing = false
                 state.attachmentError = nil
-                state.attachmentOriginalRequested = nil
+                state.attachmentSizeRequested = nil
                 return .none
 
             case let .attachmentFailed(reason):
                 state.pendingAttachment = nil
                 state.attachmentPreparing = false
                 state.attachmentError = reason
-                state.attachmentOriginalRequested = nil
+                state.attachmentSizeRequested = nil
                 // The view sends this too (a picker read failed) while an earlier pick may still be
                 // encoding: stop it, or its late result would replace the error. Harmless when the
                 // preparation itself sent it.
@@ -2679,7 +2684,7 @@ public struct AppFeature {
                 state.pendingAttachment = nil
                 state.attachmentPreparing = false
                 state.attachmentError = nil
-                state.attachmentOriginalRequested = nil
+                state.attachmentSizeRequested = nil
                 return .cancel(id: CancelID.attachmentPreparation)
 
             case let .attachmentSendFailed(draft):
@@ -4583,10 +4588,10 @@ public struct AppFeature {
     }
 
     /// Encodes a picked item off the main thread (spec §3). One preparation at a time: a newer
-    /// pick or Original toggle cancels the one in flight (`cancelInFlight`), and Remove, leaving or
+    /// pick or size choice cancels the one in flight (`cancelInFlight`), and Remove, leaving or
     /// switching the thread, and Send cancel it too, so a late result can never replace or
     /// resurrect the pending attachment (a cancelled effect's `send` is dropped).
-    private func prepareEffect(_ item: PickedItem, original: Bool) -> Effect<Action> {
+    private func prepareEffect(_ item: PickedItem, size: ImageEncoder.Preset) -> Effect<Action> {
         let now = date.now
         return .run { [clock] send in
             // A real (clock-driven, not cooperative-yield) suspension point BEFORE the encode:
@@ -4598,7 +4603,7 @@ public struct AppFeature {
             // throws `CancellationError` once cancelled; `Effect.run` swallows that silently, so
             // the function simply returns and the cancelled `send` below is never reached.
             try await clock.sleep(for: .milliseconds(1))
-            let result = AttachmentPreparation.prepare(item, original: original, now: now)
+            let result = AttachmentPreparation.prepare(item, size: size, now: now)
             // The encode itself is synchronous with no suspension point, so a cancel arriving
             // WHILE it runs can't be caught mid-flight — check again here: a cancel during a long
             // encode must not deliver either.

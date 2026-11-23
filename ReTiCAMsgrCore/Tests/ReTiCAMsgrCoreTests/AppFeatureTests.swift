@@ -18,16 +18,25 @@ import struct ReTiCAMsgrCore.Attachment
 private func makeStore(_ db: any DatabaseWriter, identity: Identity,
                        attachmentStore: AttachmentStore? = nil,
                        clock: TestClock<Duration>? = nil,
+                       appStorage: UserDefaults? = nil,
                        configure: ((inout AppFeature.State) -> Void)? = nil) -> TestStoreOf<AppFeature> {
     // This test's own process memory (see `TestMemory`).
     let memory = TestMemory()
-    var initial = memory.state { AppFeature.State(identity: identity) }
+    // `appStorage`: a test that WRITES an `@Shared(.appStorage)` key (the remembered image size)
+    // passes its own defaults, or the value would leak into every later test in the process. The
+    // State is built inside `withDependencies` because a key binds its store when initialised.
+    var initial = withDependencies {
+        if let appStorage { $0.defaultAppStorage = appStorage }
+    } operation: {
+        memory.state { AppFeature.State(identity: identity) }
+    }
     initial.autoInterfaceAvailable = false   // hermetic: no AutoInterface slot
     configure?(&initial)
     let store = TestStore(initialState: initial) {
         AppFeature()
     } withDependencies: {
         memory.apply(to: &$0)
+        if let appStorage { $0.defaultAppStorage = appStorage }
         $0.badge = .ignored
         $0.defaultDatabase = db
         $0.attachmentStore = attachmentStore ?? AttachmentStore.testValue
@@ -3308,12 +3317,20 @@ private let attachPNG = TestImages.png(width: 1600, height: 1200)
 
 private func pendingImage(_ data: Data = TestImages.jpeg(width: 40, height: 30)) -> PendingAttachment {
     PendingAttachment(kind: AttachmentKind.image, name: "IMG_20231114_221320.jpg", format: "jpeg", data: data,
-                      width: 40, height: 30, originalSource: data, isOriginal: false)
+                      width: 40, height: 30, originalSource: data, imageSize: .high)
 }
 
 private func pendingFile(name: String = "Trail map.pdf", data: Data = Data("%PDF fake".utf8)) -> PendingAttachment {
     PendingAttachment(kind: AttachmentKind.file, name: name, format: "pdf", data: data,
-                      width: nil, height: nil, originalSource: nil, isOriginal: false)
+                      width: nil, height: nil, originalSource: nil, imageSize: nil)
+}
+
+/// The pick → 1 ms → prepared sequence every size test starts from.
+@MainActor
+private func pickAndLand(_ store: TestStoreOf<AppFeature>, _ clock: TestClock<Duration>) async {
+    await store.send(.attachmentPicked(PickedItem(kind: AttachmentKind.image, name: "", data: attachPNG, peerHex: peerA)))
+    await clock.advance(by: .milliseconds(1))
+    await store.receive { if case .attachmentPrepared = $0 { return true }; return false }
 }
 
 @MainActor @Test func attachSendPickingAnImagePreparesAStandardJPEG() async {
@@ -3330,40 +3347,83 @@ private func pendingFile(name: String = "Trail map.pdf", data: Data = Data("%PDF
     #expect(p.width == 1280)
     #expect(p.height == 960)
     #expect(p.originalSource == attachPNG)
-    #expect(p.isOriginal == false)
+    #expect(p.imageSize == .high)   // a fresh install starts at High
     #expect(ImageEncoder.containerType(of: p.data) == "public.jpeg")
     #expect(!store.state.attachmentPreparing)
     #expect(store.state.attachmentError == nil)
 }
 
-@MainActor @Test func attachSendOriginalToggleReencodesFromTheSource() async {
+/// Spec 2026-11-22: each size in the menu re-encodes the picker's bytes at its own cap.
+@MainActor @Test func attachSendSizeChoiceReencodesFromTheSource() async {
     let clock = TestClock()
-    let store = makeStore(try! AppDatabase.makeInMemory(), identity: Identity(), clock: clock) { s in s.openPeerHex = peerA }
-    await store.send(.attachmentPicked(PickedItem(kind: AttachmentKind.image, name: "", data: attachPNG, peerHex: peerA)))
-    await clock.advance(by: .milliseconds(1))
-    await store.receive { if case .attachmentPrepared = $0 { return true }; return false }
-    await store.send(.attachmentOriginalToggled(true))
-    #expect(store.state.attachmentPreparing)
-    await clock.advance(by: .milliseconds(1))
-    await store.receive { if case .attachmentPrepared = $0 { return true }; return false }
-    #expect(store.state.pendingAttachment?.width == 1600)
-    #expect(store.state.pendingAttachment?.height == 1200)
-    #expect(store.state.pendingAttachment?.isOriginal == true)
-    #expect(store.state.pendingAttachment?.name == "IMG_20231114_221320.jpg")   // the name is kept
-    await store.send(.attachmentOriginalToggled(false))
-    await clock.advance(by: .milliseconds(1))
-    await store.receive { if case .attachmentPrepared = $0 { return true }; return false }
-    #expect(store.state.pendingAttachment?.width == 1280)
-    #expect(store.state.pendingAttachment?.height == 960)
-    // Toggling to the state it is already in, or with a file pending, does nothing.
+    let store = makeStore(try! AppDatabase.makeInMemory(), identity: Identity(), clock: clock,
+                          appStorage: .inMemory) { s in s.openPeerHex = peerA }
+    await pickAndLand(store, clock)
+    let expected: [(ImageEncoder.Preset, Int, Int)] = [
+        (.original, 1600, 1200), (.low, 320, 240), (.medium, 640, 480), (.high, 1280, 960),
+    ]
+    for (size, width, height) in expected {
+        await store.send(.attachmentSizeChosen(size))
+        #expect(store.state.attachmentPreparing)
+        await clock.advance(by: .milliseconds(1))
+        await store.receive { if case .attachmentPrepared = $0 { return true }; return false }
+        #expect(store.state.pendingAttachment?.width == width)
+        #expect(store.state.pendingAttachment?.height == height)
+        #expect(store.state.pendingAttachment?.imageSize == size)
+        #expect(store.state.pendingAttachment?.name == "IMG_20231114_221320.jpg")   // the name is kept
+    }
+    // Choosing the size it already has does nothing.
     store.exhaustivity = .on
-    await store.send(.attachmentOriginalToggled(false))
+    await store.send(.attachmentSizeChosen(.high))
     await store.send(.attachmentRemoved) {
         $0.pendingAttachment = nil
         $0.attachmentPreparing = false
         $0.attachmentError = nil
     }
     store.exhaustivity = .off
+}
+
+/// The choice is remembered the moment it is made, not when its encode lands.
+@MainActor @Test func attachSendSizeChoiceIsSaved() async {
+    let clock = TestClock()
+    let store = makeStore(try! AppDatabase.makeInMemory(), identity: Identity(), clock: clock,
+                          appStorage: .inMemory) { s in s.openPeerHex = peerA }
+    await pickAndLand(store, clock)
+    await store.send(.attachmentSizeChosen(.low))
+    #expect(store.state.imageSendSize == .low)
+}
+
+/// Review Focus 4: a photo picked after a size was chosen earlier uses that size.
+@MainActor @Test func attachSendNextPickUsesTheSavedSize() async {
+    let clock = TestClock()
+    let store = makeStore(try! AppDatabase.makeInMemory(), identity: Identity(), clock: clock,
+                          appStorage: .inMemory) { s in
+        s.openPeerHex = peerA
+        s.$imageSendSize.withLock { $0 = .low }
+    }
+    await pickAndLand(store, clock)
+    let p = try! #require(store.state.pendingAttachment)
+    #expect(p.width == 320 && p.height == 240)
+    #expect(p.imageSize == .low)
+}
+
+/// Review Focus 3: with a file pending, or nothing pending, a size choice changes nothing and
+/// does not overwrite the remembered size.
+@MainActor @Test func attachSendSizeChoiceWithoutAPendingPhotoSavesNothing() async {
+    for pending in [pendingFile(), nil] {
+        let store = makeStore(try! AppDatabase.makeInMemory(), identity: Identity(),
+                              appStorage: .inMemory) { s in
+            s.openPeerHex = peerA
+            s.pendingAttachment = pending
+            s.$imageSendSize.withLock { $0 = .medium }
+        }
+        store.exhaustivity = .on
+        await store.send(.attachmentSizeChosen(.low))
+        store.exhaustivity = .off
+        #expect(store.state.imageSendSize == .medium)
+        #expect(!store.state.attachmentPreparing)
+        #expect(store.state.pendingAttachment == pending)
+    }
 }
 
 @MainActor @Test func attachSendPickingAFilePassesThrough() async {
@@ -3380,6 +3440,7 @@ private func pendingFile(name: String = "Trail map.pdf", data: Data = Data("%PDF
     #expect(p.data == bytes)
     #expect(p.width == nil && p.height == nil)
     #expect(p.originalSource == nil)
+    #expect(p.imageSize == nil)   // a file has no size to choose
     #expect(p.size == bytes.count)
 }
 
@@ -3637,29 +3698,30 @@ private func pendingFile(name: String = "Trail map.pdf", data: Data = Data("%PDF
     #expect(leftovers.isEmpty)
 }
 
-/// T7-m3: toggling back while the first toggle's re-encode is still in flight wins. The guard
-/// compares with the value last asked for, not the stale pending one.
-@MainActor @Test func attachSendToggleBackWhilePreparingWins() async {
+/// T7-m3 and Review Focus 5: choosing the old size again while the first choice's re-encode is
+/// still in flight wins, and is what is remembered. The guard compares with the size last asked
+/// for, not the stale pending one.
+@MainActor @Test func attachSendChoosingBackWhilePreparingWins() async {
     let clock = TestClock()
-    let store = makeStore(try! AppDatabase.makeInMemory(), identity: Identity(), clock: clock) { s in s.openPeerHex = peerA }
-    await store.send(.attachmentPicked(PickedItem(kind: AttachmentKind.image, name: "", data: attachPNG, peerHex: peerA)))
-    await clock.advance(by: .milliseconds(1))
-    await store.receive { if case .attachmentPrepared = $0 { return true }; return false }
-    await store.send(.attachmentOriginalToggled(true))    // not advanced: still preparing
-    await store.send(.attachmentOriginalToggled(false))   // back again before it lands
+    let store = makeStore(try! AppDatabase.makeInMemory(), identity: Identity(), clock: clock,
+                          appStorage: .inMemory) { s in s.openPeerHex = peerA }
+    await pickAndLand(store, clock)
+    await store.send(.attachmentSizeChosen(.original))   // not advanced: still preparing
+    await store.send(.attachmentSizeChosen(.high))       // back again before it lands
     await clock.advance(by: .milliseconds(1))
     await store.receive {
-        if case let .attachmentPrepared(p) = $0 { return p.isOriginal == false && p.width == 1280 }
+        if case let .attachmentPrepared(p) = $0 { return p.imageSize == .high && p.width == 1280 }
         return false
     }
-    // Exhaustive probe: nothing else arrives (the toggle-to-Original encode was cancelled).
+    // Exhaustive probe: nothing else arrives (the encode at Original was cancelled).
     store.exhaustivity = .on
     await store.finish()
     await store.send(.replyCancelled)
     store.exhaustivity = .off
-    #expect(store.state.pendingAttachment?.isOriginal == false)
+    #expect(store.state.pendingAttachment?.imageSize == .high)
     #expect(store.state.pendingAttachment?.width == 1280)
-    #expect(store.state.attachmentOriginalRequested == nil)
+    #expect(store.state.attachmentSizeRequested == nil)
+    #expect(store.state.imageSendSize == .high)
 }
 
 /// I-1: a picker read that outlived conversation A's chat view must not land in B's composer,
