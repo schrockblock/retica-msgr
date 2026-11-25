@@ -183,16 +183,12 @@ private func settle(_ store: TestStoreOf<AppFeature>) async {
     let ratchet = try #require(Identity.ratchetPublicKey(privateKey: SecureRandom.bytes(32)))
     let received = testNow.addingTimeInterval(-3600)
 
-    // --- Session 1: Transport knows the peer's ratchet; backgrounding writes the table ---
-    let store1 = ratchetStore(db, identity: me, ratchets: .inert)
-    await store1.send(.node(.client(.endpoint(.transport(.rehydrateKnownDestinations([peerHash: KnownDestination(
-        identity: peer, appData: nil, lastHeard: testNow, ratchet: ratchet, ratchetReceived: received)]))))))
-    #expect(store1.state.node.client.endpoint.knownDestinations[peerHash]?.ratchet == ratchet,
-            "precondition: Transport accepted the seeded ratchet")
-    await store1.send(.backgrounded)
-    // `finish()` (in `settle`) waits for every in-flight effect, the flush's write included, so the
-    // table is written once it returns. No sleep.
-    await settle(store1)
+    // --- Session 1: the peer's known row, ratchet included, is saved through the destination
+    // store (as the library's Save after the peer's announce does) and flushed ---
+    let destinations = DestinationStore.database(db)
+    await destinations.save([DestinationStore.Record(hash: peerHash, known: KnownDestination(
+        identity: peer, appData: nil, lastHeard: testNow, ratchet: ratchet, ratchetReceived: received))])
+    await destinations.flush()
 
     let row = try #require(try await db.read { try KnownDestinationRow.all.fetchAll($0) }.first)
     #expect(row.ratchetHex == ratchet.hexString)

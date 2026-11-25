@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import ComposableArchitecture
 import GRDB
 import SQLiteData
 import StructuredQueriesCore
@@ -217,4 +218,23 @@ private func makeSeed() -> (Identity, Data) {
         Issue.record("expected ready: \(runtime.state)")
         return
     }
+}
+
+/// The running app saves destinations to its own database (stage 2 of human-scale state): the
+/// store it builds has the GRDB destination store installed, not the library's in-memory default,
+/// under which everything would seem to work and nothing would be saved.
+@MainActor
+@Test func appRuntimeSavesDestinationsToItsDatabase() async throws {
+    let f = try Fixture()
+    f.runtime.build()
+    let alice = Identity()
+    let aliceAddress = toHex(LXMessage.deliveryHash(identityHash: alice.hash))
+    f.runtime.store?.send(.scannedContactKey(ScannedContact(addressHex: aliceAddress, publicKey: alice.publicKey)))
+    var rows: [KnownDestinationRow] = []
+    for _ in 0..<500 {
+        rows = try await f.database.read { try KnownDestinationRow.all.fetchAll($0) }
+        if !rows.isEmpty { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(rows.map(\.publicKeyHex) == [toHex(alice.publicKey)])
 }

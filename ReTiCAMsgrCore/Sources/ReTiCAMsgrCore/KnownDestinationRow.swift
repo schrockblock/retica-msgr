@@ -12,14 +12,13 @@ import ReTiCATransport
 /// PATH after a relaunch but not this table, so without it the cost is forgotten: the first link to
 /// an enforcing peer goes out unstamped and fails until that peer announces again.
 ///
-/// **Write policy.** The same debounced full-snapshot write as `LearnedDestinationRow`: written
-/// alongside the learned table by the ~30 s debounce (`._flushLearnedDestinations`) and by the
-/// immediate flush on `.backgrounded`. See `LearnedDestinationRow` for why this is debounced, not
-/// per-event.
+/// **Write policy.** Written only by the destination store (`DestinationStore.database`): the row
+/// Transport saves after every valid announce (including one that does not win the path) is
+/// buffered, merged per destination and upserted in short batches. See `LearnedDestinationRow`.
 ///
 /// **Expiry.** `knownDestinations` is swept by `Transport.maintenanceTick` on
-/// `Transport.knownDestinationExpiry`. This table is pruned at launch, BEFORE the read, on the same
-/// cutoff, so a destination heard once does not stay on disk forever.
+/// `Transport.knownDestinationExpiry`. The store deletes rows past the same cutoff at launch,
+/// BEFORE the read, and every few hours, so a destination heard once does not stay on disk forever.
 /// `Transport.rehydrateKnownDestinations` applies the cutoff again, drops future-dated rows and rows
 /// for our own destinations, and never overwrites a fresher live entry.
 @Table

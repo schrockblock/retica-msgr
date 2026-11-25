@@ -247,11 +247,6 @@ public struct AppFeature {
         /// none is spent (a send stays "sending"). Lifted only by an `interfaceConnected`, never by
         /// the foreground. Also set at launch, before any interface has come up. Session-only.
         var heldForNoInterface = false
-        /// Destinations whose path or identity was learned (`pathLearned`) since the learned table
-        /// was last written: what the 30 s debounce is waiting to save. A message from one of them
-        /// saves the table at once (`saveLearnedNow`), so the sender's identity reaches the database
-        /// with their message. Emptied by every write of the table. Session-only.
-        var learnedUnsaved: Set<Data> = []
         /// The propagation sync state as the library last reported it. Only the library sets it: a
         /// sync request, a connect or a foreground leaves it as it is until the next report. Not persisted.
         public var propagationSyncState: LXMFRouter.PropagationTransferState = .idle
@@ -849,7 +844,7 @@ public struct AppFeature {
         /// ratchet ring, the drafts) before the process ends; the sockets close with the process.
         case terminating
         /// These senders' identities were just learned and verified a stored unverified message of
-        /// theirs: save the learned table now if any of them is still in `learnedUnsaved`. Internal.
+        /// theirs: save their rows from state through the destination store and flush it. Internal.
         case storedSendersIdentified(Set<Data>)
         /// iOS answered the background-time request `.backgrounded` made for sends in flight: the
         /// task's id, or nil when none was granted. Internal.
@@ -1059,15 +1054,9 @@ public struct AppFeature {
         /// Restore `Transport.State.learned` from the previous session so that after a cold start
         /// the node can route to known destinations without waiting for re-announces.
         ///
-        /// Sent on launch after pruning and reading the `learnedDestinationRows` table. Forwarded to
+        /// Sent on launch after the store's expiry and a read of the `learnedDestinationRows` table. Forwarded to
         /// Transport via `.node(.client(.endpoint(.transport(.rehydrateLearnedDestinations))))`.
         case rehydrateLearnedDestinations([Data: LearnedDestination])
-        /// The debounce timer fired — write the current `learned` table to the database.
-        ///
-        /// Internal: only ever sent by the 30 s debounce effect or by `.backgrounded` flush.
-        /// Not part of the public-facing action surface; callers should send `.backgrounded` for
-        /// an explicit flush.
-        case _flushLearnedDestinations
         /// Internal: the launch pass found stored unverified rows from these senders (hex). Each
         /// whose identity is now in `endpoint.learned` is re-checked (spec 2026-10-28).
         case _recheckUnverified([String])
@@ -1110,9 +1099,9 @@ public struct AppFeature {
 
     /// Effect cancel IDs for this reducer.
     private enum CancelID: Hashable {
-        /// The running debounce timer for learned-destination persistence.
-        /// Cancelled and restarted on every `.pathLearned`; cancelled on `.backgrounded` flush.
-        case learnedDebounce
+        /// The repeating expiry of stored destination rows (`destinationExpiryInterval`), armed at
+        /// launch for the life of the store.
+        case destinationExpiry
         /// The one in-flight preparation (photo encode) of a picked attachment.
         case attachmentPreparation
         /// The 20 s timeout of the in-flight push-registration attempt (spec amendment A2).
@@ -1149,11 +1138,25 @@ public struct AppFeature {
     @Dependency(\.tunnelIdentityStore) var tunnelIdentityStore
     /// The network the device is on, for the dial history.
     @Dependency(\.networkPath) var networkPath
-    /// Orders this store's snapshot writes of the learned and known tables (one per store, as the
-    /// writes race only within one process). See `writeDestinationSnapshot`.
-    let destinationSnapshots = DestinationSnapshotGate()
+    /// Where the destination rows Transport and LXMFNode change are saved (stage 2 of human-scale
+    /// state). The app installs `DestinationStore.database`; it is the only writer of
+    /// `learnedDestinationRows`, `knownDestinationRows` and `learnedPeerRows`.
+    @Dependency(\.destinationStore) var destinationStore
 
-    /// Path expiry for pruning `learnedDestinationRows`, taken from the library rather than copied.
+    /// How often stored destination rows past their cut-offs are deleted while the app runs (they
+    /// are also deleted at launch, before the restores read them).
+    static let destinationExpiryInterval: Duration = .seconds(6 * 60 * 60)
+
+    /// The cut-offs before which stored destination rows are deleted, the library's own expiries
+    /// before `now`: paths by `Transport.pathExpiry`, known rows by `Transport.knownDestinationExpiry`,
+    /// learned peers by `LXMFNode.stampCostExpiry`.
+    static func destinationCutoffs(now: Date) -> DestinationStore.Cutoffs {
+        DestinationStore.Cutoffs(learnedBefore: now.addingTimeInterval(-AppFeature.pathExpiry),
+                                 knownBefore: now.addingTimeInterval(-AppFeature.knownDestinationExpiry),
+                                 peersBefore: now.addingTimeInterval(-LXMFNode.stampCostExpiry))
+    }
+
+    /// Path expiry for expiring `learnedDestinationRows`, taken from the library rather than copied.
     ///
     /// This was briefly a local `60 * 60 * 24 * 7` behind a "must be kept in sync" comment, because
     /// `Transport.pathExpiry` was `internal`. It is now `public` precisely so this file does not
@@ -1161,7 +1164,7 @@ public struct AppFeature {
     /// produced a real stamp-cost bug in this project.
     static var pathExpiry: TimeInterval { Transport.pathExpiry }
 
-    /// Expiry for pruning `knownDestinationRows`, taken from the library for the same reason.
+    /// Expiry for expiring `knownDestinationRows`, taken from the library for the same reason.
     static var knownDestinationExpiry: TimeInterval { Transport.knownDestinationExpiry }
 
     /// Request path for the public-key exchange this device ANSWERS (older builds of this app send
@@ -1271,31 +1274,30 @@ public struct AppFeature {
             reduceDialHistory(&state, action)
             return .none
         }
-        // A verified message whose sender's identity is still waiting for the learned-table debounce
-        // saves the table now, alongside the message's own write (the main reducer's effects for
-        // the same action), so a quit, crash or kill in the next 30 s does not lose the identity its
-        // signature and a reply need. Only a valid signature counts: anyone can name a source that
-        // has just announced, and an unverified message has its own path (`.storedSendersIdentified`,
-        // once its bytes verify). At most one write per destination learned, as a write empties
-        // `learnedUnsaved`; identities learned from announces alone still wait for the debounce.
-        // Every verified message counts (a reaction, a group invitation). The write is the whole
-        // snapshot (`saveLearnedNow`), not the sender's row alone: a single-row write would be
-        // undone by an older full snapshot landing after it, which the snapshot gate prevents only
-        // between snapshots.
-        Reduce { state, action in
-            guard case let .node(.client(.delegate(.messageReceived(message, validated, _)))) = action,
-                  validated, state.learnedUnsaved.contains(message.sourceHash) else { return .none }
-            return saveLearnedNow(&state)
+        // A verified message writes its sender's rows now, alongside the message's own write, so a
+        // quit, crash or kill within the store's flush interval does not lose the identity its
+        // signature and a reply need. The sender's announce was reduced before their message could
+        // verify, so that announce's Save is already in the store's buffer: a flush writes it. Only
+        // a valid signature counts: anyone can name a source that has just announced, and an
+        // unverified message has its own path (`.storedSendersIdentified`, once its bytes verify).
+        Reduce { _, action in
+            guard case let .node(.client(.delegate(.messageReceived(_, validated, _)))) = action, validated
+            else { return .none }
+            return .run { [destinationStore] _ in await destinationStore.flush() }
         }
         Reduce { state, action in
             switch action {
             case let .storedSendersIdentified(senders):
                 // The other order: their message came first and was stored unverified, and the
                 // identity it needs arrived after it and verified it (`senders` holds only senders
-                // with a row that verified). Bounded like the arm above: only a sender still waiting
-                // for the debounce writes.
-                guard !state.learnedUnsaved.isDisjoint(with: senders) else { return .none }
-                return saveLearnedNow(&state)
+                // with a row that verified). The announce that brought the identity also started
+                // its own Save, in a separate effect with no ordering against this one, so the
+                // senders' rows are read from state and saved here before the flush.
+                let records = senders.map { state.node.client.destinationRecord(for: $0) }
+                return .run { [destinationStore] _ in
+                    await destinationStore.save(records)
+                    await destinationStore.flush()
+                }
 
             case .onLaunch:
                 // The service node's peering config comes from the stored settings before anything
@@ -1344,7 +1346,15 @@ public struct AppFeature {
                     }
                 }
                 .cancellable(id: CancelID.reannounce, cancelInFlight: true)
-                return .merge(reannounce, .concatenate(
+                // Stored destination rows past their cut-offs are deleted at launch (in the known
+                // restore below) and then every `destinationExpiryInterval` while the app runs.
+                let destinationExpiry: Effect<Action> = .run { [clock, date, destinationStore] _ in
+                    for await _ in clock.timer(interval: AppFeature.destinationExpiryInterval) {
+                        await destinationStore.expire(AppFeature.destinationCutoffs(now: date.now))
+                    }
+                }
+                .cancellable(id: CancelID.destinationExpiry, cancelInFlight: true)
+                return .merge(reannounce, destinationExpiry, .concatenate(
                     launchHold,
                     // The tunnel identity likewise reaches Transport before `.endpoint(.start)`: a TCP
                     // client synthesizes its tunnel on connect, and one that connected first would
@@ -1368,23 +1378,22 @@ public struct AppFeature {
                     } catch: { error, _ in
                         AppFeature.inbound.error("blocked peers failed to load, node starts with an empty ignore list: \(String(describing: error), privacy: .public)")
                     },
-                    .run { [database, expiryCutoff = date.now.addingTimeInterval(-AppFeature.knownDestinationExpiry)] send in
+                    .run { [database, destinationStore, cutoffs = AppFeature.destinationCutoffs(now: date.now)] send in
                         // Restore the known-destination table so each peer's network-stamp link cost
                         // and ratchet survive the relaunch (see KnownDestinationRow). It sits BEFORE
                         // `.endpoint(.start)`, not in the `.merge` below: an orphaned `sending` row
                         // resends at `interfaceConnected`, and a resend that beat this restore would
                         // encrypt to the peer's identity key, which a peer enforcing ratchets drops
-                        // silently. The cost is one SQLite prune and read ahead of the start, as
-                        // `reloadBlockedPeers` above already is. Prune BEFORE the read, for the same
-                        // reason as the learned table below: Transport.maintenanceTick bounds the
-                        // in-memory table on this cutoff, nothing bounds the disk copy but this.
-                        // Cutoff from `\.date` in the capture list, as below.
-                        let cutoff = expiryCutoff
-                        let knownRows = try await database.write { db in
-                            try KnownDestinationRow
-                                .where { $0.lastHeard < cutoff }
-                                .delete().execute(db)
-                            return try KnownDestinationRow.all.fetchAll(db)
+                        // silently. The cost is one expiry and read ahead of the start, as
+                        // `reloadBlockedPeers` above already is.
+                        //
+                        // Expire BEFORE the reads, here and for the two tables restored below (they
+                        // run after this): the library sweeps its in-memory tables on these cut-offs,
+                        // nothing bounds the disk copy but this. Cut-offs from `\.date` in the
+                        // capture list: reading `date.now` inside the closure would capture `self`.
+                        await destinationStore.expire(cutoffs)
+                        let knownRows = try await database.read { db in
+                            try KnownDestinationRow.all.fetchAll(db)
                         }
                         var known: [Data: KnownDestination] = [:]
                         for row in knownRows {
@@ -1444,24 +1453,13 @@ public struct AppFeature {
                         let transientIds = tidRows.compactMap { Data(hexString: $0.transientIdHex) }
                         await send(.rehydrateDedup(seenHashes: seenHashes, downloadedTransientIds: transientIds))
                     },
-                    .run { [database, expiryCutoff = date.now.addingTimeInterval(-LXMFNode.stampCostExpiry)] send in
+                    .run { [database] send in
                         // Restore learned-peer data (stamp costs, display names) so outbound messages
                         // are stamped at the costs peers last advertised, not sent unstamped until each
-                        // peer re-announces.
-                        //
-                        // The expired rows are DELETED here, not merely skipped. The library's
-                        // `.rehydrateLearnedPeers` sweeps expired entries out of the in-memory table,
-                        // but it has no way to tell us to forget the row — so without this delete a
-                        // peer heard once, 46 days ago, is re-read and re-skipped at every launch
-                        // forever. In-memory growth would be collected while DISK growth was not,
-                        // which is the half that actually accumulates on a device.
-                        //
-                        // The cutoff is computed in the capture list, from the `\.date` dependency:
-                        // reading `date.now` inside the @Sendable closure would capture `self`.
-                        let cutoff = expiryCutoff
-                        let rows = try await database.write { db in
-                            try LearnedPeerRow.where { $0.learnedAt < cutoff }.delete().execute(db)
-                            return try LearnedPeerRow.all.fetchAll(db)
+                        // peer re-announces. Rows past `LXMFNode.stampCostExpiry` were deleted by the
+                        // store's expiry before the known restore above.
+                        let rows = try await database.read { db in
+                            try LearnedPeerRow.all.fetchAll(db)
                         }
                         var peers: [Data: LXMFNode.LearnedPeer] = [:]
                         for row in rows {
@@ -1475,27 +1473,14 @@ public struct AppFeature {
                         }
                         await send(.rehydrateLearnedPeers(peers))
                     },
-                    .run { [database, expiryCutoff = date.now.addingTimeInterval(-AppFeature.pathExpiry)] send in
+                    .run { [database] send in
                         // Restore the learned transport-path table so routing works immediately after a
                         // cold start, without waiting for announces to re-arrive. iOS kills are routine
                         // (every background suspend is a candidate), so the dead window without this
-                        // slice is constant on mobile.
-                        //
-                        // **Prune BEFORE the read.** `learned` is swept by `Transport.maintenanceTick`
-                        // on the same 7-day cutoff. Without this delete a destination heard once,
-                        // 8 days ago, is re-read and re-skipped at rehydration forever — in-memory
-                        // growth is collected by maintenanceTick while disk growth is not, which is
-                        // the half that actually accumulates on a device. This mirrors the fix applied
-                        // to `LearnedPeerRow` in the previous slice.
-                        //
-                        // The cutoff is computed in the capture list, from the `\.date` dependency:
-                        // reading `date.now` inside the @Sendable closure would capture `self`.
-                        let cutoff = expiryCutoff
-                        let destRows = try await database.write { db in
-                            try LearnedDestinationRow
-                                .where { $0.learnedAt < cutoff }
-                                .delete().execute(db)
-                            return try LearnedDestinationRow.all.fetchAll(db)
+                        // slice is constant on mobile. Paths past `Transport.pathExpiry` were deleted
+                        // by the store's expiry before the known restore above.
+                        let destRows = try await database.read { db in
+                            try LearnedDestinationRow.all.fetchAll(db)
                         }
                         var destinations: [Data: LearnedDestination] = [:]
                         for row in destRows {
@@ -1683,13 +1668,12 @@ public struct AppFeature {
                 state.isForeground = false
                 // The next foreground restarts the listener (see `suspendedSinceForeground`).
                 state.suspendedSinceForeground = true
-                // Flush the learned-destination table immediately instead of waiting out the
-                // debounce interval. On iOS, applicationDidEnterBackground gives the app ~5 s
-                // before the process is suspended; the debounce timer cannot run while suspended,
-                // so without this flush up to ~30 s of path learning is lost on every background
-                // cycle. Cancel the pending debounce so it doesn't fire redundantly on resume.
-                // The known-destination table (link costs) rides the same flush.
-                let saveLearned = saveLearnedNow(&state)
+                // Write the destination rows still in the store's buffer now, not when its flush
+                // interval ends: on iOS, applicationDidEnterBackground gives the app ~5 s before the
+                // process is suspended, and nothing written in memory survives a kill after that.
+                let flushDestinations: Effect<Action> = .run { [destinationStore] _ in
+                    await destinationStore.flush()
+                }
                 // Close the hub socket NOW, while the process still runs. A suspended app's socket
                 // stays open from the hub's side (the kernel keeps answering keepalives and ACKing
                 // writes), so the push hub keeps writing packets into a socket nobody reads and
@@ -1732,7 +1716,7 @@ public struct AppFeature {
                 let periodicSync = periodicSyncEffect(&state)
                 return .merge(
                     periodicSync,
-                    saveLearned,
+                    flushDestinations,
                     closeOrFinishSending,
                     // iOS only: AutoInterface has no background mode (spec 2026-11-10 §8.5).
                     autoInterfaceBackgroundStop(state),
@@ -1756,7 +1740,7 @@ public struct AppFeature {
                 // app target waits for these writes before letting the process end.
                 saveOwnRatchetRing(state)
                 return .merge(
-                    saveLearnedNow(&state),
+                    .run { [destinationStore] _ in await destinationStore.flush() },
                     .run { [drafts = state.$drafts] _ in try await drafts.save() }
                 )
 
@@ -1812,24 +1796,6 @@ public struct AppFeature {
             case .orphanResendFailed:
                 state.orphansResent = false
                 return .none
-
-            case ._flushLearnedDestinations:
-                // Debounce timer fired: write the current learned table. The table may have grown
-                // since the timer was armed; we always write the latest snapshot, so rapid
-                // announces are coalesced into one write per 30 s window.
-                let learnedToWrite = state.node.client.endpoint.learned
-                // The known-destination table (link costs) is written in the same flush. Known gap:
-                // only `pathLearned` arms this debounce, so an announce that refreshes a known
-                // destination (e.g. a changed link cost) WITHOUT winning the path is saved at the
-                // next flush or at backgrounding, not 30 s later.
-                let knownToWrite = state.node.client.endpoint.knownDestinations
-                state.learnedUnsaved = []
-                let generation = destinationSnapshots.next()
-                return .run { [database, destinationSnapshots] _ in
-                    try await writeDestinationSnapshot(learned: learnedToWrite, known: knownToWrite,
-                                                       generation: generation, gate: destinationSnapshots,
-                                                       to: database)
-                }
 
             case .connectTapped:
                 // Never while the radio picker is open (spec 2026-10-16 §7 lane E): `.endpoint(.start)`
@@ -2333,12 +2299,14 @@ public struct AppFeature {
                       state.node.client.endpoint.recall(destinationHash: hash) == nil
                 else { return .none }
                 let entry = KnownDestination(identity: identity, appData: nil, lastHeard: transportDate.now)
-                // Written at once: the debounced flush is armed only by `pathLearned`, and the Mac
-                // never sends `.backgrounded`, so a scan of an offline peer could be lost on quit.
-                // A scan is rare and user-driven, so a full-table write here costs nothing.
-                return .concatenate(
+                // Written at once: no announce saves this row, and the Mac never sends
+                // `.backgrounded`, so a scan of an offline peer could otherwise be lost on quit.
+                return .merge(
                     .send(.node(.client(.endpoint(.transport(.rehydrateKnownDestinations([hash: entry])))))),
-                    .send(._flushLearnedDestinations))
+                    .run { [destinationStore] _ in
+                        await destinationStore.save([DestinationStore.Record(hash: hash, known: entry)])
+                        await destinationStore.flush()
+                    })
 
             case let .startConversation(hex):
                 guard let data = Data(hexString: hex), data.count == 16 else { return .none }
@@ -2711,63 +2679,15 @@ public struct AppFeature {
                 return autoInterfaceToggleChanged(&state)
 
             case let .node(.client(.endpoint(.delegate(.pathLearned(h, _))))):
-                // LXMFNode's Scope reducer has already run and updated state.node.client.learnedPeers[h]
-                // if the announce was a delivery-destination one with valid app-data. Persist whatever
-                // the library stored — if nothing was stored (not a delivery announce, or no app-data),
-                // there is nothing to write. Only delivery announces update learnedPeers (see
-                // LXMFNode.swift:633-641), so an absent entry here means "not a delivery peer".
-                let peerToStore: (key: Data, peer: LXMFNode.LearnedPeer)?
-                if let peer = state.node.client.learnedPeers[h] {
-                    peerToStore = (key: h, peer: peer)
-                } else {
-                    peerToStore = nil
-                }
+                // The destination's rows (path, known row, learned peer) were saved by the library
+                // through `destinationStore` when the announce changed them; nothing is written here.
                 state.reachablePeers.insert(h.hexString)
-                // Waiting for the debounce below; a message from them saves it sooner.
-                state.learnedUnsaved.insert(h)
                 // Spec §3 "Deferred copies": this member may have group copies waiting for a path.
                 // Merged with the re-check of this sender's unverified rows (spec 2026-10-28): the
                 // announce that taught us the path also gave us the identity to check them against.
-                let groupDispatch = Effect<Action>.merge(
+                return .merge(
                     groupDispatchEffect(state, members: [h.hexString]),
                     recheckUnverified(state, peers: [h.hexString]))
-
-                // Arm (or restart) the debounce timer for the learned-destination table. ALL
-                // pathLearned events touch Transport.State.learned (that is what pathLearned means),
-                // so we arm the debounce unconditionally here — even when learnedPeers has no entry
-                // (not a delivery-destination announce). The debounce writes the ENTIRE learned
-                // table once the interval elapses, so rapid announces are coalesced into one write.
-                //
-                // Write policy: debounced, not per-event. See LearnedDestinationRow for the full
-                // ruling. The contrast with LearnedPeerRow (per-event) is intentional and explained
-                // there: path updates are continuous on a meshed network; peer announces are not.
-                let debounceEffect: Effect<Action> = .run { [clock] send in
-                    try await clock.sleep(for: .seconds(30))
-                    await send(._flushLearnedDestinations)
-                }
-                .cancellable(id: CancelID.learnedDebounce, cancelInFlight: true)
-
-                guard let (hashKey, learned) = peerToStore else {
-                    return .merge(debounceEffect, groupDispatch)
-                }
-                let hashHex = hashKey.hexString
-                let row = LearnedPeerRow(
-                    destinationHashHex: hashHex,
-                    displayName: learned.displayName,
-                    stampCost: learned.stampCost,
-                    supportsCompression: learned.supportsCompression,
-                    learnedAt: learned.learnedAt
-                )
-                return .merge(
-                    debounceEffect,
-                    .run { [database] _ in
-                        try await database.write { db in
-                            try LearnedPeerRow.where { $0.destinationHashHex.eq(hashHex) }.delete().execute(db)
-                            try LearnedPeerRow.insert { row }.execute(db)
-                        }
-                    },
-                    groupDispatch
-                )
 
             case let .node(.client(.delegate(.ticketReceived(destinationHash, ticket)))):
                 // A peer gave us a stamp ticket; the library already holds it in `outboundTickets`
@@ -5519,71 +5439,6 @@ private func purgeAndReschedule(_ database: any DatabaseWriter, _ attachmentStor
     await send(.expiryPurgeCompleted(purged: result.purged, nextDue: result.nextDue))
 }
 
-/// Persist the full `learned` snapshot to `learnedDestinationRows`, replacing the table atomically.
-///
-/// Called by both the debounce path (`._flushLearnedDestinations`) and the immediate-flush path
-/// (`.backgrounded`). Writing the entire current snapshot — not an incremental delta — is simpler
-/// and correct: the table always reflects exactly what the in-memory state held at write time,
-/// regardless of how many announces arrived between writes.
-///
-/// Write policy: this is the debounced write for learned destinations, NOT the per-event write
-/// used for `LearnedPeerRow` and `SeenHashRow`. See `LearnedDestinationRow` for the ruling.
-/// Short form: path updates are continuous on a meshed network; per-event writes here would mean
-/// continuous disk traffic. The debounce caps that at one write per 30 s.
-private func writeLearnedDestinations(_ learned: SplitDictionary<Data, LearnedDestination>,
-                                      _ db: Database) throws {
-    let rows = learned.compactMap { hash, dest in LearnedDestinationRow(hash: hash, destination: dest) }
-    // Full replace: delete all rows, then insert the current snapshot.
-    try LearnedDestinationRow.all.delete().execute(db)
-    for row in rows {
-        try LearnedDestinationRow.insert { row }.execute(db)
-    }
-}
-
-/// Hands out snapshot generations in the order the reducer takes snapshots, and remembers the
-/// newest one written. Each snapshot write is its own effect, and GRDB runs write transactions in
-/// the order they arrive, not the order their snapshots were taken: a debounce write already under
-/// way and an early save taken just after it can land the wrong way round, and the older full
-/// replace would delete what the newer one wrote.
-final class DestinationSnapshotGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var issued = 0
-    private var written = 0
-
-    /// The generation of a snapshot taken now. Called in the reducer, where snapshots are taken.
-    func next() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        issued += 1
-        return issued
-    }
-
-    /// Whether a snapshot of `generation` may be written: true, and remembered, only when it is newer
-    /// than every snapshot written so far. Called inside the write transaction, so the check and the
-    /// write are one step in GRDB's order.
-    func claim(_ generation: Int) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard generation > written else { return false }
-        written = generation
-        return true
-    }
-}
-
-/// Writes one snapshot of the learned- and known-destination tables, both in one transaction, unless
-/// a newer snapshot was already written (`DestinationSnapshotGate`), which holds everything this one
-/// would.
-func writeDestinationSnapshot(learned: SplitDictionary<Data, LearnedDestination>,
-                              known: SplitDictionary<Data, KnownDestination>,
-                              generation: Int, gate: DestinationSnapshotGate,
-                              to database: any DatabaseWriter) async throws {
-    try await database.write { db in
-        guard gate.claim(generation) else { return }
-        try writeLearnedDestinations(learned, db)
-        try writeKnownDestinations(known, db)
-    }
-}
-
 extension AppFeature {
     /// `.enableRatchets` for the delivery destination with the ring saved in the Keychain (`[]` the
     /// first time, which starts a new ring), once per run. Reference LXMF enables ratchets on every
@@ -5634,25 +5489,6 @@ extension AppFeature {
         return .send(.node(.client(.holdOutbound(wanted))))
     }
 
-    /// Writes the learned- and known-destination tables now, instead of when the 30 s debounce
-    /// fires, and cancels that debounce (this write covers what it would). Used where the app may end
-    /// before the debounce can run (`.backgrounded`, `.terminating`) and when a message arrives from
-    /// a sender still in `learnedUnsaved`. The cancel is built here, only when a save is wanted:
-    /// constructing `.cancel(id:)` cancels.
-    func saveLearnedNow(_ state: inout State) -> Effect<Action> {
-        let learned = state.node.client.endpoint.learned
-        let known = state.node.client.endpoint.knownDestinations
-        state.learnedUnsaved = []
-        let generation = destinationSnapshots.next()
-        return .merge(
-            .cancel(id: CancelID.learnedDebounce),
-            .run { [database, destinationSnapshots] _ in
-                try await writeDestinationSnapshot(learned: learned, known: known, generation: generation,
-                                                   gate: destinationSnapshots, to: database)
-            }
-        )
-    }
-
     /// Writes Transport's current ring for the delivery destination to the Keychain, if there is
     /// one (none when ratchets are off for the run, and an empty ring is never written).
     func saveOwnRatchetRing(_ state: State) {
@@ -5662,18 +5498,6 @@ extension AppFeature {
         if !ownRatchetStore.save(deliveryHash, ring) {
             AppFeature.inbound.error("own ratchet ring not saved: \(ring.count, privacy: .public) keys would be lost on relaunch")
         }
-    }
-}
-
-/// Persist the full `knownDestinations` snapshot to `knownDestinationRows`, replacing the table
-/// atomically. Called beside `writeLearnedDestinations` on both of its paths (the debounce and
-/// `.backgrounded`); same full-replace policy. See `KnownDestinationRow`.
-private func writeKnownDestinations(_ known: SplitDictionary<Data, KnownDestination>,
-                                    _ db: Database) throws {
-    let rows = known.compactMap { hash, dest in KnownDestinationRow(hash: hash, destination: dest) }
-    try KnownDestinationRow.all.delete().execute(db)
-    for row in rows {
-        try KnownDestinationRow.insert { row }.execute(db)
     }
 }
 

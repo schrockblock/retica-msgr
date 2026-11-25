@@ -28,11 +28,9 @@ public enum AppDatabase {
         }
         m.registerMigration("createLearnedDestinations") { db in
             // Learned transport paths: mirrors Transport.State.learned so a cold start can route
-            // to known destinations without waiting for re-announces. Pruned at launch (before the
-            // read) on the same 7-day cutoff as Transport.maintenanceTick. Write policy differs
-            // from the dedup tables: debounced at ~30 s (not per-event) because path updates are
-            // continuous on a meshed network. A flush fires on applicationDidEnterBackground /
-            // applicationWillTerminate.
+            // to known destinations without waiting for re-announces. Expired (before the launch
+            // read) on the same 7-day cutoff as Transport.maintenanceTick. Written only by the
+            // destination store, per row in short upsert batches (see LearnedDestinationRow).
             try db.create(table: "learnedDestinationRows") { t in
                 t.primaryKey("destinationHashHex", .text).notNull()
                 t.column("publicKeyHex", .text).notNull()
@@ -322,8 +320,8 @@ public enum AppDatabase {
         }
         m.registerMigration("createKnownDestinations") { db in
             // Known destinations: mirrors Transport.State.knownDestinations so a peer's network-stamp
-            // link cost survives a relaunch (see KnownDestinationRow). Written with the learned
-            // table on the same debounce and backgrounding flush; pruned at launch (before the read)
+            // link cost survives a relaunch (see KnownDestinationRow). Written only by the
+            // destination store, per row; expired at launch (before the read)
             // on Transport.knownDestinationExpiry. REAL columns: linkCost is fractional (LXMF's
             // default is 3.25), so an integer column would truncate it.
             try db.create(table: "knownDestinationRows") { t in

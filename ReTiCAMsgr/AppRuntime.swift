@@ -7,6 +7,7 @@ import GRDB
 import ReTiCA
 import ReTiCAKeychain
 import ReTiCANode
+import ReTiCATransport
 import ReTiCAMsgrCore
 import ReTiCAPush
 import ReTiCAPushCore
@@ -148,11 +149,17 @@ final class AppRuntime {
             SendTrace(fileURL: sendTraceURL)
         } withDependencies: {
             $0.defaultDatabase = database
+            // The only writer of the destination tables: the rows the library changes on each
+            // announce are buffered and upserted in short batches (stage 2 of human-scale state).
+            // Without it the library's in-memory default would keep them only until the app ends.
+            $0.destinationStore = .database(database, traceURL: sendTraceURL)
             // Explicit, not the ambient default: a hosted XCTest process makes swift-dependencies
             // require every dependency to be overridden (it treats the process as "testing" and
             // `\.date`'s default test value fails on use). This is still the real wall clock in
             // every configuration — live app, hosted tests and UI-test launches alike.
             $0.date = DateGenerator { Date() }
+            // Likewise the effects' clock: its test value is unimplemented too. The real clock.
+            $0.continuousClock = ContinuousClock()
             // Answer peers' /publicKey requests with our own 64-byte public key. The link the
             // request arrives on is already authenticated, and the key is public (every announce
             // carries it), so answering unconditionally is safe.

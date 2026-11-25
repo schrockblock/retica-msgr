@@ -1685,6 +1685,9 @@ final class Phone {
         let processMemory = InMemoryStorage()
         let periodicSync = periodicSync
         let unreachableNode = unreachableNode
+        // A new destination store per process, on the world's clock: what one process has buffered
+        // and not flushed is gone when it quits, as in the app.
+        let destinations = DestinationStore.database(database, clock: world.clock)
         let store = TestStore(initialState: Phone.initialState(identity: identity, pushStorage: pushStorage,
                                                                periodicSync: periodicSync,
                                                                unreachableNode: unreachableNode)) {
@@ -1695,6 +1698,7 @@ final class Phone {
             $0.defaultFileStorage = fileStorage
             $0.defaultInMemoryStorage = processMemory
             $0.defaultDatabase = database
+            $0.destinationStore = destinations
             $0.uuid = UUIDGenerator {
                 let n = uuidDraws.withValue { value -> Int in
                     value += 1
@@ -1810,8 +1814,8 @@ final class Phone {
     /// The app's process ends with no `.backgrounded` first: a macOS quit (the Mac app never sends
     /// `.backgrounded`), a crash, or a kill that skips the background step. A real iOS user kill
     /// normally passes through background first; model that as `background()` then `quit()`. So
-    /// nothing the app saves only on backgrounding (the learned-destination flush, the drafts) is
-    /// written here. Its endpoint stops, as the process's sockets close with it; nothing else is
+    /// nothing the app saves only on backgrounding (the destination rows still buffered, the
+    /// drafts) is written here. Its endpoint stops, as the process's sockets close with it; nothing else is
     /// told. The database, settings, Keychain, push storage and folders survive.
     /// Proves the old process is gone: the old store must be deallocated, or its effects would keep
     /// writing to the database the relaunched store shares.

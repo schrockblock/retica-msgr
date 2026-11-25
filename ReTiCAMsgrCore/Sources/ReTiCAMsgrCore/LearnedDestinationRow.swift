@@ -9,30 +9,26 @@ import ReTiCATransport
 /// Mirrors reference's `save_path_table` / `load_path_table` (stock 1.4.2 `Transport.py:3335`,
 /// `:307`). Reference also saves the packet-hash ring (`save_packet_hashlist`, `:3292`) — we
 /// deliberately do NOT: at `seenPacketRingSize = 262_144` entries that ring is ~8.4 MB. Writing
-/// it on a 30 s debounce (the policy here) would be continuous disk traffic. Losing it costs
+/// it continuously would be constant disk traffic. Losing it costs
 /// re-processing and briefly reopens announce-loop damping, not data loss, because
 /// `LXMFRouter.seen` persists at the LXMF layer. **This is a deliberate divergence; record it
 /// as one.** See the plan's Background section for the full ruling.
 ///
-/// **Write policy — debounced, NOT per-event.** `learned` updates on EVERY announce that improves
-/// a path: a per-event write would mean continuous disk traffic on a busy mesh. The debounce
-/// window is ~30 s; the loss on a kill in that window is re-learned from the next announce. A
-/// flush fires on `applicationDidEnterBackground` / `applicationWillTerminate` to close the window
-/// before the process is killed by the OS.
-///
-/// This is a DELIBERATE contrast with `SeenHashRow` and `LearnedPeerRow`, which write per-event.
-/// The reason is the write *rate*, not a change of principle: messages and peer announces are
-/// discrete and infrequent; path updates are continuous on a meshed network. See `SeenHashRow`'s
-/// write-policy comment for the per-event rationale.
+/// **Write policy — per row, through the destination store.** Transport saves a destination's
+/// path after each announce that writes it; `DestinationStore.database` is the only writer of
+/// this table. It merges saves per destination in a bounded buffer and upserts them in short
+/// batches a couple of seconds later, so a busy mesh costs small writes, never a whole-table
+/// rewrite. The loss on a kill inside that window is re-learned from the next announce; the
+/// buffer is flushed on `.backgrounded` and `.terminating`, on a verified message from a sender
+/// it holds, and when a stored message's sender is identified.
 ///
 /// **Expiry.** `learned` is swept by `Transport.maintenanceTick` using `Transport.pathExpiry`
-/// (7 days by default). This table is pruned at launch — BEFORE the read — on the same 7-day
-/// cutoff. Without the prune, a destination heard once and never again accumulates on disk
-/// forever while the in-memory table stays bounded.
+/// (7 days by default). The store deletes rows past the same cutoff at launch — BEFORE the read —
+/// and every few hours while the app runs. Without that, a destination heard once and never again
+/// accumulates on disk forever while the in-memory table stays bounded.
 ///
 /// `Transport.rehydrateLearnedDestinations` enforces the same cutoff in one more pass, dropping
-/// rows that expired between the prune and the action landing. The double-check is cheap and
-/// closes a race where a row that expired during the read would otherwise be restored.
+/// rows that expired between the delete and the action landing.
 @Table
 public struct LearnedDestinationRow: Equatable, Sendable {
     /// Destination hash (16 bytes, hex-encoded). Primary key.

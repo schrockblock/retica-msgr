@@ -10,15 +10,13 @@ import SQLiteData
 /// `[time.time(), stamp_cost]` per delivery destination, loaded at startup and swept by
 /// `clean_outbound_stamp_costs` (LXMRouter.py:1272-1285).
 ///
-/// **Expiry is handled by the library, not this table.** `LXMFNode.rehydrateLearnedPeers` drops
-/// entries older than `LXMFNode.stampCostExpiry` (45 days), matching reference's startup sweep.
-/// This table is not pruned at write time — only a rehydration sees the sweep. Old entries that
-/// are never refreshed by a new announce will be dropped when they age past the expiry, and the
-/// next announce from that peer repopulates the entry.
+/// **Expiry.** `LXMFNode.rehydrateLearnedPeers` drops entries older than `LXMFNode.stampCostExpiry`
+/// (45 days), matching reference's startup sweep, and the destination store deletes rows past the
+/// same cutoff at launch (before the read) and every few hours.
 ///
-/// **Write policy — upsert on every `.pathLearned`.** `learnedPeers` is updated once per
-/// announce; writing immediately ensures stamp costs survive a kill between announces.
-/// An announce is an infrequent event (minutes to hours), so the write rate is negligible.
+/// **Write policy — per row, through the destination store.** `LXMFNode` saves the row after each
+/// delivery announce that writes `learnedPeers`; `DestinationStore.database` is the only writer of
+/// this table and upserts it with the destination's other rows in short batches.
 @Table
 public struct LearnedPeerRow: Equatable, Sendable {
     /// `lxmf.delivery` destination hash (16 bytes, hex-encoded). Primary key.
