@@ -398,7 +398,7 @@ public struct AppFeature {
         // The Send gate: peers a send would route to right now (live learned path; from pathLearned
         // and seedReachablePeers). A peer outside it gets a path request on receipt / open
         // (`pathRequestIfUnreachable`); the answer lands here via pathLearned. Session-only.
-        public var reachablePeers: Set<String> = []
+        public var reachablePeers: SplitSet<String> = []
         /// Blocked senders (spec 2026-10-15 §2): lowercase lxmf.delivery hashes, mirrored from the
         /// `blockedPeers` table on launch and on every change. The node's ignore list and the
         /// extension's app-group list are both derived from this.
@@ -1942,7 +1942,7 @@ public struct AppFeature {
                 // Group copies waiting on members whose persisted path just became usable. On the
                 // first interface of a launch, the previous run's orphans go first: their group
                 // copies go back to waiting, so this same dispatch sends them to reachable members.
-                let groupDispatch = groupDispatchEffect(state, members: state.reachablePeers)
+                let groupDispatch = groupDispatchEffect(state, members: state.reachablePeers.flatSet)
                 if let launchedAt = state.launchedAt, !state.orphansResent {
                     state.orphansResent = true
                     // Reserved like `sendTapped`'s send, until the rebuilt orphans are handed over.
@@ -2190,7 +2190,7 @@ public struct AppFeature {
                 state.attachmentPreparing = false
                 state.attachmentError = nil
                 state.attachmentSizeRequested = nil
-                let reachable = others.intersection(state.reachablePeers)
+                let reachable = others.filter { state.reachablePeers.contains($0) }
                 let identity = state.identity
                 let myName = state.myName
                 let fallbackToPropagation = !state.effectivePropagationNodeHex.isEmpty
@@ -2318,7 +2318,7 @@ public struct AppFeature {
             case let .groupRosterChanged(groupHex):
                 // The waiting rows were written inside the receive; the unreachable members get
                 // their copy when their path is learned (Task 5's hook). Only this group's rows go.
-                return groupDispatchEffect(state, members: state.reachablePeers, groupHex: groupHex)
+                return groupDispatchEffect(state, members: state.reachablePeers.flatSet, groupHex: groupHex)
 
             case .senderDirectoryGroupsChanged, .senderDirectoryWriteDue, .senderDirectoryMembersLoaded:
                 // Handled in `SenderDirectoryReducer`.
@@ -3592,7 +3592,7 @@ public struct AppFeature {
                 var groupDispatch: Effect<Action> = .none
                 if state.connection == .connected {
                     seedReachablePeers(&state, from: destinations)
-                    groupDispatch = groupDispatchEffect(state, members: state.reachablePeers)
+                    groupDispatch = groupDispatchEffect(state, members: state.reachablePeers.flatSet)
                 }
                 // Final review F2: the router's `knownIdentities` is fed only by a live
                 // `.pathLearned`, so after a cold start the first message from each contact arrived
@@ -4401,7 +4401,7 @@ public struct AppFeature {
     private func groupHandOver(_ state: inout State, groupHex: String, members: Set<String>, now: Date,
                                dispatchGroupHex: String? = nil,
                                write: @escaping @Sendable (GRDB.Database) throws -> Void) -> Effect<Action> {
-        let reachable = members.intersection(state.reachablePeers)
+        let reachable = members.filter { state.reachablePeers.contains($0) }
         let identity = state.identity
         let myName = state.myName
         let fallbackToPropagation = !state.effectivePropagationNodeHex.isEmpty
@@ -4543,7 +4543,7 @@ public struct AppFeature {
         let now = date.now
         let row = Self.groupEventRow(groupHex: groupHex, me: me, body: line, control: control, now: now)
         let deliveries = recipients.sorted().map { GroupDelivery.waiting(messageId: row.id, memberHex: $0) }
-        let reachable = recipients.intersection(state.reachablePeers)
+        let reachable = recipients.filter { state.reachablePeers.contains($0) }
         let identity = state.identity
         let myName = state.myName
         let fallbackToPropagation = !state.effectivePropagationNodeHex.isEmpty
@@ -4960,7 +4960,7 @@ private func connectRadio(_ kind: RadioKind, _ state: inout AppFeature.State) ->
 // sites. Read `interfaces` into a local FIRST so we are not reading and mutating `state` in the
 // same access.
 private func seedReachablePeers(_ state: inout AppFeature.State,
-                                from destinations: [Data: LearnedDestination]) {
+                                from destinations: some Sequence<(key: Data, value: LearnedDestination)>) {
     let interfaces = state.node.client.endpoint.interfaces
     guard !interfaces.isEmpty else { return }
     // Into a local set, written back once. An insert straight into `state.reachablePeers` copies
@@ -5530,7 +5530,8 @@ private func purgeAndReschedule(_ database: any DatabaseWriter, _ attachmentStor
 /// used for `LearnedPeerRow` and `SeenHashRow`. See `LearnedDestinationRow` for the ruling.
 /// Short form: path updates are continuous on a meshed network; per-event writes here would mean
 /// continuous disk traffic. The debounce caps that at one write per 30 s.
-private func writeLearnedDestinations(_ learned: [Data: LearnedDestination], _ db: Database) throws {
+private func writeLearnedDestinations(_ learned: SplitDictionary<Data, LearnedDestination>,
+                                      _ db: Database) throws {
     let rows = learned.compactMap { hash, dest in LearnedDestinationRow(hash: hash, destination: dest) }
     // Full replace: delete all rows, then insert the current snapshot.
     try LearnedDestinationRow.all.delete().execute(db)
@@ -5572,7 +5573,8 @@ final class DestinationSnapshotGate: @unchecked Sendable {
 /// Writes one snapshot of the learned- and known-destination tables, both in one transaction, unless
 /// a newer snapshot was already written (`DestinationSnapshotGate`), which holds everything this one
 /// would.
-func writeDestinationSnapshot(learned: [Data: LearnedDestination], known: [Data: KnownDestination],
+func writeDestinationSnapshot(learned: SplitDictionary<Data, LearnedDestination>,
+                              known: SplitDictionary<Data, KnownDestination>,
                               generation: Int, gate: DestinationSnapshotGate,
                               to database: any DatabaseWriter) async throws {
     try await database.write { db in
@@ -5666,7 +5668,8 @@ extension AppFeature {
 /// Persist the full `knownDestinations` snapshot to `knownDestinationRows`, replacing the table
 /// atomically. Called beside `writeLearnedDestinations` on both of its paths (the debounce and
 /// `.backgrounded`); same full-replace policy. See `KnownDestinationRow`.
-private func writeKnownDestinations(_ known: [Data: KnownDestination], _ db: Database) throws {
+private func writeKnownDestinations(_ known: SplitDictionary<Data, KnownDestination>,
+                                    _ db: Database) throws {
     let rows = known.compactMap { hash, dest in KnownDestinationRow(hash: hash, destination: dest) }
     try KnownDestinationRow.all.delete().execute(db)
     for row in rows {

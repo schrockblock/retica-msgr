@@ -1394,8 +1394,8 @@ private func tableState(paths: Int, peers: Int) -> AppFeature.State {
         learnedPeers[tableHash(index)] = LXMFNode.LearnedPeer(
             displayName: "Peer \(index)", stampCost: 8, supportsCompression: true, learnedAt: fixedDate)
     }
-    state.node.client.endpoint.transport.learned = learned
-    state.node.client.learnedPeers = learnedPeers
+    state.node.client.endpoint.transport.learned = SplitDictionary(learned)
+    state.node.client.learnedPeers = SplitDictionary(learnedPeers)
     return state
 }
 

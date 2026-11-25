@@ -5178,7 +5178,7 @@ private func groupStore(_ db: any DatabaseWriter, identity: Identity, name: Stri
         s.chatVisible = true
         s.openGroup = group
         s.openGroupMembers = roster.map { GroupMember(groupHex: groupHexA, memberHex: $0) }
-        s.reachablePeers = reachable
+        s.reachablePeers = SplitSet(reachable)
         configure?(&s)
     }
 }

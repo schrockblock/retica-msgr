@@ -85,7 +85,7 @@ private func timed(_ body: @MainActor () async -> Void) async -> Duration {
     var table: [Data: LearnedDestination] = [:]
     for _ in 0..<scale { table[randomHash()] = learned(identity) }
     let store = makeStore(try AppDatabase.makeInMemory(), identity: Identity()) { s in
-        s.node.client.endpoint.transport.learned = table
+        s.node.client.endpoint.transport.learned = SplitDictionary(table)
     }
     let took = await timed {
         await store.send(.node(.client(.endpoint(.transport(.interfaceConnected(hub, .tcp))))))
