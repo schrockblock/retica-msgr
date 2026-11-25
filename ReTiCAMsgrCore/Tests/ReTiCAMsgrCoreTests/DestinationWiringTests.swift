@@ -206,6 +206,36 @@ private func hex(_ identity: Identity) -> String {
     #expect(saved.value.first?.learned != nil)
 }
 
+/// A verified message saves its sender's rows from state before it flushes. The announce's own
+/// Save is a separate effect with no ordering against the message's, so a flush alone could reach
+/// the store first and leave the sender's rows waiting for the flush interval.
+@MainActor @Test func destinationWiringAVerifiedMessageSavesItsSendersRowsFromStateThenFlushes() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let calls = LockIsolated<[String]>([])
+    let saved = LockIsolated<[DestinationStore.Record]>([])
+    let recording = DestinationStore(
+        save: { records in
+            calls.withValue { $0.append("save") }
+            saved.withValue { $0 += records }
+        },
+        load: { _ in [] }, expire: { _ in },
+        flush: { calls.withValue { $0.append("flush") } })
+    let me = Identity()
+    let sender = Identity()
+    let senderHash = LXMessage.deliveryHash(identityHash: sender.hash)
+    let store = makeStore(db, identity: me, clock: TestClock(), destinations: recording)
+    await store.send(.node(.client(.endpoint(.transport(.rehydrateKnownDestinations(
+        [senderHash: KnownDestination(identity: sender, appData: nil, lastHeard: wiringT0)]))))))
+    await store.send(.node(.client(.delegate(.messageReceived(message: message(from: sender, to: me),
+                                                              signatureValidated: true, method: .opportunistic)))))
+    await store.finish()
+    await store.skipReceivedActions(strict: false)
+
+    #expect(calls.value.prefix(2) == ["save", "flush"])
+    #expect(saved.value.first == store.state.node.client.destinationRecord(for: senderHash))
+    #expect(saved.value.first?.known != nil)
+}
+
 @MainActor @Test func destinationWiringForgedMessagesWriteNothingEarly() async throws {
     let db = try AppDatabase.makeInMemory()
     let clock = TestClock()

@@ -1276,14 +1276,19 @@ public struct AppFeature {
         }
         // A verified message writes its sender's rows now, alongside the message's own write, so a
         // quit, crash or kill within the store's flush interval does not lose the identity its
-        // signature and a reply need. The sender's announce was reduced before their message could
-        // verify, so that announce's Save is already in the store's buffer: a flush writes it. Only
-        // a valid signature counts: anyone can name a source that has just announced, and an
-        // unverified message has its own path (`.storedSendersIdentified`, once its bytes verify).
-        Reduce { _, action in
-            guard case let .node(.client(.delegate(.messageReceived(_, validated, _)))) = action, validated
+        // signature and a reply need. The sender's rows are read from state and saved before the
+        // flush: the announce that brought them started its own Save, a separate effect with no
+        // ordering against this one, so a flush alone could reach the store first. Only a valid
+        // signature counts: anyone can name a source that has just announced, and an unverified
+        // message has its own path (`.storedSendersIdentified`, once its bytes verify).
+        Reduce { state, action in
+            guard case let .node(.client(.delegate(.messageReceived(message, validated, _)))) = action, validated
             else { return .none }
-            return .run { [destinationStore] _ in await destinationStore.flush() }
+            let record = state.node.client.destinationRecord(for: message.sourceHash)
+            return .run { [destinationStore] _ in
+                if !record.isEmpty { await destinationStore.save([record]) }
+                await destinationStore.flush()
+            }
         }
         Reduce { state, action in
             switch action {
