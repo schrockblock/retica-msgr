@@ -415,7 +415,10 @@ private func seedGroup(me meHex: String, members: [String], _ db: any DatabaseWr
     let aliceHex = lxmfAddressHex(alice)
     try await seedMessage(from: aliceHex, db)
     let clock = ManualClock()
-    let store = makeDirectoryStore(db, clock: clock, writer: .testValue) { knowPeer(alice, announcing: "Alice", in: &$0) }
+    let store = makeDirectoryStore(db, clock: clock, writer: .testValue) {
+        knowPeer(alice, announcing: "Alice", in: &$0)
+        $0.conversationsReady = true   // a launched app: its conversations were loaded
+    }
     store.exhaustivity = .on
 
     let rows = try await conversationRows(db)

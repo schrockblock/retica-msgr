@@ -187,6 +187,14 @@ public struct AppFeature {
         @Shared(.fileStorage(AppFeature.draftsFileURL)) public var drafts: [String: ConversationDraft] = [:]
         /// The conversation list as shown: `conversations` with each draft applied.
         public var conversationRows: [Conversation] { Conversation.applyingDrafts(conversations, drafts) }
+        /// Whether the conversations have been loaded at least once this launch (or that load
+        /// failed). Until then the chat list shows a loading state, not the first-time welcome,
+        /// which an empty `conversations` would otherwise mean. Session-only; never set back.
+        public var conversationsReady = false
+        /// The chat list's loading state: the launch's first conversation load has not landed.
+        public var showsConversationsLoading: Bool { !conversationsReady }
+        /// The first-time welcome: the conversations are loaded and there are none.
+        public var showsChatsWelcome: Bool { conversationsReady && conversationRows.isEmpty }
         /// The message being replied to, or nil. Session-only.
         public var replyTarget: ReplyTarget? = nil
         /// The attachment waiting in the composer, its in-flight preparation, and the last error.
@@ -993,6 +1001,9 @@ public struct AppFeature {
         case announceRowTapped(destinationHashHex: String)
         case sendTapped
         case conversationsLoaded([Conversation])
+        /// The launch's conversation read failed. Ends the loading state, so the list shows what
+        /// it has (the welcome) rather than loading forever. Internal.
+        case conversationsLoadFailed
         /// `key` is the thread `reloadThread` read (a peer's address or a group's id); a load for a
         /// thread that is no longer open is dropped. nil applies unconditionally.
         case threadLoaded([Message], reactions: [Reaction] = [], attachments: [Attachment] = [], key: String? = nil)
@@ -1416,7 +1427,9 @@ public struct AppFeature {
                     .concatenate(sync.removals, sync.radios, .send(.node(.client(.endpoint(.start))))),
                     pushSyncEffects(state),
                     .send(.push(.appLaunched)),
-                    .run { [database] send in try await reloadConversations(database, send) },
+                    // A failed read still ends the chat list's loading state.
+                    .run { [database] send in try await reloadConversations(database, send) }
+                        catch: { _, send in await send(.conversationsLoadFailed) },
                     .run { [database] send in try await reloadContactLinks(database, send) },
                     // Unread badge (spec 2026-10-25): the true count replaces the extension's.
                     recomputeBadge(database),
@@ -3085,6 +3098,12 @@ public struct AppFeature {
 
             case let .conversationsLoaded(rows):
                 state.conversations = rows
+                if !state.conversationsReady { state.conversationsReady = true }
+                return .none
+
+            case .conversationsLoadFailed:
+                AppFeature.inbound.error("conversations failed to load at launch")
+                if !state.conversationsReady { state.conversationsReady = true }
                 return .none
 
             case let .threadLoaded(rows, reactions, attachments, key):

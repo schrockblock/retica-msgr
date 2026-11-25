@@ -90,7 +90,11 @@ struct ConversationListView: View {
                 Text("Its messages are removed from this device. This can't be undone.")
             }
             .overlay {
-                if store.conversationRows.isEmpty {
+                // Until the launch has loaded the conversations, an empty list means "not loaded
+                // yet", not "no chats": show that, not the first-time welcome.
+                if store.showsConversationsLoading {
+                    ProgressView("Loading your chats…")
+                } else if store.showsChatsWelcome {
                     ChatsWelcomeView { showingCompose = true }
                 }
             }

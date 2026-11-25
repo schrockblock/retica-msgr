@@ -145,6 +145,7 @@ private func deletionTestStore(_ db: any DatabaseWriter, files: AttachmentStore?
     }
     let store = deletionTestStore(db) {
         $0.conversations = [Conversation(peerHex: deletePeerA, lastBody: "m2", lastTimestamp: deleteNow)]
+        $0.conversationsReady = true   // a launched app: its conversations were loaded
     }
     // Exhaustive for the receive window: a cancel for the settled row would be an unexpected
     // received action and fail the test.
