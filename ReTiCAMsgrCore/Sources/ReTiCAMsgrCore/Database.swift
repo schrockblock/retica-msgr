@@ -402,10 +402,13 @@ public enum AppDatabase {
         return queue
     }
 
+    /// The app's database file as a write-ahead pool: reads run beside a write and never queue
+    /// behind one (stage 2 of human-scale state). The first open of a file an older build left in
+    /// rollback-journal mode converts it; its rows stay as they are.
     public static func makeOnDisk(path: String) throws -> any DatabaseWriter {
-        let queue = try DatabaseQueue(path: path)
-        try migrator().migrate(queue)
-        return queue
+        let pool = try DatabasePool(path: path)
+        try migrator().migrate(pool)
+        return pool
     }
 
     /// Any row in `messages`: the local state tied to this device's identity (every peer in a
