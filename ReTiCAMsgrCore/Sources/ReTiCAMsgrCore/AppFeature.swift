@@ -402,6 +402,14 @@ public struct AppFeature {
         // and seedReachablePeers). A peer outside it gets a path request on receipt / open
         // (`pathRequestIfUnreachable`); the answer lands here via pathLearned. Session-only.
         public var reachablePeers: SplitSet<String> = []
+        /// The peers of interest (stage 3, working set), lowercase hex: every peer the database
+        /// ties us to (`WorkingSetBuilder.storedPeers`) plus the service addresses
+        /// (`WorkingSetBuilder.serviceAddresses`). Read at launch (`.peersOfInterestLoaded`) and
+        /// joined by `.watchPeers`; it is what the app adds to the library's working set. Only these
+        /// peers get conversation work from a path or a load (`reachablePeers`, waiting group
+        /// copies, the unverified re-check), so a stranger's announce costs the app nothing.
+        /// Human-sized: it never holds the network. Session-only.
+        public var peersOfInterest: Set<String> = []
         /// Blocked senders (spec 2026-10-15 §2): lowercase lxmf.delivery hashes, mirrored from the
         /// `blockedPeers` table on launch and on every change. The node's ignore list and the
         /// extension's app-group list are both derived from this.
@@ -1069,8 +1077,15 @@ public struct AppFeature {
         /// Transport via `.node(.client(.endpoint(.transport(.rehydrateLearnedDestinations))))`.
         case rehydrateLearnedDestinations([Data: LearnedDestination])
         /// Internal: the launch pass found stored unverified rows from these senders (hex). Each
-        /// whose identity is now in `endpoint.learned` is re-checked (spec 2026-10-28).
+        /// whose identity the transport now recalls is re-checked (spec 2026-10-28).
         case _recheckUnverified([String])
+        /// Launch only: the peers of interest read at launch (stored peers and service addresses).
+        /// Only records them: the launch effect that sends this adds them to the working set itself,
+        /// since an awaited send returns before the effects this action returned have run.
+        case peersOfInterestLoaded(Set<String>)
+        /// These peers matter now: the new ones join `peersOfInterest` and the transport's working
+        /// set (`.addToWorkingSet`).
+        case watchPeers(Set<String>)
         /// Internal: `unblockPeer` removed the block on this sender (hex), after the write. What
         /// the block held back is tried again: their unverified rows are re-checked (if their
         /// identity is known) and their verified posts waiting for a group are tried again.
@@ -1393,6 +1408,22 @@ public struct AppFeature {
                         try await reloadBlockedPeers(database, send)
                     } catch: { error, _ in
                         AppFeature.inbound.error("blocked peers failed to load, node starts with an empty ignore list: \(String(describing: error), privacy: .public)")
+                    },
+                    // The peers of interest: every peer the database ties us to, in one read, and the
+                    // service addresses as they are now. Recorded first, then added to the working
+                    // set (two sends: the awaited record returns before any effect it returned would
+                    // run). A failed read leaves the service addresses alone.
+                    .run { [database, services = WorkingSetBuilder.serviceAddresses(state)] send in
+                        var peers = services
+                        do {
+                            peers.formUnion(try await database.read { try WorkingSetBuilder.storedPeers($0) })
+                        } catch {
+                            AppFeature.inbound.error("stored peers failed to load, the working set starts with the service addresses: \(String(describing: error), privacy: .public)")
+                        }
+                        await send(.peersOfInterestLoaded(peers))
+                        let hashes = WorkingSetBuilder.hashes(peers)
+                        guard !hashes.isEmpty else { return }
+                        await send(.node(.client(.endpoint(.transport(.addToWorkingSet(hashes))))))
                     },
                     .run { [database, destinationStore, cutoffs = AppFeature.destinationCutoffs(now: date.now)] send in
                         // Restore the known-destination table so each peer's network-stamp link cost
@@ -1866,12 +1897,11 @@ public struct AppFeature {
                 // InterfaceID. The app is `.connected` while any interface is up.
                 state.connectedInterfaces.insert(interfaceID)
                 state.connection = .connected
-                // Admit to the Send gate (`reachablePeers`) every peer whose persisted path is now usable
-                // (interface just registered).
+                // Admit to the Send gate (`reachablePeers`) every peer of interest whose persisted path
+                // is now usable (interface just registered).
                 // The Transport Scope has already run (child reducers reduce before this Reduce body — see the
                 // pathLearned comment), so `endpoint.interfaces` already contains the new interface here.
-                let learnedForSeed = state.node.client.endpoint.learned
-                seedReachablePeers(&state, from: learnedForSeed)
+                Self.seedReachablePeers(&state)
                 // setDisplayName must come BEFORE registerDelivery so the registration announce
                 // carries the name (registerDelivery packs LXMFAnnounceData from state.displayName
                 // at call time; TCA processes .send effects in FIFO order).
@@ -2699,6 +2729,9 @@ public struct AppFeature {
             case let .node(.client(.endpoint(.delegate(.pathLearned(h, _))))):
                 // The destination's rows (path, known row, learned peer) were saved by the library
                 // through `destinationStore` when the announce changed them; nothing is written here.
+                // A peer outside the peers of interest gets no conversation work: no Send gate entry,
+                // no group dispatch, no re-check.
+                guard state.peersOfInterest.contains(h.hexString) else { return .none }
                 state.reachablePeers.insert(h.hexString)
                 // Spec §3 "Deferred copies": this member may have group copies waiting for a path.
                 // Merged with the re-check of this sender's unverified rows (spec 2026-10-28): the
@@ -2706,6 +2739,41 @@ public struct AppFeature {
                 return .merge(
                     groupDispatchEffect(state, members: [h.hexString]),
                     recheckUnverified(state, peers: [h.hexString]))
+
+            case let .node(.client(.delegate(.destinationsLoaded(hashes)))):
+                // Rows loaded from the store (a working-set load): for the peers of interest among
+                // them, what a live path would have done. Those with a usable path join the Send gate
+                // and their waiting group copies go; every one is re-checked, since a known row
+                // without a path still carries the identity the stored messages need.
+                let peers = hashes.filter { state.peersOfInterest.contains($0.hexString) }
+                guard !peers.isEmpty else { return .none }
+                let transport = state.node.client.endpoint.transport
+                let reachable = Set(peers.filter { transport.reachableLearned($0) != nil }.map(\.hexString))
+                if !reachable.isEmpty {
+                    var gate = state.reachablePeers
+                    for hex in reachable { gate.insert(hex) }
+                    state.reachablePeers = gate
+                }
+                return .merge(
+                    groupDispatchEffect(state, members: reachable),
+                    recheckUnverified(state, peers: peers.map(\.hexString).sorted()))
+
+            case let .peersOfInterestLoaded(peers):
+                // Joined, not replaced: a peer watched before the launch read landed stays.
+                var interest = state.peersOfInterest
+                interest.formUnion(peers)
+                state.peersOfInterest = interest
+                return .none
+
+            case let .watchPeers(peers):
+                let new = Set(peers.map { $0.lowercased() }).subtracting(state.peersOfInterest)
+                guard !new.isEmpty else { return .none }
+                var interest = state.peersOfInterest
+                interest.formUnion(new)
+                state.peersOfInterest = interest
+                let hashes = WorkingSetBuilder.hashes(new)
+                guard !hashes.isEmpty else { return .none }
+                return .send(.node(.client(.endpoint(.transport(.addToWorkingSet(hashes))))))
 
             case let .node(.client(.delegate(.ticketReceived(destinationHash, ticket)))):
                 // A peer gave us a stamp ticket; the library already holds it in `outboundTickets`
@@ -3531,11 +3599,12 @@ public struct AppFeature {
                 guard !destinations.isEmpty else { return .none }
                 // Launch race: if the interface already registered before this DB read landed, the seed in
                 // interfaceConnected (Task 1) ran against an empty learned table and missed these entries. Seed
-                // from the payload now — only those whose interface is currently registered (same reachability
-                // test). No-op when disconnected: interfaceConnected will seed from Transport.learned instead.
+                // from the payload now — only peers of interest whose interface is currently registered (same
+                // reachability test). No-op when disconnected: interfaceConnected will seed from Transport.learned
+                // instead.
                 var groupDispatch: Effect<Action> = .none
                 if state.connection == .connected {
-                    seedReachablePeers(&state, from: destinations)
+                    Self.seedReachablePeers(&state, rehydrated: destinations)
                     groupDispatch = groupDispatchEffect(state, members: state.reachablePeers.flatSet)
                 }
                 // Final review F2: the router's `knownIdentities` is fed only by a live
@@ -3886,15 +3955,17 @@ public struct AppFeature {
         SenderDirectoryReducer()
     }
 
-    /// Re-checks the stored unverified rows of each sender in `peers` whose identity is in
-    /// `endpoint.learned` (spec 2026-10-28), the same table `announceRowTapped` reads: that entry
-    /// came from a signed announce, so the key is authenticated. A sender with nothing stored costs
-    /// one indexed read. When rows changed, the list and the open thread reload, removed
-    /// attachments leave the image cache, and the badge is recomputed.
+    /// Re-checks the stored unverified rows of each sender in `peers` whose identity the transport
+    /// recalls (`endpoint.recall(destinationHash:)`: the known row, else the learned one; spec
+    /// 2026-10-28). Both rows come from a signed announce, so the key is authenticated, and the known
+    /// row outlives the path, so a sender whose path has expired is still checked. One read asks
+    /// which of these senders have stored bytes. When rows changed, the list and the open thread
+    /// reload, removed attachments leave the image cache, and the badge is recomputed.
     private func recheckUnverified(_ state: State, peers: [String]) -> Effect<Action> {
+        let endpoint = state.node.client.endpoint
         let checks: [(hex: String, identity: Identity)] = peers.compactMap { hex in
             guard let hash = Data(hexString: hex),
-                  let identity = state.node.client.endpoint.learned[hash]?.identity else { return nil }
+                  let identity = endpoint.recall(destinationHash: hash) else { return nil }
             return (hex, identity)
         }
         guard !checks.isEmpty else { return .none }
@@ -3911,7 +3982,7 @@ public struct AppFeature {
         let now = date.now
         let watched = state.watchedThread
         return .run { [database, attachmentStore, attachmentCacheEvictor] send in
-            let pending = Set(try await UnverifiedRecheck.pendingPeers(database))
+            let pending = Set(try await UnverifiedRecheck.pendingPeers(database, among: checks.map(\.hex)))
             var changed = false
             var removed: [UUID] = []
             var groups = UnverifiedRecheck.GroupChanges()
@@ -4895,27 +4966,32 @@ private func connectRadio(_ kind: RadioKind, _ state: inout AppFeature.State) ->
     return .concatenate(sync, radioRestartEffect(kind, state))
 }
 
-// Seed `reachablePeers` (the Send gate, "a send would route now") from learned destinations that
-// are reachable RIGHT NOW:
-// present in `destinations` AND whose interface is currently registered. `interfaces` is EMPTY
-// whenever the socket is down (every interface deregisters), so this no-ops until an interface
-// registers — the same reachability test `reachableLearned` uses (ReTiCA Transport.swift:159-163)
-// and DiagnosticsSnapshot's pathsLayer uses. Idempotent (Set insert); safe to call from multiple
-// sites. Read `interfaces` into a local FIRST so we are not reading and mutating `state` in the
-// same access.
-private func seedReachablePeers(_ state: inout AppFeature.State,
-                                from destinations: some Sequence<(key: Data, value: LearnedDestination)>) {
-    let interfaces = state.node.client.endpoint.interfaces
-    guard !interfaces.isEmpty else { return }
-    // Into a local set, written back once. An insert straight into `state.reachablePeers` copies
-    // the whole set each time: the `@ObservableState` accessors keep the old value alive while the
-    // property is mutated, so copy-on-write never finds the storage unique, and seeding a
-    // 33 000-row table that way took seconds on the main thread at every launch (2026-11-18).
-    var reachable = state.reachablePeers
-    for (hash, entry) in destinations where interfaces[entry.interfaceID] != nil {
-        reachable.insert(hash.hexString)
+extension AppFeature {
+    /// Seeds `reachablePeers` (the Send gate, "a send would route now") with the peers of interest
+    /// reachable RIGHT NOW: `reachableLearned` is non-nil, so the learned path's interface is
+    /// currently registered. `interfaces` is EMPTY whenever the socket is down (every interface
+    /// deregisters), so this no-ops until an interface registers. It walks the peers of interest,
+    /// never the path table, so its cost is the set's whatever the network holds. Idempotent.
+    static func seedReachablePeers(_ state: inout State) {
+        seedReachablePeers(&state, rehydrated: [:])
     }
-    state.reachablePeers = reachable
+
+    /// The same, also admitting a peer of interest whose path is in `rehydrated` (the launch's
+    /// learned rows, before Transport has been sent them) on a registered interface.
+    static func seedReachablePeers(_ state: inout State, rehydrated: [Data: LearnedDestination]) {
+        let transport = state.node.client.endpoint.transport
+        guard !transport.interfaces.isEmpty else { return }
+        // Into a local set, written back once. An insert straight into `state.reachablePeers` copies
+        // the whole set each time: the `@ObservableState` accessors keep the old value alive while the
+        // property is mutated, so copy-on-write never finds the storage unique (2026-11-18).
+        var reachable = state.reachablePeers
+        for hex in state.peersOfInterest {
+            guard let hash = Data(hexString: hex) else { continue }
+            let restored = rehydrated[hash].map { transport.interfaces[$0.interfaceID] != nil } ?? false
+            if restored || transport.reachableLearned(hash) != nil { reachable.insert(hex) }
+        }
+        state.reachablePeers = reachable
+    }
 }
 
 // Reload helpers (file-scope free functions — no self capture in @Sendable effects).

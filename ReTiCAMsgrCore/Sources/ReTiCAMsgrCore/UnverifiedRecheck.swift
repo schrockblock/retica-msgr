@@ -249,4 +249,19 @@ public enum UnverifiedRecheck {
                 """)
         }
     }
+
+    /// The senders among `senders` with stored bytes waiting for a check: one read that names only
+    /// them, for a re-check of a few peers (a path, a load), so its cost does not grow with every
+    /// other unverified sender.
+    static func pendingPeers(_ database: any DatabaseReader, among senders: [String]) async throws -> [String] {
+        guard !senders.isEmpty else { return [] }
+        let placeholders = Array(repeating: "?", count: senders.count).joined(separator: ",")
+        return try await database.read { db in
+            try String.fetchAll(db, sql: """
+                SELECT DISTINCT m.peerHex FROM unverifiedPackets u
+                JOIN messages m ON m.id = u.messageId
+                WHERE m.validated = 0 AND m.peerHex IN (\(placeholders))
+                """, arguments: StatementArguments(senders))
+        }
+    }
 }
