@@ -143,7 +143,10 @@ import ReTiCAMsgrPushService
 // phones, and it, learn of the departure only by the peering timeout (22 s, found by a 4 s job, so
 // 22-26 s later). `rejoinLAN` puts it back; what was written meanwhile is lost, not queued.
 // A phone on the LAN may be launched with no hub online: its dials of the hub are then refused
-// until the hub starts.
+// until the hub starts. Two notes on that: the app redials every 5 s for as long as the hub is
+// down, so each refused dial is in `Hub.dials(from:)` and in the app's dial history (count them
+// out of any dial-count assertion); and the lifting of the refusal when the hub starts later is
+// untested (no scenario starts the hub after a LAN phone launched).
 // What the LAN model does not do: there is ONE LAN segment and every phone on it hears every
 // other (no partial reachability); a phone has one NIC (`en0`) whose address never changes (no
 // Wi-Fi to cellular change, no address change, no NIC loss); no datagram is lost, delayed or
@@ -2092,23 +2095,46 @@ final class Phone {
     /// `auto:` interface. 0 for a phone not on the LAN.
     var lanPeerCount: Int { store.state.autoInterfacePeerCount }
 
-    /// The app's route to `other` goes over the LAN now: its learned path (in state, or for a
-    /// stranger in normal mode, in the stored path rows) is on an `auto:` interface that is
-    /// connected. A route held on an `auto:` interface that has since gone (stranded) is false.
-    func routeIsOnLAN(to other: Phone) async -> Bool {
-        let interfaceID: String
+    /// The medium a learned route is held on.
+    enum RouteMedium: Equatable, Sendable { case lan, hub }
+
+    /// The interface id of the app's learned route to `other`: in state, or for a stranger in
+    /// normal mode, in the stored path rows. Nil with no route.
+    private func routeInterfaceID(to other: Phone) async -> String? {
         if let route = store.state.node.client.endpoint.learned[other.address] {
-            interfaceID = route.interfaceID.rawValue
-        } else {
-            let hex = other.address.hexString
-            let row = try? await database.read { db in
-                try LearnedDestinationRow.where { $0.destinationHashHex.eq(hex) }.fetchOne(db)
-            }
-            guard let row else { return false }
-            interfaceID = row.interfaceId
+            return route.interfaceID.rawValue
         }
-        return interfaceID.hasPrefix("auto:")
-            && store.state.connectedInterfaces.contains(InterfaceID(interfaceID))
+        let hex = other.address.hexString
+        let row = try? await database.read { db in
+            try LearnedDestinationRow.where { $0.destinationHashHex.eq(hex) }.fetchOne(db)
+        }
+        return row?.interfaceId
+    }
+
+    /// The KIND of medium the app's learned route to `other` is held on, whether or not that
+    /// interface is still up (as ReTiCA's `MessagingWorld.routeMedium`): `.lan` for an `auto:`
+    /// interface, `.hub` for the hub node's TCP slot, nil with no route. A route stranded on a LAN
+    /// peer that has gone is still `.lan`: Transport's `.interfaceDisconnected` leaves `learned`
+    /// alone (ReTiCA Transport.swift:1411-1427); see `routeIsStranded`. An id that is neither
+    /// records an issue and returns nil.
+    func routeMedium(to other: Phone) async -> RouteMedium? {
+        guard let id = await routeInterfaceID(to: other) else { return nil }
+        if id.hasPrefix("auto:") { return .lan }
+        if id == Phone.hubEntry.interfaceID.rawValue { return .hub }
+        Issue.record("\(name)'s route to \(other.name) is on \(id), which is neither the LAN nor the hub")
+        return nil
+    }
+
+    /// The app's route to `other` is held on the LAN. Kind only: it may be stranded
+    /// (`routeIsStranded`).
+    func routeIsOnLAN(to other: Phone) async -> Bool { await routeMedium(to: other) == .lan }
+
+    /// The app holds a route to `other` on an interface that is no longer connected: the route is
+    /// stranded (a send on it fails `.interfaceUnavailable`) and nothing has re-homed it yet.
+    /// False with no route.
+    func routeIsStranded(to other: Phone) async -> Bool {
+        guard let id = await routeInterfaceID(to: other) else { return false }
+        return !store.state.connectedInterfaces.contains(InterfaceID(id))
     }
 
     /// The person registers for push: APNs hands the app a device token, the app asks the hub to
