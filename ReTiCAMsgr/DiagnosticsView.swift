@@ -6,6 +6,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import ComposableArchitecture
+import SQLiteData
 import ReTiCAMsgrCore
 
 /// Read-only triage. All derivation lives in `DiagnosticsSnapshot`; this file renders and
@@ -19,7 +20,7 @@ struct DiagnosticsView: View {
     let store: StoreOf<AppFeature>
 
     private var snapshot: DiagnosticsSnapshot {
-        DiagnosticsSnapshot(from: store.state, at: Date(),
+        DiagnosticsSnapshot(from: store.state, stored: store.diagnosticsStored, at: Date(),
                             tableRowLimit: DiagnosticsSnapshot.screenTableRowLimit)
     }
 
@@ -32,7 +33,8 @@ struct DiagnosticsView: View {
                     Label("Share diagnostics", systemImage: "square.and.arrow.up")
                 }
                 Button {
-                    Pasteboard.copy(DiagnosticsExport(store: store).text)
+                    let export = DiagnosticsExport(store: store)
+                    Task { Pasteboard.copy(await export.text()) }
                 } label: {
                     Label("Copy to clipboard", systemImage: "doc.on.doc")
                 }
@@ -76,6 +78,10 @@ struct DiagnosticsView: View {
                 Text("Icons: Material Design Icons by Pictogrammers, Apache License 2.0.")
             }
         }
+        .task {
+            store.send(.diagnosticsOpened)
+        }
+        .onDisappear { store.send(.diagnosticsClosed) }
         .navigationTitle("Diagnostics")
         .inlineNavigationTitle()
     }
@@ -110,14 +116,27 @@ struct DiagnosticsView: View {
 /// button's action, or by the share sheet once a destination is chosen. Never from `body`.
 private nonisolated struct DiagnosticsExport: Transferable {
     let store: StoreOf<AppFeature>
+    let database: any DatabaseWriter
 
-    @MainActor var text: String {
-        DiagnosticsSnapshot(from: store.state, at: Date()).text
+    init(store: StoreOf<AppFeature>) {
+        self.store = store
+        @Dependency(\.defaultDatabase) var database
+        self.database = database
+    }
+
+    /// The snapshot of the state (taken on the main actor), then every stored row (paged off it).
+    func text() async -> String {
+        let head = await MainActor.run {
+            DiagnosticsSnapshot(from: store.state, at: Date()).text
+        }
+        let stored = (try? await DiagnosticsStored.exportText(database))
+            ?? "\nSTORED ROWS\n  (the database could not be read)\n"
+        return head + stored
     }
 
     static var transferRepresentation: some TransferRepresentation {
         DataRepresentation(exportedContentType: .utf8PlainText) { export in
-            await MainActor.run { Data(export.text.utf8) }
+            Data(await export.text().utf8)
         }
         // Without a name the share sheet's Save to Files writes a file called "text", no extension.
         .suggestedFileName("ReTiCAMsgr diagnostics.txt")

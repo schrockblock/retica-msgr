@@ -63,7 +63,11 @@ public struct DiagnosticsSnapshot: Equatable {
     /// - Parameter tableRowLimit: the most entries Paths and Peers each list, lowest hash first.
     ///   Past it, one closing row says how many are not shown. Health and reason always count
     ///   every entry. The default lists everything, which is what `text` is for.
-    public init(from state: AppFeature.State, at date: Date, tableRowLimit: Int = .max) {
+    /// - Parameter stored: what the database holds. With it, Paths and Peers show the state's count
+    ///   beside the stored one, list the stored rows, and take their `(N more)` and health from the
+    ///   stored counts. Nil lists the state's own tables.
+    public init(from state: AppFeature.State, stored: DiagnosticsStored? = nil, at date: Date,
+                tableRowLimit: Int = .max) {
         self.generatedAt = date
         var layers = [Self.socketLayer(state)]
         if state.autoInterfaceAvailable {
@@ -81,8 +85,8 @@ public struct DiagnosticsSnapshot: Equatable {
         }
         layers += [
             Self.identityLayer(state),
-            Self.pathsLayer(state, rowLimit: tableRowLimit),
-            Self.peersLayer(state, at: date, rowLimit: tableRowLimit),
+            Self.pathsLayer(state, stored: stored, rowLimit: tableRowLimit),
+            Self.peersLayer(state, stored: stored, at: date, rowLimit: tableRowLimit),
             Self.linksLayer(state, at: date),
             Self.deliveryLayer(state),
             Self.dialsLayer(state, at: date, rowLimit: tableRowLimit),
@@ -604,7 +608,8 @@ extension DiagnosticsSnapshot {
     /// network `key` and its Ed25519 `seed` — membership credentials for an access-controlled
     /// network. Only `interfaceID.rawValue` is rendered here, and nothing on this layer may ever
     /// widen to the full profile.
-    static func pathsLayer(_ state: AppFeature.State, rowLimit: Int = .max) -> Layer {
+    static func pathsLayer(_ state: AppFeature.State, stored: DiagnosticsStored? = nil,
+                           rowLimit: Int = .max) -> Layer {
         let endpoint = state.node.client.endpoint
         let interfaces = endpoint.interfaces
         let learned = endpoint.learned
@@ -631,7 +636,24 @@ extension DiagnosticsSnapshot {
                 "hops=\(entry.hops) next=\(next) if=\(entry.interfaceID.rawValue) "
                 + "reachable=\(reachable.map { $0 ? "yes" : "NO" } ?? "?")")
         }
-        if learned.isEmpty {
+        if let stored {
+            rows = [Row("in memory", "\(learned.count)"), Row("stored", "\(stored.learnedCount)")]
+            for record in stored.paths {
+                guard let entry = record.learned else { continue }
+                let reachable: Bool? = interfacesKnown ? (interfaces[entry.interfaceID] != nil) : nil
+                let next = entry.nextHop.map { $0.hexString } ?? "direct"
+                rows.append(Row(
+                    record.hash.hexString,
+                    "hops=\(entry.hops) next=\(next) if=\(entry.interfaceID.rawValue) "
+                    + "reachable=\(reachable.map { $0 ? "yes" : "NO" } ?? "?")"))
+            }
+            if stored.learnedCount == 0 {
+                rows.append(Row("(none)", "no paths stored"))
+            } else if stored.learnedCount > stored.paths.count {
+                rows.append(Row("(\(stored.learnedCount - stored.paths.count) more)",
+                                "not shown here — the shared text lists every path"))
+            }
+        } else if learned.isEmpty {
             rows = [Row("(none)", "no paths learned this session")]
         } else if learned.count > listed.count {
             rows.append(Row("(\(learned.count - listed.count) more)",
@@ -651,7 +673,11 @@ extension DiagnosticsSnapshot {
         }
 
         // Counted over the whole table, listed or not.
-        let unreachable = learned.values.reduce(into: 0) { count, entry in
+        let unreachable = stored.map { stored in
+            stored.pathsByInterface.reduce(into: 0) { count, entry in
+                if interfaces[InterfaceID(entry.key)] == nil { count += entry.value }
+            }
+        } ?? learned.values.reduce(into: 0) { count, entry in
             if interfaces[entry.interfaceID] == nil { count += 1 }
         }
         guard unreachable == 0 else {
@@ -681,7 +707,7 @@ extension DiagnosticsSnapshot {
     /// the app cannot message — opportunistic send needs the identity, `openLink` needs the
     /// path. This row names that state instead of leaving it to be inferred from a greyed-out
     /// Send button.
-    static func peersLayer(_ state: AppFeature.State, at date: Date,
+    static func peersLayer(_ state: AppFeature.State, stored: DiagnosticsStored? = nil, at date: Date,
                            rowLimit: Int = .max) -> Layer {
         let learned = state.node.client.endpoint.learned
         let peers = state.node.client.learnedPeers
@@ -702,7 +728,23 @@ extension DiagnosticsSnapshot {
                 "\(hash.hexString) heard=\(age(peer.learnedAt.timeIntervalSince1970, now)) "
                 + "cost=\(cost) path=\(hasPath ? "yes" : "NO")")
         }
-        if peers.isEmpty {
+        if let stored {
+            rows = [Row("in memory", "\(peers.count)"), Row("stored", "\(stored.peerCount)")]
+            for record in stored.peers {
+                guard let peer = record.peer else { continue }
+                let cost = peer.stampCost.map(formatStampCost) ?? "-"
+                rows.append(Row(
+                    peer.displayName ?? "(unnamed)",
+                    "\(record.hash.hexString) heard=\(age(peer.learnedAt.timeIntervalSince1970, now)) "
+                    + "cost=\(cost) path=\(record.learned != nil ? "yes" : "NO")"))
+            }
+            if stored.peerCount == 0 {
+                rows.append(Row("(none)", "no peers stored"))
+            } else if stored.peerCount > stored.peers.count {
+                rows.append(Row("(\(stored.peerCount - stored.peers.count) more)",
+                                "not shown here — the shared text lists every peer"))
+            }
+        } else if peers.isEmpty {
             rows = [Row("(none)", "no peers detected")]
         } else if peers.count > listed.count {
             rows.append(Row("(\(peers.count - listed.count) more)",
@@ -710,7 +752,7 @@ extension DiagnosticsSnapshot {
         }
 
         // Counted over the whole table, listed or not.
-        let pathless = peers.keys.reduce(into: 0) { count, hash in
+        let pathless = stored?.pathlessPeerCount ?? peers.keys.reduce(into: 0) { count, hash in
             if learned[hash] == nil { count += 1 }
         }
         guard pathless == 0 else {

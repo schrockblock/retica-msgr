@@ -434,6 +434,12 @@ public struct AppFeature {
         /// or a search change outside that is ignored, since a refresh can outlive its cancel
         /// (a `.run`'s cancel id is registered only once its task starts).
         public var announcesOpen = false
+        /// What the database holds, for the Diagnostics screen: nil until the first read is in and
+        /// after the screen closes (the screen then shows the state's tables alone).
+        public var diagnosticsStored: DiagnosticsStored? = nil
+        /// The screen is open: between `.diagnosticsOpened` and `.diagnosticsClosed`. A read that
+        /// lands outside that is ignored, since a refresh can outlive its cancel.
+        public var diagnosticsOpen = false
         /// A report waiting for the mail composer; nil when none is showing.
         public var reportDraft: ReportDraft? = nil
 
@@ -1045,6 +1051,13 @@ public struct AppFeature {
         case announceSearchChanged(String)
         /// A page read by `AnnounceListClient`. Internal.
         case announcePageLoaded(AnnounceList)
+        /// The Diagnostics screen appeared: the stored counts and rows are read at once and every
+        /// `diagnosticsRefreshInterval` until `.diagnosticsClosed`.
+        case diagnosticsOpened
+        /// The screen went away: the refresh stops and the stored figures are cleared.
+        case diagnosticsClosed
+        /// What a read of the database found. Internal; ignored while the screen is closed.
+        case diagnosticsStoredLoaded(DiagnosticsStored)
         /// Tap on a detected-announce row: request that peer's public key over an authenticated link.
         case announceRowTapped(destinationHashHex: String)
         case sendTapped
@@ -1187,6 +1200,9 @@ public struct AppFeature {
         /// The open Announces sheet's page reads: the first one and the refresh every
         /// `announceRefreshInterval`. Restarted by a search change, cancelled when the sheet closes.
         case announceRefresh
+        /// The open Diagnostics screen's stored counts and rows: read at once, then every
+        /// `diagnosticsRefreshInterval`. Cancelled when the screen closes.
+        case diagnosticsRefresh
     }
 
     @Dependency(\.defaultDatabase) var database
@@ -1216,6 +1232,7 @@ public struct AppFeature {
 
     /// How often the open Announces sheet's page is read again.
     static let announceRefreshInterval: Duration = .seconds(2)
+    static let diagnosticsRefreshInterval: Duration = .seconds(2)
 
     /// How often stored destination rows past their cut-offs are deleted while the app runs (they
     /// are also deleted at launch, before the restores read them).
@@ -3537,6 +3554,20 @@ public struct AppFeature {
                 return .merge(.cancel(id: CancelID.announceRefresh),
                               .run { _ in await client.close() })
 
+            case .diagnosticsOpened:
+                state.diagnosticsOpen = true
+                return diagnosticsRefreshEffect()
+
+            case let .diagnosticsStoredLoaded(stored):
+                guard state.diagnosticsOpen else { return .none }
+                state.diagnosticsStored = stored
+                return .none
+
+            case .diagnosticsClosed:
+                state.diagnosticsOpen = false
+                state.diagnosticsStored = nil
+                return .cancel(id: CancelID.diagnosticsRefresh)
+
             case .reannounceDue:
                 return .send(.node(.client(.announceDelivery)))
 
@@ -4296,6 +4327,26 @@ public struct AppFeature {
             }
         }
         .cancellable(id: CancelID.announceRefresh, cancelInFlight: true)
+    }
+
+    /// The open Diagnostics screen's reads: one now, then one every `diagnosticsRefreshInterval`.
+    /// A read that fails sends nothing, so the screen keeps its last figures rather than zeros.
+    private func diagnosticsRefreshEffect() -> Effect<Action> {
+        let database = database
+        let clock = clock
+        return .run { send in
+            func read() async -> DiagnosticsStored? {
+                try? await database.read {
+                    try DiagnosticsStored.read($0, rowLimit: DiagnosticsSnapshot.screenTableRowLimit)
+                }
+            }
+            if let first = await read() { await send(.diagnosticsStoredLoaded(first)) }
+            while true {
+                try await clock.sleep(for: Self.diagnosticsRefreshInterval)
+                if let stored = await read() { await send(.diagnosticsStoredLoaded(stored)) }
+            }
+        }
+        .cancellable(id: CancelID.diagnosticsRefresh, cancelInFlight: true)
     }
 
     /// Starts the periodic sync timer when it is wanted and not running, stops it when it runs
