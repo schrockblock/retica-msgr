@@ -126,6 +126,54 @@ final class BlockingHolder: @unchecked Sendable {
     #expect(countAfter == 1)
 }
 
+/// An ingest batch waits for the database's one writer; a read of what is already committed does not
+/// wait for it (or for the batch queued behind it), and the batch lands once the writer lets go.
+@Test func destinationIngestAReadCompletesWhileAnIngestBatchIsOpen() async throws {
+    let folder = try makeFolder()
+    defer { cleanUp(folder) }
+    let database = try AppDatabase.makeOnDisk(path: folder.appendingPathComponent("db.sqlite").path)
+    let store = DestinationStore.database(database, clock: TestClock())
+    let first = Identity(), second = Identity()
+    func ingestOf(_ peer: Identity) -> AnnounceIngest {
+        AnnounceIngest(raw: destinationTestAnnounce(of: peer), interfaceID: InterfaceID("tcp:hub"),
+                       requiredStampValue: 0, enforceStamp: false, receivedAt: t0)
+    }
+    await store.ingest(ingestOf(first))
+    await store.flush()
+
+    let entered = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let writer = BlockingHolder {
+        try database.write { _ in
+            entered.signal()
+            release.wait()
+        }
+    }
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global().async { entered.wait(); continuation.resume() }
+    }
+    await store.ingest(ingestOf(second))
+    let flushing = Task { await store.flush() }
+    let seen = LockIsolated<Int?>(nil)
+    let reader = Task.detached {
+        let count = try database.read { try KnownDestinationRow.fetchCount($0) }
+        seen.setValue(count)
+    }
+    for _ in 0..<200 where seen.value == nil {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    let readFinishedBeforeTheTimeout = seen.value != nil
+    release.signal()
+    try await writer.finished()
+    await flushing.value
+    try await reader.value
+
+    #expect(readFinishedBeforeTheTimeout)
+    #expect(seen.value == 1)
+    let saved = try await savedDestinations(database)
+    #expect(saved.known.count == 2)
+}
+
 @Test func databasePoolTheStoreWritesAndLoadsThroughAnOnDiskPool() async throws {
     let folder = try makeFolder()
     defer { cleanUp(folder) }

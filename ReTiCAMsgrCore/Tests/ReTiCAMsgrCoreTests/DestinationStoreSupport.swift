@@ -9,14 +9,16 @@ import ReTiCATransport
 // Shared by the tests of the destination store's wiring (stage 2 of human-scale state).
 
 /// `peer`'s LXMF delivery announce as raw bytes for `.received`.
-func destinationTestAnnounce(of peer: Identity, displayName: String? = "Peer", stampCost: Double? = nil) -> Data {
+/// `emitted` is the announce's emission time (its recency); `ratchet` adds a ratchet public key.
+func destinationTestAnnounce(of peer: Identity, displayName: String? = "Peer", stampCost: Double? = nil,
+                             emitted: UInt64 = 1_700_000_000, ratchet: Data? = nil) -> Data {
     let dest = Destination(kind: .single, direction: .in, appName: LXMessage.appName,
                            aspects: LXMessage.deliveryAspects, identity: peer)!
-    let randomHash = Announce.randomHash(now: 1_700_000_000, randomPrefix: Data(repeating: 0x02, count: 5))
+    let randomHash = Announce.randomHash(now: emitted, randomPrefix: Data(repeating: 0x02, count: 5))
     let payload = Announce.buildPayload(identity: peer, destinationHash: dest.hash, nameHash: dest.nameHash,
-                                        randomHash: randomHash,
+                                        randomHash: randomHash, ratchet: ratchet,
                                         appData: LXMFAnnounceData.pack(displayName: displayName, stampCost: stampCost))
-    return try! Packet.announce(from: dest, payload: payload).packed()
+    return try! Packet.announce(from: dest, payload: payload, ratchetPresent: ratchet != nil).packed()
 }
 
 /// Hears that announce on `interfaceID` and waits for `.pathLearned`. Transport takes an announce

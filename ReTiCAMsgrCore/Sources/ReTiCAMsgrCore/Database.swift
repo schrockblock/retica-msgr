@@ -391,6 +391,15 @@ public enum AppDatabase {
             // The per-sender bound and the unblock retry look rows up by sender.
             try db.create(index: "pendingGroupPosts_senderHex", on: "pendingGroupPosts", columns: ["senderHex"])
         }
+        m.registerMigration("addDestinationRecencyIndexes") { db in
+            // Newest-first list queries over the three destination tables (the Announces sheet and
+            // the member picker) read by recency. Additive: no row changes, no table changes.
+            try db.create(index: "learnedPeerRows_learnedAt", on: "learnedPeerRows", columns: ["learnedAt"])
+            try db.create(index: "learnedDestinationRows_learnedAt", on: "learnedDestinationRows",
+                          columns: ["learnedAt"])
+            try db.create(index: "knownDestinationRows_lastHeard", on: "knownDestinationRows",
+                          columns: ["lastHeard"])
+        }
         return m
     }
 

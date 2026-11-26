@@ -15,6 +15,9 @@ struct DestinationStoreTuning: Equatable, Sendable {
     var bufferLimit: Int = 5_000
     /// Flushes per `destinationFlush` trace line.
     var traceEvery: Int = 30
+    /// Announces held between flushes for `ingest`. One past this is dropped (the network repeats
+    /// announces) and counted.
+    var ingestLimit: Int = 2_000
 }
 
 extension DestinationStore {
@@ -40,7 +43,9 @@ extension DestinationStore {
             save: { records in await buffer.save(records) },
             load: { hashes in await buffer.load(hashes) },
             expire: { cutoffs in await buffer.expire(cutoffs) },
-            flush: { await buffer.flush() }
+            flush: { await buffer.flush() },
+            ingest: { announce in await buffer.ingest(announce) },
+            loadPage: { after, limit in await buffer.loadPage(after: after, limit: limit) }
         )
     }
 }
@@ -57,6 +62,8 @@ actor DestinationStoreBuffer {
     private let trace: (@Sendable (String) -> Void)?
 
     private var pending: [Data: Record] = [:]
+    /// Announces for `ingest`, in arrival order.
+    private var pendingIngests: [AnnounceIngest] = []
     private var timer: Task<Void, Never>?
     /// Flushes are serial: one that starts while another writes waits for it.
     private var writing = false
@@ -69,6 +76,9 @@ actor DestinationStoreBuffer {
     private var maxBatch: Duration = .zero
     private var dropped = 0
     private var failed = 0
+    private var ingested = 0
+    private var rejected = 0
+    private var ingestDropped = 0
 
     init(database: any DatabaseWriter, clock: any Clock<Duration>, tuning: DestinationStoreTuning,
          trace: (@Sendable (String) -> Void)?) {
@@ -94,37 +104,73 @@ actor DestinationStoreBuffer {
         if !pending.isEmpty, timer == nil { startTimer() }
     }
 
+    /// Queues one stranger's announce. It is checked and written at the next flush, off the main
+    /// thread. One past `ingestLimit` is dropped.
+    func ingest(_ announce: AnnounceIngest) {
+        if pendingIngests.count >= tuning.ingestLimit {
+            ingestDropped += 1
+            return
+        }
+        pendingIngests.append(announce)
+        if timer == nil { startTimer() }
+    }
+
     func flush() async {
         timer?.cancel()
         timer = nil
         await write(explicit: true)
     }
 
+    /// Always returns: a failed read answers `[]`.
     func load(_ hashes: [Data]) async -> [DestinationStore.Record] {
         await flush()
         let hexes = hashes.map(\.hexString)
-        let found = try? await database.read { db in
-            (try LearnedDestinationRow.where { $0.destinationHashHex.in(hexes) }.fetchAll(db),
-             try KnownDestinationRow.where { $0.destinationHashHex.in(hexes) }.fetchAll(db),
-             try LearnedPeerRow.where { $0.destinationHashHex.in(hexes) }.fetchAll(db))
+        guard let byHash = try? await database.read({ db in try Self.fetch(hexes, db) }) else { return [] }
+        return hashes.compactMap { byHash[$0] }
+    }
+
+    /// The records whose hash sorts after `after`, ascending, at most `limit`: the union of the three
+    /// tables' keys (lowercase hex sorts as the bytes do). Always returns: a failed read answers `[]`.
+    func loadPage(after: Data?, limit: Int) async -> [DestinationStore.Record] {
+        await flush()
+        guard limit > 0 else { return [] }
+        let afterHex = after?.hexString ?? ""
+        let page = try? await database.read { db -> [Record] in
+            let hexes = try String.fetchAll(db, sql: """
+                SELECT destinationHashHex FROM (
+                    SELECT destinationHashHex FROM learnedDestinationRows WHERE destinationHashHex > ?
+                    UNION SELECT destinationHashHex FROM knownDestinationRows WHERE destinationHashHex > ?
+                    UNION SELECT destinationHashHex FROM learnedPeerRows WHERE destinationHashHex > ?)
+                ORDER BY destinationHashHex LIMIT ?
+                """, arguments: [afterHex, afterHex, afterHex, limit])
+            let byHash = try Self.fetch(hexes, db)
+            return byHash.values.sorted { $0.hash.lexicographicallyPrecedes($1.hash) }
         }
-        guard let found else { return [] }
+        return page ?? []
+    }
+
+    /// The records for these hashes (hex) as the three tables hold them. A hash no table holds is
+    /// absent.
+    private static func fetch(_ hexes: [String], _ db: Database) throws -> [Data: Record] {
+        let learnedRows = try LearnedDestinationRow.where { $0.destinationHashHex.in(hexes) }.fetchAll(db)
+        let knownRows = try KnownDestinationRow.where { $0.destinationHashHex.in(hexes) }.fetchAll(db)
+        let peerRows = try LearnedPeerRow.where { $0.destinationHashHex.in(hexes) }.fetchAll(db)
         var byHash: [Data: Record] = [:]
-        for row in found.0 {
+        for row in learnedRows {
             guard let (hash, destination) = row.toLearnedDestination() else { continue }
             byHash[hash, default: Record(hash: hash)].learned = destination
         }
-        for row in found.1 {
+        for row in knownRows {
             guard let (hash, destination) = row.toKnownDestination() else { continue }
             byHash[hash, default: Record(hash: hash)].known = destination
         }
-        for row in found.2 {
+        for row in peerRows {
             guard let hash = Data(hexString: row.destinationHashHex) else { continue }
             byHash[hash, default: Record(hash: hash)].peer = DestinationStore.Peer(
                 displayName: row.displayName, stampCost: row.stampCost,
                 supportsCompression: row.supportsCompression, learnedAt: row.learnedAt)
         }
-        return hashes.compactMap { byHash[$0] }
+        return byHash
     }
 
     func expire(_ cutoffs: DestinationStore.Cutoffs) async {
@@ -157,7 +203,9 @@ actor DestinationStoreBuffer {
         writing = true
         let taken = Array(pending.values)
         pending = [:]
-        if !taken.isEmpty {
+        let takenIngests = pendingIngests
+        pendingIngests = []
+        if !taken.isEmpty || !takenIngests.isEmpty {
             flushes += 1
             var start = 0
             while start < taken.count {
@@ -175,6 +223,14 @@ actor DestinationStoreBuffer {
                 }
                 maxBatch = max(maxBatch, ContinuousClock.now - began)
             }
+            start = 0
+            while start < takenIngests.count {
+                let batch = Array(takenIngests[start..<min(start + tuning.batchSize, takenIngests.count)])
+                start += batch.count
+                let began = ContinuousClock.now
+                await writeIngests(batch)
+                maxBatch = max(maxBatch, ContinuousClock.now - began)
+            }
             if flushes >= tuning.traceEvery || explicit { emitTrace() }
         }
         writing = false
@@ -183,18 +239,79 @@ actor DestinationStoreBuffer {
         for continuation in resumed { continuation.resume() }
     }
 
+    /// One batch of announces: one read of the stored records for its hashes, then each announce
+    /// checked and merged outside any transaction (a later announce for a hash sees the earlier one),
+    /// then one write transaction. A batch whose read fails is dropped (the network repeats announces)
+    /// rather than written blind over rows it could not see.
+    private func writeIngests(_ batch: [AnnounceIngest]) async {
+        var hashes: [Data] = []
+        for announce in batch {
+            if let hash = Packet(raw: announce.raw)?.destinationHash, hash.count == 16 { hashes.append(hash) }
+        }
+        let hexes = Set(hashes.map(\.hexString)).sorted()
+        guard let found = try? await database.read({ db in try Self.fetch(hexes, db) }) else {
+            failed += 1
+            return
+        }
+        var view = found
+        var toWrite: [Data: Record] = [:]
+        var accepted = 0
+        for announce in batch {
+            guard let hash = Packet(raw: announce.raw)?.destinationHash, hash.count == 16,
+                  let rows = AnnounceIngest.rows(for: announce, stored: view[hash])
+            else {
+                rejected += 1
+                continue
+            }
+            accepted += 1
+            Self.merge(rows, into: &view)
+            Self.merge(rows, into: &toWrite)
+        }
+        guard !toWrite.isEmpty else { return }
+        let records = Array(toWrite.values)
+        do {
+            try await database.write { db in
+                for record in records { try Self.upsert(record, db) }
+            }
+            ingested += accepted
+        } catch {
+            failed += 1
+        }
+    }
+
+    private static func merge(_ rows: Record, into table: inout [Data: Record]) {
+        if var held = table[rows.hash] {
+            held.absorb(rows)
+            table[rows.hash] = held
+        } else {
+            table[rows.hash] = rows
+        }
+    }
+
     private func emitTrace() {
         let ms = Double(maxBatch.components.seconds) * 1_000
             + Double(maxBatch.components.attoseconds) / 1e15
         trace?("destinationFlush flushes=\(flushes) records=\(records) batches=\(batches) "
-               + "maxBatchMs=\(String(format: "%.1f", ms)) dropped=\(dropped) failed=\(failed)")
+               + "maxBatchMs=\(String(format: "%.1f", ms)) "
+               + "ingested=\(ingested) rejected=\(rejected) ingestDropped=\(ingestDropped) "
+               + "dropped=\(dropped) failed=\(failed)")
         flushes = 0; records = 0; batches = 0; maxBatch = .zero; dropped = 0; failed = 0
+        ingested = 0; rejected = 0; ingestDropped = 0
     }
 
     /// A real upsert per part the record carries; a nil part touches nothing in its table. Dates
     /// go through StructuredQueries, as the row types' own writes and the expiry deletes do.
     private static func upsert(_ record: Record, _ db: Database) throws {
-        if let known = record.known, let row = KnownDestinationRow(hash: record.hash, destination: known) {
+        if let known = record.known, var row = KnownDestinationRow(hash: record.hash, destination: known) {
+            // A known row without a ratchet, or with one received earlier than the stored one, never
+            // replaces the stored ratchet: an announce without one does not clear it.
+            let hex = row.destinationHashHex
+            if let stored = try KnownDestinationRow.where({ $0.destinationHashHex.in([hex]) }).fetchOne(db),
+               let heldRatchet = stored.ratchetHex, let heldReceived = stored.ratchetReceived,
+               row.ratchetHex == nil || (row.ratchetReceived ?? .distantPast) < heldReceived {
+                row.ratchetHex = heldRatchet
+                row.ratchetReceived = heldReceived
+            }
             try KnownDestinationRow.insert { row } onConflict: { $0.destinationHashHex } doUpdate: { row, excluded in
                 row.publicKeyHex = excluded.publicKeyHex
                 row.appDataHex = excluded.appDataHex
