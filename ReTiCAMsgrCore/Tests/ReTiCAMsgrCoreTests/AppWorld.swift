@@ -1699,6 +1699,8 @@ final class Phone {
             $0.defaultInMemoryStorage = processMemory
             $0.defaultDatabase = database
             $0.destinationStore = destinations
+            // The Announces sheet's and member picker's page, read from this phone's database.
+            $0.announceListClient = .database(database)
             $0.uuid = UUIDGenerator {
                 let n = uuidDraws.withValue { value -> Int in
                     value += 1
@@ -2133,13 +2135,7 @@ final class Phone {
         if store.state.conversations.contains(where: { $0.peerHex == hex }) {
             await store.send(.openConversation(hex))
         } else {
-            let listed = await world.advance(upTo: 60) {
-                if AnnounceList(from: self.store.state, order: AnnounceList.Order()).rows.contains(where: { $0.hex == hex }) {
-                    return true
-                }
-                // Normal mode (stage 3): a stranger's announce is written to the store, not to state.
-                return await self.storedAnnounce(of: other)
-            }
+            let listed = await announcesShow(hex, within: 60)
             #expect(listed, "\(other.name) never appeared in \(name)'s Announces")
             await store.send(.startConversation(hex))
         }
@@ -2241,17 +2237,14 @@ final class Phone {
 
     // MARK: Groups
 
-    /// "New group": a name, and members picked from the Announces section (each must have been
-    /// heard, as the picker lists only `learnedPeers`) or typed in by address. Taps Create, which
+    /// "New group": a name, and members picked from the Announces section (each must be on the
+    /// page the picker shows, `announcePage` without me) or typed in by address. Taps Create, which
     /// opens the new group's chat. Returns the group's id (hex).
     @discardableResult
     func createGroup(named groupName: String, fromAnnounces heard: [Phone], byAddress typed: [Phone] = []) async -> String {
         for member in heard {
-            // In state, or (normal mode, stage 3: a stranger's announce goes to the store) stored.
-            let offered = await world.advance(upTo: 10) {
-                if self.store.state.node.client.learnedPeers[member.address] != nil { return true }
-                return await self.storedAnnounce(of: member)
-            }
+            let offered = await announcesShow(member.address.hexString, within: 10,
+                                              excluding: [address.hexString])
             #expect(offered, "\(member.name) is not in \(name)'s Announces, so the picker cannot offer them")
         }
         let members = (heard + typed).map(\.address.hexString)
@@ -2282,6 +2275,19 @@ final class Phone {
         })
         #expect(stored != nil, "\(name)'s app stored no post \"\(text)\"")
         return stored
+    }
+
+    /// The person opens the Announces sheet (or the member picker) and waits up to `seconds` for
+    /// `hex` to be on the page it shows (`announcePage`, read from the database and refreshed every
+    /// 2 s), less `excluding` (the picker leaves out me and existing members); then closes it.
+    func announcesShow(_ hex: String, within seconds: Int, excluding: Set<String> = []) async -> Bool {
+        await store.send(.announcesOpened)
+        let shown = await world.advance(upTo: seconds) {
+            self.store.state.announcePage?.excluding(excluding).rows.contains { $0.hex == hex } == true
+        }
+        await store.send(.announcesClosed)
+        await world.settle()
+        return shown
     }
 
     /// Whether this phone's database holds `other`'s delivery announce (its learned-peer row), as

@@ -153,6 +153,9 @@ final class AppRuntime {
             // announce are buffered and upserted in short batches (stage 2 of human-scale state).
             // Without it the library's in-memory default would keep them only until the app ends.
             $0.destinationStore = .database(database, traceURL: sendTraceURL)
+            // The Announces sheet's and member picker's page (stage 3): a stranger's announce is
+            // only in the database, so the page is read from it, off the main thread.
+            $0.announceListClient = .database(database)
             // Explicit, not the ambient default: a hosted XCTest process makes swift-dependencies
             // require every dependency to be overridden (it treats the process as "testing" and
             // `\.date`'s default test value fails on use). This is still the real wall clock in

@@ -424,6 +424,12 @@ public struct AppFeature {
         public var blockedPeers: Set<String> = []
         /// The same rows with their dates, newest first, for the Settings list.
         public var blockedPeerRows: [BlockedPeer] = []
+        /// The Announces sheet's (or the member picker's) page, read from the database by
+        /// `AnnounceListClient`. Nil until the first page is in, so the sheet shows a spinner and
+        /// not "No One Yet"; cleared when the sheet closes.
+        public var announcePage: AnnounceList? = nil
+        /// The Announces sheet's (or the member picker's) search text. Cleared when it closes.
+        public var announceSearch = ""
         /// A report waiting for the mail composer; nil when none is showing.
         public var reportDraft: ReportDraft? = nil
 
@@ -1026,6 +1032,15 @@ public struct AppFeature {
         case setDisplayName(String)
         case syncTapped
         case announceTapped
+        /// The Announces sheet (or the member picker) appeared: the first page is read, its order
+        /// frozen, and the page refreshes every `announceRefreshInterval` until `.announcesClosed`.
+        case announcesOpened
+        /// The sheet (or picker) went away: the refresh stops and the page and search are cleared.
+        case announcesClosed
+        /// The sheet's search text changed: a page for it is read at once.
+        case announceSearchChanged(String)
+        /// A page read by `AnnounceListClient`. Internal.
+        case announcePageLoaded(AnnounceList)
         /// Tap on a detected-announce row: request that peer's public key over an authenticated link.
         case announceRowTapped(destinationHashHex: String)
         case sendTapped
@@ -1165,6 +1180,9 @@ public struct AppFeature {
         /// The periodic sync timer of one generation (`periodicSyncEffect`). Per generation, so a
         /// stale timer can be cancelled by its own tick even if a stop raced its start.
         case periodicSync(Int)
+        /// The open Announces sheet's page reads: the first one and the refresh every
+        /// `announceRefreshInterval`. Restarted by a search change, cancelled when the sheet closes.
+        case announceRefresh
     }
 
     @Dependency(\.defaultDatabase) var database
@@ -1189,6 +1207,11 @@ public struct AppFeature {
     /// state). The app installs `DestinationStore.database`; it is the only writer of
     /// `learnedDestinationRows`, `knownDestinationRows` and `learnedPeerRows`.
     @Dependency(\.destinationStore) var destinationStore
+    /// The Announces sheet's and member picker's page, read from the database (stage 3).
+    @Dependency(\.announceListClient) var announceListClient
+
+    /// How often the open Announces sheet's page is read again.
+    static let announceRefreshInterval: Duration = .seconds(2)
 
     /// How often stored destination rows past their cut-offs are deleted while the app runs (they
     /// are also deleted at launch, before the restores read them).
@@ -3484,6 +3507,26 @@ public struct AppFeature {
             case .announceTapped:
                 return .send(.node(.client(.announceDelivery)))
 
+            case .announcesOpened:
+                // The page stays nil until the read is in: the sheet shows a spinner, never an
+                // empty state for a table it has not read yet.
+                return announceRefreshEffect(state, opening: true)
+
+            case let .announceSearchChanged(text):
+                state.announceSearch = text
+                return announceRefreshEffect(state, opening: false)
+
+            case let .announcePageLoaded(page):
+                state.announcePage = page
+                return .none
+
+            case .announcesClosed:
+                state.announcePage = nil
+                state.announceSearch = ""
+                let client = announceListClient
+                return .merge(.cancel(id: CancelID.announceRefresh),
+                              .run { _ in await client.close() })
+
             case .reannounceDue:
                 return .send(.node(.client(.announceDelivery)))
 
@@ -4220,6 +4263,26 @@ public struct AppFeature {
         guard state.effectivePropagationNodeHex != before else { return }
         state.lastSyncCompletedAt = nil
         state.lastMailSync = nil
+    }
+
+    /// The open Announces sheet's page reads: one now (`open` freezes the order when `opening`,
+    /// `page` keeps it), then a `page` every `announceRefreshInterval`. Replaces the one in flight,
+    /// so a search change reads at once and the refresh carries the new text. The contact names are
+    /// those of when the effect started.
+    private func announceRefreshEffect(_ state: State, opening: Bool) -> Effect<Action> {
+        let client = announceListClient
+        let clock = clock
+        let names = AnnounceList.contactNames(state.contactLinks)
+        let search = state.announceSearch
+        return .run { send in
+            let first = opening ? await client.open(names, search) : await client.page(names, search)
+            await send(.announcePageLoaded(first))
+            while true {
+                try await clock.sleep(for: Self.announceRefreshInterval)
+                await send(.announcePageLoaded(await client.page(names, search)))
+            }
+        }
+        .cancellable(id: CancelID.announceRefresh, cancelInFlight: true)
     }
 
     /// Starts the periodic sync timer when it is wanted and not running, stops it when it runs

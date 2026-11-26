@@ -8,27 +8,26 @@ import ComposableArchitecture
 import ReTiCAMsgrCore
 import ReTiCANode
 
-/// Local hex helper — ReTiCAMsgrCore's `Data.hexString` is internal to the package.
-private func groupHex(_ data: Data) -> String {
-    data.map { String(format: "%02x", $0) }.joined()
-}
+/// The member picker's page of announces: the Announces sheet's page (`store.announcePage`, read
+/// from the database, newest first, 200 rows, the order frozen while it is open) without `exclude`.
+/// Applied to the `Form` that holds a `GroupMemberPicker`: it opens and closes the page with the
+/// form and gives it the same search field as the sheet.
+struct AnnouncePageModifier: ViewModifier {
+    let store: StoreOf<AppFeature>
 
-/// One announced peer the pickers can offer.
-private struct AnnouncedPeer: Identifiable {
-    let hex: String
-    let name: String?
-    var id: String { hex }
-}
-
-private func announcedPeers(_ store: StoreOf<AppFeature>, excluding: Set<String>) -> [AnnouncedPeer] {
-    store.state.node.client.learnedPeers
-        .map { hash, peer in AnnouncedPeer(hex: groupHex(hash), name: peer.displayName) }
-        .filter { !excluding.contains($0.hex) }
-        .sorted { ($0.name ?? "~") < ($1.name ?? "~") }
+    func body(content: Content) -> some View {
+        content
+            .searchable(text: announceSearchBinding(store), prompt: "Name or address")
+            .autocorrectionDisabled()
+            .task { store.send(.announcesOpened) }
+            .onDisappear { store.send(.announcesClosed) }
+    }
 }
 
 /// Picks members from the announce list, a typed address or a scanned QR (spec 2026-10-09 §4).
-/// `exclude` holds me and anyone already in the group.
+/// `exclude` holds me and anyone already in the group. The announce list is the Announces sheet's
+/// page (`AnnouncePageModifier` on the enclosing form): newest first, 200 rows and a "more" line,
+/// searchable by name or address.
 struct GroupMemberPicker: View {
     let store: StoreOf<AppFeature>
     let exclude: Set<String>
@@ -36,38 +35,50 @@ struct GroupMemberPicker: View {
     @State private var address = ""
     @State private var showingScanner = false
 
-    private var announced: [AnnouncedPeer] { announcedPeers(store, excluding: exclude) }
-    private var typedOnly: [String] { selected.subtracting(announced.map(\.hex)).sorted() }
+    private var page: AnnounceList? { store.announcePage?.excluding(exclude) }
+    /// Picked members not on the page shown (typed, scanned, or narrowed away by the search).
+    private var typedOnly: [String] { selected.subtracting((page?.rows ?? []).map(\.hex)).sorted() }
     private var canAddTyped: Bool {
         isValidPeerAddress(address) && !exclude.contains(address.lowercased()) && !selected.contains(address.lowercased())
     }
 
     var body: some View {
         Section("From announces") {
-            if announced.isEmpty {
-                Text("No announces heard yet").foregroundStyle(.secondary)
-            }
-            ForEach(announced) { peer in
-                Button {
-                    if selected.contains(peer.hex) { selected.remove(peer.hex) } else { selected.insert(peer.hex) }
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(peer.name ?? "Unnamed")
-                            Text(shortHex(peer.hex))
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if selected.contains(peer.hex) {
-                            Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
-                        }
-                    }
-                    // The whole row is the tap target (UI rule), not just the glyphs.
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
+            if let page {
+                if page.rows.isEmpty {
+                    Text(store.announceSearch.isEmpty ? "No announces heard yet" : "No one matches")
+                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
+                ForEach(page.rows) { peer in
+                    Button {
+                        if selected.contains(peer.hex) { selected.remove(peer.hex) } else { selected.insert(peer.hex) }
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(peer.contactName ?? peer.announcedName ?? "Unnamed")
+                                Text(shortHex(peer.hex))
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if selected.contains(peer.hex) {
+                                Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                            }
+                        }
+                        // The whole row is the tap target (UI rule), not just the glyphs.
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if page.more > 0 {
+                    Text(announceMoreText(page))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
             }
         }
         Section("By address") {
@@ -137,6 +148,7 @@ struct NewGroupView: View {
                 .disabled(!canCreate)
             }
             .scrollingFormStyle()
+            .modifier(AnnouncePageModifier(store: store))
             .macSheetFrame()
             .navigationTitle("New group")
             .toolbar {
@@ -172,6 +184,7 @@ struct AddGroupMembersView: View {
                 .disabled(!canAdd)
             }
             .scrollingFormStyle()
+            .modifier(AnnouncePageModifier(store: store))
             .macSheetFrame()
             .navigationTitle("Add members")
             .toolbar {

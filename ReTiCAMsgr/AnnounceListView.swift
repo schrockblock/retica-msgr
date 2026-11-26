@@ -9,45 +9,61 @@ import SwiftUI
 import ComposableArchitecture
 import ReTiCAMsgrCore
 
+/// The last row when the limit cut a page of announces: how many people are not shown, and how to
+/// reach them. Shared by the Announces sheet and the group member picker.
+func announceMoreText(_ list: AnnounceList) -> String {
+    let more = list.more.formatted()
+    return list.matching == list.known
+        ? "\(more) more not shown. Search by name or address to find someone."
+        : "\(more) more match. Keep typing to narrow the search."
+}
+
+/// The search field bound to the announce page's search text: each change asks for a page at once.
+func announceSearchBinding(_ store: StoreOf<AppFeature>) -> Binding<String> {
+    Binding(get: { store.announceSearch }, set: { store.send(.announceSearchChanged($0)) })
+}
+
 /// Presented as a sheet from the Chats nav bar. Tapping a row hands its address to `onPick`; the
 /// presenter dismisses the sheet and opens the chat once the sheet is gone.
+///
+/// The rows are `store.announcePage`, read from the database by `AnnounceListClient` when the
+/// sheet appears and every 2 s while it is open. The client keeps the row order frozen when the
+/// sheet opened (announces re-arrive every few seconds, and sorting purely by recency moved rows
+/// under the user's finger, so a tap opened the wrong chat): peers already listed keep their
+/// place, and newcomers go at the bottom.
 struct AnnounceListView: View {
     let store: StoreOf<AppFeature>
     let onPick: (String) -> Void
     @Environment(\.dismiss) private var dismiss
-    /// Row order captured when the sheet opens. Announces re-arrive every few seconds, and sorting
-    /// purely by recency moved rows under the user's finger, so a tap opened the wrong chat. Peers
-    /// already listed keep their place; newcomers go at the bottom, so nothing above them shifts.
-    @State private var order = AnnounceList.Order()
-    @State private var searchText = ""
 
     var body: some View {
-        // Once per body, and with a row limit. The peer table is network-sized and this body runs
-        // on every announce the node accepts, so what it does per run has to stay small
-        // (`AnnounceList`).
-        let list = AnnounceList(from: store.state, order: order, search: searchText,
-                                rowLimit: AnnounceList.screenRowLimit)
         NavigationStack {
             List {
                 Section {
-                    if list.known == 0 {
-                        ContentUnavailableView(
-                            "No One Yet",
-                            systemImage: "antenna.radiowaves.left.and.right.slash",
-                            description: Text("People will show up here as their apps announce "
-                                              + "themselves. Make sure you're connected in Settings.")
-                        )
-                    } else if list.rows.isEmpty {
-                        ContentUnavailableView.search(text: searchText)
+                    if let list = store.announcePage {
+                        if list.known == 0 {
+                            ContentUnavailableView(
+                                "No One Yet",
+                                systemImage: "antenna.radiowaves.left.and.right.slash",
+                                description: Text("People will show up here as their apps announce "
+                                                  + "themselves. Make sure you're connected in Settings.")
+                            )
+                        } else if list.rows.isEmpty {
+                            ContentUnavailableView.search(text: store.announceSearch)
+                        } else {
+                            ForEach(list.rows) { announce in
+                                row(announce)
+                            }
+                            if list.more > 0 {
+                                Text(announceMoreText(list))
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     } else {
-                        ForEach(list.rows) { announce in
-                            row(announce)
-                        }
-                        if list.more > 0 {
-                            Text(moreText(list))
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
+                        // The first read is not in yet: not "No One Yet", which would be untrue.
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
                     }
                 } header: {
                     Text("Messaging apps on the network periodically announce themselves so others "
@@ -60,9 +76,10 @@ struct AnnounceListView: View {
                 }
             }
             .insetGroupedListStyle()
-            .searchable(text: $searchText, prompt: "Name or address")
+            .searchable(text: announceSearchBinding(store), prompt: "Name or address")
             .autocorrectionDisabled()
-            .onAppear { order = AnnounceList.Order(of: store.state) }
+            .task { store.send(.announcesOpened) }
+            .onDisappear { store.send(.announcesClosed) }
             .navigationTitle("Announces")
             .inlineNavigationTitle()
             .toolbar {
@@ -77,14 +94,6 @@ struct AnnounceListView: View {
                 }
             }
         }
-    }
-
-    /// The last row when the limit cut the list: how many people are not shown, and how to reach them.
-    private func moreText(_ list: AnnounceList) -> String {
-        let more = list.more.formatted()
-        return list.matching == list.known
-            ? "\(more) more not shown. Search by name or address to find someone."
-            : "\(more) more match. Keep typing to narrow the search."
     }
 
     private func row(_ announce: AnnounceList.Row) -> some View {

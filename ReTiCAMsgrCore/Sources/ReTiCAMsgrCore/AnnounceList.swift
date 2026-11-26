@@ -1,15 +1,12 @@
 import Foundation
-import ReTiCANode
 
 /// The Announces sheet's rows: everyone in the learned-peer table who is not blocked, in the order
 /// the sheet froze when it opened, narrowed by the search text and cut to a row limit.
 ///
-/// The table is network-sized (one install held 18,872 peers) and is written on every accepted
-/// announce, and a view that reads it runs its body again on each write. The sheet used to derive
-/// its rows three times per body, formatting every hash as hex twice each time, and rendered a row
-/// per peer: at 19,000 peers each announce held the main thread for 2.6 s (iOS simulator, debug
-/// build). So one `init` is one pass over the table: hashes are compared as bytes, and a row and
-/// its hex string are built only for a row shown.
+/// The table is network-sized (one install held 18,872 peers). Since stage 3 of human-scale state
+/// a stranger's announce lives only in the database, so the list is built from a read of
+/// `learnedPeerRows` (`Source`), off the main thread, by `AnnounceListClient`. One `init` is one pass
+/// over the rows, and a row is built only for a row shown.
 public struct AnnounceList: Equatable, Sendable {
     public struct Row: Identifiable, Equatable, Sendable {
         /// The destination hash: a row keeps its identity when the peer announces again.
@@ -21,6 +18,53 @@ public struct AnnounceList: Equatable, Sendable {
         /// The display name the peer announces.
         public let announcedName: String?
         public let learnedAt: Date
+    }
+
+    /// One stored learned-peer row: what the list needs of it.
+    public struct Stored: Equatable, Sendable {
+        /// The peer's delivery address, lowercase hex as the store writes it.
+        public var hex: String
+        /// The display name the peer announces.
+        public var announcedName: String?
+        /// When the peer was last heard.
+        public var learnedAt: Date
+
+        public init(hex: String, announcedName: String?, learnedAt: Date) {
+            self.hex = hex
+            self.announcedName = announcedName
+            self.learnedAt = learnedAt
+        }
+    }
+
+    /// What a list is built from: the stored peers, the contact names by address, and the block
+    /// list (addresses).
+    public struct Source: Equatable, Sendable {
+        public var rows: [Stored]
+        /// Linked contacts' names by address. An empty name names nobody.
+        public var contactNames: [String: String]
+        public var blocked: Set<String>
+
+        public init(rows: [Stored] = [], contactNames: [String: String] = [:], blocked: Set<String> = []) {
+            self.rows = rows
+            self.contactNames = contactNames
+            self.blocked = blocked
+        }
+
+        /// The rows keyed by hash. A row whose address is not hex is skipped; of two rows for one
+        /// address the later wins.
+        func peers() -> [Data: Stored] {
+            var peers: [Data: Stored] = [:]
+            peers.reserveCapacity(rows.count)
+            for row in rows {
+                if let hash = Data(hexString: row.hex) { peers[hash] = row }
+            }
+            return peers
+        }
+
+        /// `blocked` as hashes. The set is the user's block list, so it is small.
+        func blockedHashes() -> Set<Data> {
+            Set(blocked.compactMap { Data(hexString: $0) })
+        }
     }
 
     /// The row order captured when the sheet opens: newest announce first.
@@ -38,9 +82,9 @@ public struct AnnounceList: Equatable, Sendable {
             members = []
         }
 
-        public init(of state: AppFeature.State) {
-            let blocked = AnnounceList.blockedHashes(state)
-            hashes = state.node.client.learnedPeers
+        public init(of source: AnnounceList.Source) {
+            let blocked = source.blockedHashes()
+            hashes = source.peers()
                 .filter { !blocked.contains($0.key) }
                 .sorted { AnnounceList.newerFirst(($0.key, $0.value.learnedAt), ($1.key, $1.value.learnedAt)) }
                 .map(\.key)
@@ -61,28 +105,33 @@ public struct AnnounceList: Equatable, Sendable {
     /// Matching peers left out of `rows` by the limit.
     public var more: Int { matching - rows.count }
 
-    public init(from state: AppFeature.State, order: Order, search: String = "", rowLimit: Int = .max) {
-        let peers = state.node.client.learnedPeers
-        let blocked = Self.blockedHashes(state)
-        // Keyed by hash, so a peer's contact name is a lookup and not a hex string per peer.
-        var contactNames: [Data: String] = [:]
-        for (hex, link) in state.contactLinks where !link.cachedName.isEmpty {
-            if let hash = Data(hexString: hex) { contactNames[hash] = link.cachedName }
-        }
+    /// Nobody heard, nothing shown.
+    public static let empty = AnnounceList(rows: [], known: 0, matching: 0)
+
+    private init(rows: [Row], known: Int, matching: Int) {
+        self.rows = rows
+        self.known = known
+        self.matching = matching
+    }
+
+    public init(from source: Source, order: Order, search: String = "", rowLimit: Int = .max) {
+        let peers = source.peers()
+        let blocked = source.blockedHashes()
         let query = Query(search)
         let limit = max(0, rowLimit)
 
         var rows: [Row] = []
         var known = 0
         var matching = 0
-        func take(_ hash: Data, _ peer: LXMFNode.LearnedPeer) {
+        func take(_ hash: Data, _ peer: Stored) {
             known += 1
-            let contactName = contactNames[hash]
-            guard query.matches(hash, contactName: contactName, announcedName: peer.displayName) else { return }
+            // The stored address is the store's lowercase hex, so no hex string is built per peer.
+            let contactName = source.contactNames[peer.hex].flatMap { $0.isEmpty ? nil : $0 }
+            guard query.matches(hex: peer.hex, contactName: contactName, announcedName: peer.announcedName) else { return }
             matching += 1
             guard rows.count < limit else { return }
             rows.append(Row(id: hash, hex: hash.hexString, contactName: contactName,
-                            announcedName: peer.displayName, learnedAt: peer.learnedAt))
+                            announcedName: peer.announcedName, learnedAt: peer.learnedAt))
         }
 
         // The frozen order first. A peer that has since left the table is skipped.
@@ -105,6 +154,24 @@ public struct AnnounceList: Equatable, Sendable {
         self.matching = matching
     }
 
+    /// The page without the rows whose hex is in `hexes` (the member picker's view of it); the
+    /// "more" counts are unchanged.
+    public func excluding(_ hexes: Set<String>) -> AnnounceList {
+        guard !hexes.isEmpty else { return self }
+        let kept = rows.filter { !hexes.contains($0.hex) }
+        let removed = rows.count - kept.count
+        // `more` is `matching - rows.count`: take the removed rows off `matching` too, so the count
+        // of peers not shown stays what it was.
+        return AnnounceList(rows: kept, known: known - removed, matching: matching - removed)
+    }
+
+    /// Linked contacts' names by address, as `Source.contactNames` takes them.
+    public static func contactNames(_ links: [String: ContactLink]) -> [String: String] {
+        var names: [String: String] = [:]
+        for (hex, link) in links where !link.cachedName.isEmpty { names[hex.lowercased()] = link.cachedName }
+        return names
+    }
+
     /// Newest first. Equal dates fall back to byte order, so the result does not depend on the
     /// order a dictionary happens to hand its entries out in.
     static func newerFirst(_ lhs: (hash: Data, learnedAt: Date), _ rhs: (hash: Data, learnedAt: Date)) -> Bool {
@@ -112,12 +179,9 @@ public struct AnnounceList: Equatable, Sendable {
         return lhs.hash.lexicographicallyPrecedes(rhs.hash)
     }
 
-    /// `blockedPeers` as hashes. The set is the user's block list, so it is small.
-    static func blockedHashes(_ state: AppFeature.State) -> Set<Data> {
-        Set(state.blockedPeers.compactMap { Data(hexString: $0) })
-    }
-
-    /// The search text, prepared once for every peer it is tried against.
+    /// The search text, prepared once for every peer it is tried against. Matching is done here,
+    /// in Swift, not with SQL `LIKE` (which folds only ASCII case and treats `%` and `_` as
+    /// wildcards).
     struct Query {
         /// The trimmed text; empty matches everyone.
         let text: String
@@ -132,13 +196,13 @@ public struct AnnounceList: Equatable, Sendable {
             hex = !stripped.isEmpty && stripped.allSatisfy(\.isHexDigit) ? stripped : nil
         }
 
-        /// Matches the contact name, the announced name, or the address.
-        func matches(_ hash: Data, contactName: String?, announcedName: String?) -> Bool {
+        /// Matches the contact name, the announced name, or the address (lowercase hex).
+        func matches(hex address: String, contactName: String?, announcedName: String?) -> Bool {
             guard !text.isEmpty else { return true }
             if contactName?.localizedCaseInsensitiveContains(text) == true { return true }
             if announcedName?.localizedCaseInsensitiveContains(text) == true { return true }
             guard let hex else { return false }
-            return hash.hexString.contains(hex)
+            return address.contains(hex)
         }
     }
 }

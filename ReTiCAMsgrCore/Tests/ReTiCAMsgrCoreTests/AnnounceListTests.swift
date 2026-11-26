@@ -28,11 +28,27 @@ private func announceLink(_ first: UInt8, name: String) -> ContactLink {
                 conflictedAt: nil, conflictPeerHex: nil, createdAt: announceNow, updatedAt: announceNow)
 }
 
-/// A state whose learned-peer table holds `peers`.
+/// What the list is built from, kept as the tests write it: the learned peers by hash, the block
+/// list and the contact links. `source` is the `AnnounceList.Source` the client would read.
+private struct AnnounceTable {
+    var learnedPeers: [Data: LXMFNode.LearnedPeer] = [:]
+    var blockedPeers: Set<String> = []
+    var contactLinks: [String: ContactLink] = [:]
+
+    var source: AnnounceList.Source {
+        AnnounceList.Source(
+            rows: learnedPeers.map { AnnounceList.Stored(hex: $0.key.hexString, announcedName: $0.value.displayName,
+                                                         learnedAt: $0.value.learnedAt) },
+            contactNames: AnnounceList.contactNames(contactLinks),
+            blocked: blockedPeers)
+    }
+}
+
+/// A table whose learned peers are `peers`.
 @MainActor
-private func announceState(_ peers: [UInt8: LXMFNode.LearnedPeer]) -> AppFeature.State {
-    var state = AppFeature.State(identity: Identity())
-    for (first, peer) in peers { state.node.client.learnedPeers[announceHash(first)] = peer }
+private func announceState(_ peers: [UInt8: LXMFNode.LearnedPeer]) -> AnnounceTable {
+    var state = AnnounceTable()
+    for (first, peer) in peers { state.learnedPeers[announceHash(first)] = peer }
     return state
 }
 
@@ -43,7 +59,7 @@ private let dave: UInt8 = 0xD0
 private let erin: UInt8 = 0xE0
 
 @MainActor
-private func threePeers() -> AppFeature.State {
+private func threePeers() -> AnnounceTable {
     announceState([alice: announcedPeer("Alice", heardAgo: 10),
                    bob: announcedPeer("Bob", heardAgo: 20),
                    carol: announcedPeer(nil, heardAgo: 30)])
@@ -55,18 +71,18 @@ private func ids(_ list: AnnounceList) -> [Data] { list.rows.map(\.id) }
 
 @MainActor @Test func theOrderCapturedOnOpeningIsNewestFirst() {
     let state = threePeers()
-    #expect(AnnounceList.Order(of: state).hashes == [alice, bob, carol].map(announceHash))
+    #expect(AnnounceList.Order(of: state.source).hashes == [alice, bob, carol].map(announceHash))
     // Before an order is captured, the list itself is newest first.
-    #expect(ids(AnnounceList(from: state, order: AnnounceList.Order())) == [alice, bob, carol].map(announceHash))
+    #expect(ids(AnnounceList(from: state.source, order: AnnounceList.Order())) == [alice, bob, carol].map(announceHash))
 }
 
 // The sheet's reason for freezing the order: a row must not move when its peer announces again.
 @MainActor @Test func aListedPeerThatAnnouncesAgainKeepsItsPlace() {
     var state = threePeers()
-    let order = AnnounceList.Order(of: state)
-    state.node.client.learnedPeers[announceHash(carol)]?.learnedAt = announceNow
+    let order = AnnounceList.Order(of: state.source)
+    state.learnedPeers[announceHash(carol)]?.learnedAt = announceNow
 
-    let list = AnnounceList(from: state, order: order)
+    let list = AnnounceList(from: state.source, order: order)
     #expect(ids(list) == [alice, bob, carol].map(announceHash))
     // The row still shows when the peer was last heard.
     #expect(list.rows.last?.learnedAt == announceNow)
@@ -74,12 +90,12 @@ private func ids(_ list: AnnounceList) -> [Data] { list.rows.map(\.id) }
 
 @MainActor @Test func aPeerHeardAfterOpeningGoesAfterTheListedOnesNewestFirst() {
     var state = threePeers()
-    let order = AnnounceList.Order(of: state)
+    let order = AnnounceList.Order(of: state.source)
     // Both are newer than everyone listed. Erin is the newer of the two.
-    state.node.client.learnedPeers[announceHash(dave)] = announcedPeer("Dave", heardAgo: 2)
-    state.node.client.learnedPeers[announceHash(erin)] = announcedPeer("Erin", heardAgo: 1)
+    state.learnedPeers[announceHash(dave)] = announcedPeer("Dave", heardAgo: 2)
+    state.learnedPeers[announceHash(erin)] = announcedPeer("Erin", heardAgo: 1)
 
-    let list = AnnounceList(from: state, order: order)
+    let list = AnnounceList(from: state.source, order: order)
     #expect(ids(list) == [alice, bob, carol, erin, dave].map(announceHash))
     #expect(list.known == 5)
 }
@@ -88,16 +104,16 @@ private func ids(_ list: AnnounceList) -> [Data] { list.rows.map(\.id) }
     let state = announceState([carol: announcedPeer("C", heardAgo: 5),
                                alice: announcedPeer("A", heardAgo: 5),
                                bob: announcedPeer("B", heardAgo: 5)])
-    #expect(AnnounceList.Order(of: state).hashes == [alice, bob, carol].map(announceHash))
-    #expect(ids(AnnounceList(from: state, order: AnnounceList.Order())) == [alice, bob, carol].map(announceHash))
+    #expect(AnnounceList.Order(of: state.source).hashes == [alice, bob, carol].map(announceHash))
+    #expect(ids(AnnounceList(from: state.source, order: AnnounceList.Order())) == [alice, bob, carol].map(announceHash))
 }
 
 @MainActor @Test func aListedPeerThatLeftTheTableIsDropped() {
     var state = threePeers()
-    let order = AnnounceList.Order(of: state)
-    state.node.client.learnedPeers[announceHash(bob)] = nil
+    let order = AnnounceList.Order(of: state.source)
+    state.learnedPeers[announceHash(bob)] = nil
 
-    let list = AnnounceList(from: state, order: order)
+    let list = AnnounceList(from: state.source, order: order)
     #expect(ids(list) == [alice, carol].map(announceHash))
     #expect(list.known == 2)
 }
@@ -107,23 +123,23 @@ private func ids(_ list: AnnounceList) -> [Data] { list.rows.map(\.id) }
 @MainActor @Test func aBlockedPeerIsNeitherListedNorCounted() {
     var state = threePeers()
     state.blockedPeers = [announceHex(bob)]
-    #expect(AnnounceList.Order(of: state).hashes == [alice, carol].map(announceHash))
+    #expect(AnnounceList.Order(of: state.source).hashes == [alice, carol].map(announceHash))
 
     // Blocked while the sheet is open: the order still names the peer, the list does not.
-    let orderFromBefore = AnnounceList.Order(of: threePeers())
-    let list = AnnounceList(from: state, order: orderFromBefore)
+    let orderFromBefore = AnnounceList.Order(of: threePeers().source)
+    let list = AnnounceList(from: state.source, order: orderFromBefore)
     #expect(ids(list) == [alice, carol].map(announceHash))
     #expect(list.known == 2)
     #expect(list.matching == 2)
 
     // And not as a peer heard later either.
-    #expect(ids(AnnounceList(from: state, order: AnnounceList.Order())) == [alice, carol].map(announceHash))
+    #expect(ids(AnnounceList(from: state.source, order: AnnounceList.Order())) == [alice, carol].map(announceHash))
 }
 
 @MainActor @Test func whenEveryoneHeardIsBlockedNobodyIsKnown() {
     var state = threePeers()
     state.blockedPeers = Set([alice, bob, carol].map(announceHex))
-    let list = AnnounceList(from: state, order: AnnounceList.Order(of: state))
+    let list = AnnounceList(from: state.source, order: AnnounceList.Order(of: state.source))
     #expect(list.rows.isEmpty)
     #expect(list.known == 0)
 }
@@ -136,7 +152,7 @@ private func ids(_ list: AnnounceList) -> [Data] { list.rows.map(\.id) }
     // A link whose cached name is empty names nobody.
     state.contactLinks[announceHex(carol)] = announceLink(carol, name: "")
 
-    let rows = AnnounceList(from: state, order: AnnounceList.Order(of: state)).rows
+    let rows = AnnounceList(from: state.source, order: AnnounceList.Order(of: state.source)).rows
     #expect(rows.map(\.hex) == [alice, bob, carol].map(announceHex))
     #expect(rows.map(\.contactName) == [nil, "Robert", nil])
     #expect(rows.map(\.announcedName) == ["Alice", "Bob", nil])
@@ -148,8 +164,8 @@ private func ids(_ list: AnnounceList) -> [Data] { list.rows.map(\.id) }
 @MainActor @Test func searchMatchesTheAnnouncedNameTheContactNameOrTheAddress() {
     var state = threePeers()
     state.contactLinks[announceHex(bob)] = announceLink(bob, name: "Robert")
-    let order = AnnounceList.Order(of: state)
-    func found(_ search: String) -> [Data] { ids(AnnounceList(from: state, order: order, search: search)) }
+    let order = AnnounceList.Order(of: state.source)
+    func found(_ search: String) -> [Data] { ids(AnnounceList(from: state.source, order: order, search: search)) }
 
     #expect(found("") == [alice, bob, carol].map(announceHash))
     #expect(found("   ") == [alice, bob, carol].map(announceHash))
@@ -168,7 +184,7 @@ private func ids(_ list: AnnounceList) -> [Data] { list.rows.map(\.id) }
 
 @MainActor @Test func aSearchThatFindsNobodyStillKnowsPeopleWereHeard() {
     let state = threePeers()
-    let list = AnnounceList(from: state, order: AnnounceList.Order(of: state), search: "zed")
+    let list = AnnounceList(from: state.source, order: AnnounceList.Order(of: state.source), search: "zed")
     #expect(list.rows.isEmpty)
     #expect(list.matching == 0)
     #expect(list.known == 3)
@@ -182,28 +198,28 @@ private func ids(_ list: AnnounceList) -> [Data] { list.rows.map(\.id) }
     var peers: [UInt8: LXMFNode.LearnedPeer] = [:]
     for index in 0..<30 { peers[UInt8(index)] = announcedPeer("Peer \(index)", heardAgo: TimeInterval(index)) }
     let state = announceState(peers)
-    let order = AnnounceList.Order(of: state)
+    let order = AnnounceList.Order(of: state.source)
 
-    let whole = AnnounceList(from: state, order: order)
+    let whole = AnnounceList(from: state.source, order: order)
     #expect(whole.rows.count == 30)
     #expect(whole.more == 0)
 
-    let limited = AnnounceList(from: state, order: order, rowLimit: 10)
+    let limited = AnnounceList(from: state.source, order: order, rowLimit: 10)
     #expect(limited.rows == Array(whole.rows.prefix(10)))
     #expect(limited.known == 30)
     #expect(limited.matching == 30)
     #expect(limited.more == 20)
 
     // The search covers every peer, not only the rows shown: "Peer 2" and "Peer 20" to "Peer 29".
-    let searched = AnnounceList(from: state, order: order, search: "peer 2", rowLimit: 4)
+    let searched = AnnounceList(from: state.source, order: order, search: "peer 2", rowLimit: 4)
     #expect(searched.rows.map(\.announcedName) == ["Peer 2", "Peer 20", "Peer 21", "Peer 22"])
     #expect(searched.matching == 11)
     #expect(searched.more == 7)
 
     // A peer heard later counts towards the rest when the limit is already reached.
     var later = state
-    later.node.client.learnedPeers[announceHash(0xF0)] = announcedPeer("Late", heardAgo: 0)
-    let withLater = AnnounceList(from: later, order: order, rowLimit: 10)
+    later.learnedPeers[announceHash(0xF0)] = announcedPeer("Late", heardAgo: 0)
+    let withLater = AnnounceList(from: later.source, order: order, rowLimit: 10)
     #expect(withLater.rows == limited.rows)
     #expect(withLater.more == 21)
 }
