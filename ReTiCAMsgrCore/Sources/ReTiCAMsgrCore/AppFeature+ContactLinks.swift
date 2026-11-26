@@ -146,7 +146,10 @@ struct ContactLinksReducer: Reducer {
                 // Cards of contacts that are no longer linked are dropped with their rows.
                 let linked = Set(rows.map(\.contactIdentifier))
                 state.contactCards = state.contactCards.filter { linked.contains($0.key) }
-                return .none
+                // A linked contact is a peer of interest.
+                let unwatched = Set(rows.map { $0.peerHex.lowercased() }.filter(WorkingSetBuilder.isAddress))
+                    .subtracting(state.peersOfInterest)
+                return unwatched.isEmpty ? .none : .send(.watchPeers(unwatched))
 
             case let .setContactMirror(on):
                 state.$contactMirrorEnabled.withLock { $0 = on }

@@ -410,6 +410,14 @@ public struct AppFeature {
         /// copies, the unverified re-check), so a stranger's announce costs the app nothing.
         /// Human-sized: it never holds the network. Session-only.
         public var peersOfInterest: Set<String> = []
+        /// Scanned contact keys (by lowercase address) whose peer's rows were not loaded when the
+        /// scan arrived: each is saved when the load names the peer, and only if the transport
+        /// still recalls no key for it, so a scan never overwrites a stored ratchet or app data it
+        /// has not seen. Session-only.
+        public var scannedKeysAwaitingLoad: [String: ScannedContact] = [:]
+        /// Tapped announce rows (lowercase address) whose peer's rows were not loaded at the tap:
+        /// answered in `publicKeyRequests` when the load names the peer. Session-only.
+        public var keyLookupsAwaitingLoad: Set<String> = []
         /// Blocked senders (spec 2026-10-15 §2): lowercase lxmf.delivery hashes, mirrored from the
         /// `blockedPeers` table on launch and on every change. The node's ignore list and the
         /// extension's app-group list are both derived from this.
@@ -1086,6 +1094,9 @@ public struct AppFeature {
         /// These peers matter now: the new ones join `peersOfInterest` and the transport's working
         /// set (`.addToWorkingSet`).
         case watchPeers(Set<String>)
+        /// This peer's last tie went (a deleted one-to-one chat): it leaves `peersOfInterest` and
+        /// `reachablePeers`, and the transport's working set (`.removeFromWorkingSet`).
+        case unwatchPeer(String)
         /// Internal: `unblockPeer` removed the block on this sender (hex), after the write. What
         /// the block held back is tried again: their unverified rows are re-checked (if their
         /// identity is known) and their verified posts waiting for a group are tried again.
@@ -1315,6 +1326,17 @@ public struct AppFeature {
                 if !record.isEmpty { await destinationStore.save([record]) }
                 await destinationStore.flush()
             }
+        }
+        // A message from a sender outside the peers of interest makes them one, verified or not and
+        // blocked or not (the launch read includes unverified senders, and the transport has no
+        // blocked-peer check), so the path request its arrival may make is answered into the Send
+        // gate and an unverified row is re-checked when their rows load. Ahead of the receive arm
+        // below, so the watch is sent before that arm's path request.
+        Reduce { state, action in
+            guard case let .node(.client(.delegate(.messageReceived(message, _, _)))) = action else { return .none }
+            let sender = message.sourceHash.hexString
+            guard !state.peersOfInterest.contains(sender) else { return .none }
+            return .send(.watchPeers([sender]))
         }
         Reduce { state, action in
             switch action {
@@ -2079,6 +2101,8 @@ public struct AppFeature {
                 state.attachmentError = nil
                 state.attachmentSizeRequested = nil
                 return .merge(
+                    // The peer matters now: watched before the path request below goes out.
+                    .send(.watchPeers([peerHex])),
                     .cancel(id: CancelID.attachmentPreparation),
                     .run { [database, attachmentStore, attachmentCacheEvictor, now = date.now] send in
                         // First view (spec §3): stamp before the load so the rows arrive stamped.
@@ -2121,7 +2145,8 @@ public struct AppFeature {
                 state.$drafts.withLock { $0[key] = nil }
                 return .merge(
                     state.openPeerHex == key ? .send(.closeConversation) : .none,
-                    .run { [database, attachmentStore, attachmentCacheEvictor] send in
+                    .run { [database, attachmentStore, attachmentCacheEvictor,
+                            services = WorkingSetBuilder.serviceAddresses(state)] send in
                         let result = try await ConversationDeletion.run(
                             database, attachmentStore: attachmentStore, key: key, isGroup: isGroup)
                         for hash in result.inFlightHashes {
@@ -2133,6 +2158,17 @@ public struct AppFeature {
                         // Unread badge: the read marker goes too, so a conversation that restarts
                         // is unread throughout, and the deleted messages leave the count.
                         try await database.write { try ConversationRead.delete(key, $0) }
+                        // A one-to-one chat may have been the peer's last tie: they leave the working
+                        // set only when nothing else stored ties them (a group, a contact link, a
+                        // ticket, an unverified message) and they are no service address. Deleting a
+                        // group unwatches nobody until the next launch.
+                        if !isGroup {
+                            let peer = key.lowercased()
+                            let stored = try await database.read { try WorkingSetBuilder.storedPeers($0) }
+                            if !stored.contains(peer), !services.contains(peer) {
+                                await send(.unwatchPeer(peer))
+                            }
+                        }
                         try await refreshBadge(database)
                         try await reloadConversations(database, send)
                     }
@@ -2175,7 +2211,9 @@ public struct AppFeature {
                 guard group != nil, firstLoad else { return .none }
                 // Spec §3: a group thread asks for the paths of the members it cannot reach, so
                 // the Send gate unlocks when they answer (the one-to-one open does the same).
-                return .merge(state.openGroupOthers.map { state.pathRequestIfUnreachable($0) })
+                // Its members matter now: watched before those path requests go out.
+                let watch: Effect<Action> = .send(.watchPeers(Set(state.openGroupOthers)))
+                return .merge([watch] + state.openGroupOthers.map { state.pathRequestIfUnreachable($0) })
 
             case let .createGroup(name, members):
                 let trimmedName = GroupWire.trimName(name)
@@ -2236,7 +2274,9 @@ public struct AppFeature {
                     try await reloadThread(database, groupHex, send)
                     try await reloadConversations(database, send)
                 }
-                return .merge(pathRequests + [.cancel(id: CancelID.attachmentPreparation), write])
+                // The members matter now: watched before their path requests go out.
+                return .merge([.send(.watchPeers(others))] + pathRequests
+                              + [.cancel(id: CancelID.attachmentPreparation), write])
 
             case let .addGroupMembers(hexes):
                 guard let group = state.openGroup, state.isOpenGroupCreator, group.state == GroupState.active else { return .none }
@@ -2246,12 +2286,15 @@ public struct AppFeature {
                 let who = added.sorted().map { state.groupMemberName($0) }.joined(separator: ", ")
                 let groupHex = group.groupHex
                 let recipients = current.union(added).subtracting([state.myAddressHex])
-                return groupChange(&state, groupHex: groupHex, line: GroupEventText.added(by: GroupEventText.you, who: who),
-                                   control: GroupControl.roster, recipients: recipients) { group, db in
+                // The added members matter now: watched before `groupChange`'s path requests go out.
+                let watch: Effect<Action> = .send(.watchPeers(added.subtracting([state.myAddressHex])))
+                let change = groupChange(&state, groupHex: groupHex, line: GroupEventText.added(by: GroupEventText.you, who: who),
+                                         control: GroupControl.roster, recipients: recipients) { group, db in
                     group.revision += 1
                     let members = try GroupMember.members(of: groupHex, db)
                     try GroupMember.replace(groupHex, with: members + Array(added), db)
                 }
+                return .merge(watch, change)
 
             case let .removeGroupMember(hex):
                 guard let group = state.openGroup, state.isOpenGroupCreator, group.state == GroupState.active,
@@ -2332,29 +2375,33 @@ public struct AppFeature {
             case let .groupRosterChanged(groupHex):
                 // The waiting rows were written inside the receive; the unreachable members get
                 // their copy when their path is learned (Task 5's hook). Only this group's rows go.
-                return groupDispatchEffect(state, members: state.reachablePeers.flatSet, groupHex: groupHex)
+                // The roster's members and creator matter now (read from the database, where the
+                // receive wrote them).
+                let watch: Effect<Action> = .run { [database, me = state.myAddressHex] send in
+                    try await watchGroupPeers(database, groupHex: groupHex, me: me, send)
+                }
+                return .merge(watch, groupDispatchEffect(state, members: state.reachablePeers.flatSet, groupHex: groupHex))
 
             case .senderDirectoryGroupsChanged, .senderDirectoryWriteDue, .senderDirectoryMembersLoaded:
                 // Handled in `SenderDirectoryReducer`.
                 return .none
 
             case let .scannedContactKey(contact):
-                // An existing entry came from a signed announce and may carry the peer's link cost:
-                // overwriting it with a fresh, cost-less one would send the next link unstamped.
-                guard let key = contact.publicKey,
-                      let identity = Identity(publicKey: key),
-                      let hash = Data(hexString: contact.addressHex), hash.count == 16,
-                      state.node.client.endpoint.recall(destinationHash: hash) == nil
-                else { return .none }
-                let entry = KnownDestination(identity: identity, appData: nil, lastHeard: transportDate.now)
-                // Written at once: no announce saves this row, and the Mac never sends
-                // `.backgrounded`, so a scan of an offline peer could otherwise be lost on quit.
-                return .merge(
-                    .send(.node(.client(.endpoint(.transport(.rehydrateKnownDestinations([hash: entry])))))),
-                    .run { [destinationStore] _ in
-                        await destinationStore.save([DestinationStore.Record(hash: hash, known: entry)])
-                        await destinationStore.flush()
-                    })
+                guard let hash = Data(hexString: contact.addressHex), hash.count == 16 else { return .none }
+                let hex = hash.hexString
+                // The peer matters now.
+                let watch: Effect<Action> = .send(.watchPeers([hex]))
+                // Saved only against the peer's rows: until they are loaded the transport cannot say
+                // whether a key (with its ratchet and app data) is already stored, so the scan waits
+                // for the load (`.destinationsLoaded`).
+                guard state.node.client.endpoint.transport.rowsLoaded(for: hash) else {
+                    guard contact.publicKey != nil else { return watch }
+                    var awaiting = state.scannedKeysAwaitingLoad
+                    awaiting[hex] = contact
+                    state.scannedKeysAwaitingLoad = awaiting
+                    return watch
+                }
+                return .merge(watch, saveScannedKey(state, contact))
 
             case let .startConversation(hex):
                 guard let data = Data(hexString: hex), data.count == 16 else { return .none }
@@ -2373,6 +2420,8 @@ public struct AppFeature {
                 state.attachmentError = nil
                 state.attachmentSizeRequested = nil
                 return .merge(
+                    // The peer matters now: watched before the path request below goes out.
+                    .send(.watchPeers([hex])),
                     .cancel(id: CancelID.attachmentPreparation),
                     .run { [database, attachmentStore, attachmentCacheEvictor, now = date.now] send in
                         // First view (spec §3): stamp before the load so the rows arrive stamped.
@@ -2741,22 +2790,34 @@ public struct AppFeature {
                     recheckUnverified(state, peers: [h.hexString]))
 
             case let .node(.client(.delegate(.destinationsLoaded(hashes)))):
-                // Rows loaded from the store (a working-set load): for the peers of interest among
-                // them, what a live path would have done. Those with a usable path join the Send gate
-                // and their waiting group copies go; every one is re-checked, since a known row
-                // without a path still carries the identity the stored messages need.
-                let peers = hashes.filter { state.peersOfInterest.contains($0.hexString) }
-                guard !peers.isEmpty else { return .none }
-                let transport = state.node.client.endpoint.transport
-                let reachable = Set(peers.filter { transport.reachableLearned($0) != nil }.map(\.hexString))
-                if !reachable.isEmpty {
-                    var gate = state.reachablePeers
-                    for hex in reachable { gate.insert(hex) }
-                    state.reachablePeers = gate
+                // Scans and row taps that waited for these rows go first, against what was loaded.
+                var effects: [Effect<Action>] = []
+                let scanned = hashes.filter { state.scannedKeysAwaitingLoad[$0.hexString] != nil }
+                if !scanned.isEmpty {
+                    var awaiting = state.scannedKeysAwaitingLoad
+                    for hash in scanned {
+                        if let contact = awaiting.removeValue(forKey: hash.hexString) {
+                            effects.append(saveScannedKey(state, contact))
+                        }
+                    }
+                    state.scannedKeysAwaitingLoad = awaiting
                 }
-                return .merge(
-                    groupDispatchEffect(state, members: reachable),
-                    recheckUnverified(state, peers: peers.map(\.hexString).sorted()))
+                let lookups = hashes.filter { state.keyLookupsAwaitingLoad.contains($0.hexString) }
+                if !lookups.isEmpty {
+                    var awaiting = state.keyLookupsAwaitingLoad
+                    var requests = state.publicKeyRequests
+                    for hash in lookups {
+                        awaiting.remove(hash.hexString)
+                        requests[hash.hexString] = Self.publicKeyAnswer(state, hash)
+                    }
+                    state.keyLookupsAwaitingLoad = awaiting
+                    state.publicKeyRequests = requests
+                }
+                // Rows loaded from the store (a working-set load): for the peers of interest among
+                // them, what a live path would have done (`admitLoadedPeers`).
+                let peers = hashes.filter { state.peersOfInterest.contains($0.hexString) }
+                effects.append(admitLoadedPeers(&state, peers))
+                return .merge(effects)
 
             case let .peersOfInterestLoaded(peers):
                 // Joined, not replaced: a peer watched before the launch read landed stays.
@@ -2766,14 +2827,36 @@ public struct AppFeature {
                 return .none
 
             case let .watchPeers(peers):
-                let new = Set(peers.map { $0.lowercased() }).subtracting(state.peersOfInterest)
+                // Only addresses: anything else never enters the set.
+                let new = Set(peers.map { $0.lowercased() }.filter(WorkingSetBuilder.isAddress))
+                    .subtracting(state.peersOfInterest)
                 guard !new.isEmpty else { return .none }
                 var interest = state.peersOfInterest
                 interest.formUnion(new)
                 state.peersOfInterest = interest
                 let hashes = WorkingSetBuilder.hashes(new)
                 guard !hashes.isEmpty else { return .none }
-                return .send(.node(.client(.endpoint(.transport(.addToWorkingSet(hashes))))))
+                // Those whose rows state already holds (full tables, or already loaded into the
+                // working set) get now what a load would give them: no load will name them.
+                let transport = state.node.client.endpoint.transport
+                let loaded = hashes.filter { transport.rowsLoaded(for: $0) }
+                let admit = admitLoadedPeers(&state, loaded)
+                return .merge(.send(.node(.client(.endpoint(.transport(.addToWorkingSet(hashes)))))), admit)
+
+            case let .unwatchPeer(peer):
+                let hex = peer.lowercased()
+                if state.peersOfInterest.contains(hex) {
+                    var interest = state.peersOfInterest
+                    interest.remove(hex)
+                    state.peersOfInterest = interest
+                }
+                if state.reachablePeers.contains(hex) {
+                    var gate = state.reachablePeers
+                    gate.remove(hex)
+                    state.reachablePeers = gate
+                }
+                guard let hash = Data(hexString: hex), hash.count == 16 else { return .none }
+                return .send(.node(.client(.endpoint(.transport(.removeFromWorkingSet(hash))))))
 
             case let .node(.client(.delegate(.ticketReceived(destinationHash, ticket)))):
                 // A peer gave us a stamp ticket; the library already holds it in `outboundTickets`
@@ -3410,18 +3493,24 @@ public struct AppFeature {
 
             case let .announceRowTapped(hex):
                 guard let hash = Data(hexString: hex), hash.count == 16 else { return .none }
-                // The key comes from the peer's announce in the learned table: the announce is signed
-                // by that key and the destination hash is derived from it, so it is authenticated.
-                // There is no network request. The former link + `/publicKey` request could only run
-                // when this entry existed (`openLink` needs it), so it never learned anything new, and
-                // reference LXMF peers (NomadNet, Sideband) never answer `/publicKey` ("no response").
-                // This device still ANSWERS `/publicKey` (handler registered on interfaceConnected).
-                if let known = state.node.client.endpoint.learned[hash]?.identity {
-                    state.publicKeyRequests[hex] = .received(publicKeyHex: known.publicKey.hexString)
-                } else {
-                    state.publicKeyRequests[hex] = .failed(reason: "key unknown (no announce heard)")
+                // The key comes from the peer's signed announce, as the transport recalls it (known
+                // row, else learned): the announce is signed by that key and the destination hash is
+                // derived from it, so it is authenticated. There is no network request. The former
+                // link + `/publicKey` request could only run when this entry existed (`openLink`
+                // needs it), so it never learned anything new, and reference LXMF peers (NomadNet,
+                // Sideband) never answer `/publicKey` ("no response"). This device still ANSWERS
+                // `/publicKey` (handler registered on interfaceConnected).
+                // The tapped peer matters now; when their rows are not loaded yet the answer waits
+                // for the load (`.destinationsLoaded`).
+                let watch: Effect<Action> = .send(.watchPeers([hash.hexString]))
+                guard state.node.client.endpoint.transport.rowsLoaded(for: hash) else {
+                    var awaiting = state.keyLookupsAwaitingLoad
+                    awaiting.insert(hash.hexString)
+                    state.keyLookupsAwaitingLoad = awaiting
+                    return watch
                 }
-                return .none
+                state.publicKeyRequests[hex] = Self.publicKeyAnswer(state, hash)
+                return watch
 
             case let .node(.client(.delegate(.propagationAccepted(hash)))):
                 let hex = hash.hexString
@@ -3831,6 +3920,14 @@ public struct AppFeature {
                 return .none
             }
         }
+        // A new service address (propagation node, static peer, push hub) is a peer of interest. One
+        // that is replaced stays until the next launch.
+        .onChange(of: { WorkingSetBuilder.serviceAddresses($0) }) { old, new in
+            Reduce { state, _ in
+                let added = new.subtracting(old).subtracting(state.peersOfInterest)
+                return added.isEmpty ? .none : .send(.watchPeers(added))
+            }
+        }
 
         Reduce { state, action in
             // Push registration over the hub's link (spec amendment A2). Translate the actions the
@@ -3961,6 +4058,54 @@ public struct AppFeature {
     /// row outlives the path, so a sender whose path has expired is still checked. One read asks
     /// which of these senders have stored bytes. When rows changed, the list and the open thread
     /// reload, removed attachments leave the image cache, and the badge is recomputed.
+    /// Peers of interest whose rows state now holds (a working-set load landed, or they were watched
+    /// with their rows already in state): what a live path would have done. Those with a usable path
+    /// join the Send gate and their waiting group copies go; every one is re-checked, since a known
+    /// row without a path still carries the identity the stored messages need.
+    private func admitLoadedPeers(_ state: inout State, _ peers: Set<Data>) -> Effect<Action> {
+        guard !peers.isEmpty else { return .none }
+        let transport = state.node.client.endpoint.transport
+        let reachable = Set(peers.filter { transport.reachableLearned($0) != nil }.map(\.hexString))
+        if !reachable.isEmpty {
+            var gate = state.reachablePeers
+            for hex in reachable { gate.insert(hex) }
+            state.reachablePeers = gate
+        }
+        return .merge(
+            groupDispatchEffect(state, members: reachable),
+            recheckUnverified(state, peers: peers.map(\.hexString).sorted()))
+    }
+
+    /// A scanned contact key, saved against the peer's loaded rows. An existing entry came from a
+    /// signed announce and may carry the peer's link cost, ratchet and app data: overwriting it with a
+    /// fresh, cost-less one would send the next link unstamped, so a key the transport already
+    /// recalls is left alone.
+    private func saveScannedKey(_ state: State, _ contact: ScannedContact) -> Effect<Action> {
+        guard let key = contact.publicKey,
+              let identity = Identity(publicKey: key),
+              let hash = Data(hexString: contact.addressHex), hash.count == 16,
+              state.node.client.endpoint.recall(destinationHash: hash) == nil
+        else { return .none }
+        let entry = KnownDestination(identity: identity, appData: nil, lastHeard: transportDate.now)
+        // Written at once: no announce saves this row, and the Mac never sends
+        // `.backgrounded`, so a scan of an offline peer could otherwise be lost on quit.
+        return .merge(
+            .send(.node(.client(.endpoint(.transport(.rehydrateKnownDestinations([hash: entry])))))),
+            .run { [destinationStore] _ in
+                await destinationStore.save([DestinationStore.Record(hash: hash, known: entry)])
+                await destinationStore.flush()
+            })
+    }
+
+    /// The answer to a tapped announce row: the key the transport recalls for the peer (its known
+    /// row, else its learned one; both come from a signed announce, so the key is authenticated).
+    private static func publicKeyAnswer(_ state: State, _ hash: Data) -> PublicKeyRequestStatus {
+        if let identity = state.node.client.endpoint.recall(destinationHash: hash) {
+            return .received(publicKeyHex: identity.publicKey.hexString)
+        }
+        return .failed(reason: "key unknown (no announce heard)")
+    }
+
     private func recheckUnverified(_ state: State, peers: [String]) -> Effect<Action> {
         let endpoint = state.node.client.endpoint
         let checks: [(hex: String, identity: Identity)] = peers.compactMap { hex in
@@ -3981,6 +4126,7 @@ public struct AppFeature {
         let signalsDirectory = senderDirectoryWriter.isEnabled
         let now = date.now
         let watched = state.watchedThread
+        let me = state.myAddressHex
         return .run { [database, attachmentStore, attachmentCacheEvictor] send in
             let pending = Set(try await UnverifiedRecheck.pendingPeers(database, among: checks.map(\.hex)))
             var changed = false
@@ -4008,6 +4154,10 @@ public struct AppFeature {
             guard changed else { return }
             // As `receiveGroupControl` does for a control message verified on arrival.
             for groupHex in groups.creatorResends.sorted() { await send(.groupRosterChanged(groupHex: groupHex)) }
+            // And as it does for any other applied roster: its members and creator matter now.
+            for groupHex in groups.rostersChanged.subtracting(groups.creatorResends).sorted() {
+                try await watchGroupPeers(database, groupHex: groupHex, me: me, send)
+            }
             if signalsDirectory, !groups.rostersChanged.isEmpty { await send(.senderDirectoryGroupsChanged) }
             if !removed.isEmpty { await attachmentCacheEvictor.evict(removed) }
             try await reloadConversations(database, send)
@@ -4467,6 +4617,7 @@ public struct AppFeature {
             }
         }
         let names = GroupControlApply.Names(me: state.myAddressHex, sender: state.groupMemberName(incomingPeer), byHex: byHex)
+        let me = state.myAddressHex
         let plain = Message(
             id: UUID(), peerHex: incomingPeer, isOutgoing: false,
             body: String(decoding: m.content, as: UTF8.self), timestamp: now,
@@ -4534,7 +4685,13 @@ public struct AppFeature {
                     try await purgeAndReschedule(database, attachmentStore, attachmentCacheEvictor, now: now, send)
                 }
             case let .applied(groupHex, creatorResends):
-                if creatorResends { await send(.groupRosterChanged(groupHex: groupHex)) }
+                // The applied roster's members and creator matter now; `groupRosterChanged`
+                // watches them itself.
+                if creatorResends {
+                    await send(.groupRosterChanged(groupHex: groupHex))
+                } else {
+                    try await watchGroupPeers(database, groupHex: groupHex, me: me, send)
+                }
                 if signalsDirectory { await send(.senderDirectoryGroupsChanged) }
                 try await reloadConversations(database, send)
                 // A filed or deleted waiting post leaves its sender's one-to-one chat, so whatever
@@ -4992,6 +5149,20 @@ extension AppFeature {
         }
         state.reachablePeers = reachable
     }
+}
+
+/// A group's roster changed (an applied wire roster or invitation, a re-checked one): its members
+/// and creator, read from the database, matter now. Ourselves are left out.
+private func watchGroupPeers(_ database: any DatabaseWriter, groupHex: String, me: String,
+                             _ send: Send<AppFeature.Action>) async throws {
+    let peers = try await database.read { db -> Set<String> in
+        var peers = Set(try GroupMember.members(of: groupHex, db))
+        if let creator = try ChatGroup.fetch(groupHex, db)?.creatorHex { peers.insert(creator) }
+        return peers
+    }
+    let others = peers.subtracting([me])
+    guard !others.isEmpty else { return }
+    await send(.watchPeers(others))
 }
 
 // Reload helpers (file-scope free functions — no self capture in @Sendable effects).
