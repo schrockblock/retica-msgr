@@ -430,6 +430,10 @@ public struct AppFeature {
         public var announcePage: AnnounceList? = nil
         /// The Announces sheet's (or the member picker's) search text. Cleared when it closes.
         public var announceSearch = ""
+        /// The sheet (or picker) is open: between `.announcesOpened` and `.announcesClosed`. A page
+        /// or a search change outside that is ignored, since a refresh can outlive its cancel
+        /// (a `.run`'s cancel id is registered only once its task starts).
+        public var announcesOpen = false
         /// A report waiting for the mail composer; nil when none is showing.
         public var reportDraft: ReportDraft? = nil
 
@@ -3510,17 +3514,23 @@ public struct AppFeature {
             case .announcesOpened:
                 // The page stays nil until the read is in: the sheet shows a spinner, never an
                 // empty state for a table it has not read yet.
+                state.announcesOpen = true
                 return announceRefreshEffect(state, opening: true)
 
             case let .announceSearchChanged(text):
+                guard state.announcesOpen else { return .none }
                 state.announceSearch = text
-                return announceRefreshEffect(state, opening: false)
+                // Before the first page is in, no order is frozen yet (the first read may be the one
+                // this change cancels): read with `open` so the restart freezes it.
+                return announceRefreshEffect(state, opening: state.announcePage == nil)
 
             case let .announcePageLoaded(page):
+                guard state.announcesOpen else { return .none }
                 state.announcePage = page
                 return .none
 
             case .announcesClosed:
+                state.announcesOpen = false
                 state.announcePage = nil
                 state.announceSearch = ""
                 let client = announceListClient
@@ -4275,11 +4285,14 @@ public struct AppFeature {
         let names = AnnounceList.contactNames(state.contactLinks)
         let search = state.announceSearch
         return .run { send in
-            let first = opening ? await client.open(names, search) : await client.page(names, search)
-            await send(.announcePageLoaded(first))
+            // A nil read (failed, cancelled, or closed meanwhile) sends nothing: the sheet keeps
+            // the page it has.
+            if let first = opening ? await client.open(names, search) : await client.page(names, search) {
+                await send(.announcePageLoaded(first))
+            }
             while true {
                 try await clock.sleep(for: Self.announceRefreshInterval)
-                await send(.announcePageLoaded(await client.page(names, search)))
+                if let page = await client.page(names, search) { await send(.announcePageLoaded(page)) }
             }
         }
         .cancellable(id: CancelID.announceRefresh, cancelInFlight: true)
