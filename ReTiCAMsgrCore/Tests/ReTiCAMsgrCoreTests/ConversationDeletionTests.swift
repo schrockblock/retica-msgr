@@ -153,6 +153,9 @@ private func deletionTestStore(_ db: any DatabaseWriter, files: AttachmentStore?
     await store.send(.deleteConversation(key: deletePeerA, isGroup: false))
     await store.receive(.node(.client(.cancelOutbound(messageHash: Data(hexString: hash)!))))
     await store.receive(.node(.client(.router(.cancelOutbound(messageHash: Data(hexString: hash)!)))))
+    // Stage 3: the deleted chat was the peer's only tie, so they leave the working set.
+    await store.receive(.unwatchPeer(deletePeerA))
+    await store.receive(.node(.client(.endpoint(.transport(.removeFromWorkingSet(Data(hexString: deletePeerA)!))))))
     await store.receive(\.conversationsLoaded) { $0.conversations = [] }
     await store.finish()
     store.exhaustivity = .off

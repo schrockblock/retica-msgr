@@ -510,6 +510,9 @@ private func isRemove(_ id: InterfaceID, _ action: AppFeature.Action) -> Bool {
     let db = try! AppDatabase.makeInMemory()
     let store = makeStore(db, identity: Identity())
     let h = Data(repeating: 0xAB, count: 16)
+    // Stage 3: only a peer of interest gets the Send gate; opening the chat makes them one.
+    await store.send(.openConversation(h.hexString))
+    await store.receive { if case .threadLoaded = $0 { return true }; return false }
     await store.send(.node(.client(.endpoint(.delegate(.pathLearned(destinationHash: h, hops: 1))))))
     #expect(store.state.reachablePeers.contains(h.hexString))
 }
@@ -1568,6 +1571,11 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     await store.send(.announceRowTapped(destinationHashHex: peerHex)) {
         $0.publicKeyRequests[peerHex] = .received(publicKeyHex: peer.publicKey.hexString)
     }
+    // Stage 3: the tapped peer joins the peers of interest and the working set (no network action).
+    await store.receive(.watchPeers([peerHex])) { $0.peersOfInterest = [peerHex] }
+    await store.receive(.node(.client(.endpoint(.transport(.addToWorkingSet([peerHash])))))) {
+        $0.node.client.endpoint.transport.workingSet = [peerHash]
+    }
     await store.finish()
 }
 
@@ -1578,6 +1586,11 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     store.exhaustivity = .on
     await store.send(.announceRowTapped(destinationHashHex: peerA)) {
         $0.publicKeyRequests[peerA] = .failed(reason: "key unknown (no announce heard)")
+    }
+    // Stage 3: the tapped peer joins the peers of interest and the working set (no network action).
+    await store.receive(.watchPeers([peerA])) { $0.peersOfInterest = [peerA] }
+    await store.receive(.node(.client(.endpoint(.transport(.addToWorkingSet([Data(hexString: peerA)!])))))) {
+        $0.node.client.endpoint.transport.workingSet = [Data(hexString: peerA)!]
     }
     await store.finish()
 }
@@ -1802,6 +1815,9 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     // Rehydrate the persisted path into Transport.learned (no inbound announce, no interface yet).
     await store.send(.node(.client(.endpoint(.transport(
         .rehydrateLearnedDestinations([peerDeliveryHash: destination]))))))
+    // Stage 3: only a peer of interest is seeded; the user's conversation with them makes them one.
+    await store.send(.openConversation(peerDeliveryHex))
+    await store.receive { if case .threadLoaded = $0 { return true }; return false }
 
     // Precondition: the path is in learned but Send is still gated (interface not registered).
     #expect(!store.state.reachablePeers.contains(peerDeliveryHex),
@@ -1855,6 +1871,9 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     )
 
     let store = makeStore(db, identity: me)
+    // Stage 3: only a peer of interest is seeded; the user's conversation with them makes them one.
+    await store.send(.openConversation(peerDeliveryHex))
+    await store.receive { if case .threadLoaded = $0 { return true }; return false }
 
     // Interface connects FIRST — learned is still empty, so this seed finds nothing.
     await store.send(.node(.client(.endpoint(.transport(
@@ -3501,7 +3520,11 @@ private func pickAndLand(_ store: TestStoreOf<AppFeature>, _ clock: TestClock<Du
         // The new thread's load is the one action allowed (the preparation's sleep has not been
         // advanced yet, so nothing else can have arrived before it). `reloadThread` now also
         // carries the (absent) conversation timer alongside the thread's messages, and leads with
-        // the (nil, for a peer) group load (Task 4).
+        // the (nil, for a peer) group load (Task 4). Stage 3: the opened peer is watched first.
+        await store.receive(.watchPeers([peerB])) { $0.peersOfInterest = [peerB] }
+        await store.receive(.node(.client(.endpoint(.transport(.addToWorkingSet([Data(hexString: peerB)!])))))) {
+            $0.node.client.endpoint.transport.workingSet = [Data(hexString: peerB)!]
+        }
         await store.receive(.groupLoaded(groupHex: peerB, group: nil, members: [], deliveries: []))
         await store.receive(.threadLoaded([], reactions: [], attachments: [], key: peerB))
         await store.receive(.conversationExpiryLoaded(peerHex: peerB, seconds: nil)) {
@@ -4857,6 +4880,16 @@ private func groupStore(_ db: any DatabaseWriter, identity: Identity, name: Stri
     }
 }
 
+/// Opens `groupHexA`'s thread, as the user does, and waits for its first load to watch the members
+/// (stage 3: only peers of interest get path work). For a test whose group rows were written
+/// before the store started, where the app would have read them at launch.
+@MainActor
+private func openGroupThread(_ store: TestStoreOf<AppFeature>) async {
+    await store.send(.openGroupConversation(groupHexA))
+    await store.receive({ if case .watchPeers = $0 { return true }; return false }, timeout: .seconds(5))
+    await store.skipReceivedActions(strict: false)
+}
+
 /// The LXMessages handed to the node after `action`: exactly `count` sendMessage actions are
 /// awaited, then the `.conversationsLoaded` that ends the effect which sent them, then the rest
 /// are drained. Never `finish()` here (Global Constraints): the node's send path leaves its own
@@ -5231,6 +5264,7 @@ let heardAnnounce = LXMFNode.LearnedPeer(displayName: nil, stampCost: nil, suppo
         try GroupDelivery.insert { failedRoster }.execute(db)
         try GroupDelivery.insert { failedPost }.execute(db)
     }
+    await openGroupThread(store)
     let sent = await groupSends(store, .node(.client(.endpoint(.delegate(.pathLearned(destinationHash: Data(hexString: memberC)!, hops: 1))))), count: 1)
     guard case let .roster(_, name, _, revision)? = GroupWire.decode(try #require(sent.first).fields) else {
         Issue.record("expected a roster"); return
@@ -6196,6 +6230,7 @@ private func groupEventBodies(_ db: any DatabaseWriter) async throws -> [String]
         try GroupDelivery.insert { failedLeave }.execute(db)
         try GroupDelivery.insert { failedPost }.execute(db)
     }
+    await openGroupThread(store)
     let sent = await groupSends(store, .node(.client(.endpoint(.delegate(.pathLearned(destinationHash: Data(hexString: memberC)!, hops: 1))))), count: 1)
     #expect(GroupWire.decode(try #require(sent.first).fields) == .leave(groupId: Data(hexString: groupHexA)!))
     let rows = try await db.read { try GroupDelivery.all.fetchAll($0) }

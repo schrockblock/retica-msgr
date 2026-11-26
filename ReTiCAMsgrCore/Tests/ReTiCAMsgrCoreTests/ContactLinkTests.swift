@@ -60,6 +60,9 @@ func linkRow(_ peer: String, _ contact: ContactSummary, source: String = Contact
 func seedLinks(_ db: any DatabaseWriter, _ store: TestStoreOf<AppFeature>, _ rows: [ContactLink]) async throws {
     try await db.write { db in for row in rows { try ContactLink.insertReplacing(row, db) } }
     await store.send(.contactLinksLoaded(rows))
+    // Stage 3: the loaded links make their peers of interest (`.watchPeers`, then the transport's
+    // working-set add), as at launch. Drained here so tests that go exhaustive start clean.
+    await store.skipReceivedActions(strict: false)
 }
 
 @MainActor

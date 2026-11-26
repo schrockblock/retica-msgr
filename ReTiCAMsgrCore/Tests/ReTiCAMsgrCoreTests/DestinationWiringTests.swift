@@ -98,6 +98,9 @@ private func hex(_ identity: Identity) -> String {
     let peerHex = hex(peer)
     let store = makeStore(db, identity: Identity(), clock: clock,
                           destinations: .database(db, clock: clock))
+    // Stage 3: the Send gate is for peers of interest; starting a chat with them makes them one.
+    await store.send(.startConversation(peerHex))
+    await store.receive({ if case .threadLoaded = $0 { return true }; return false }, timeout: .seconds(5))
     await hearDestinationAnnounce(store, of: peer, stampCost: 8)
     try await Task.sleep(for: .milliseconds(50))
     #expect(try await savedDestinations(db).known.isEmpty)        // nothing before the interval
