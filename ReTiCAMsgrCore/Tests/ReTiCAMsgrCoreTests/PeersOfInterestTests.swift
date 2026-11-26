@@ -281,6 +281,80 @@ private func expectWatched(_ store: TestStoreOf<AppFeature>, _ hexes: [String],
     await store.skipReceivedActions(strict: false)
 }
 
+// MARK: - Group copies for members whose rows load around the group write
+
+/// Normal mode: `member`'s stored rows (a path on the registered hub) are loaded into the working set
+/// before the group action, but `member` is not yet a peer of interest, so not in the Send gate.
+@MainActor
+private func interestStoreWithLoadedStranger(_ db: any DatabaseWriter, member: Identity) async -> TestStoreOf<AppFeature> {
+    let destinations = DestinationStore.database(db, clock: TestClock())
+    let hash = interestAddress(member)
+    await destinations.save([DestinationStore.Record(
+        hash: hash,
+        known: KnownDestination(identity: member, appData: nil, lastHeard: interestT0),
+        learned: LearnedDestination(identity: member, appData: nil, interfaceID: interestHub, hops: 1, nextHop: nil,
+                                    announceEmitted: 1_700_000_000, learnedAt: interestT0))])
+    await destinations.flush()
+    let store = makeInterestStore(db, destinations: destinations) { s in
+        s.$displayName.withLock { $0 = "Ada" }
+        s.node.client.endpoint.transport.interfaces[interestHub] = .tcp
+    }
+    await enterNormalMode(store)
+    await store.send(.node(.client(.endpoint(.transport(.addToWorkingSet([hash]))))))
+    await receiveLoad(store)
+    await store.skipReceivedActions(strict: false)
+    return store
+}
+
+/// Waits for the copy of a group line handed to the node for `member`.
+@MainActor
+private func receiveGroupCopy(_ store: TestStoreOf<AppFeature>, to member: Data) async {
+    await store.receive({
+        if case let .node(.client(.sendMessage(m, _))) = $0 { return m.destinationHash == member }
+        return false
+    }, timeout: .seconds(5))
+}
+
+/// The member's rows are loaded when the group is created, so the watch puts them in the Send gate
+/// at once; that admission's dispatch runs before the group's rows are written and finds nothing.
+/// The write, once committed, sends the member's copy itself: no `.pathLearned` will (the load
+/// answered the path request), and it must not wait for the next announce or launch.
+@MainActor @Test func interestCreatingAGroupWithALoadedMemberSendsTheirCopyAfterTheWrite() async throws {
+    try await withMainSerialExecutor {
+        let db = try AppDatabase.makeInMemory()
+        let member = Identity()
+        let memberHash = interestAddress(member)
+        let store = await interestStoreWithLoadedStranger(db, member: member)
+        #expect(!store.state.reachablePeers.contains(memberHash.hexString), "precondition: not in the Send gate")
+        await store.send(.createGroup(name: "Mutual Aid", members: [memberHash.hexString]))
+        await receiveGroupCopy(store, to: memberHash)
+        await store.receive({ if case .conversationsLoaded = $0 { return true }; return false }, timeout: .seconds(5))
+        await store.skipReceivedActions(strict: false)
+        let delivery = try #require(try await db.read { try GroupDelivery.all.fetchAll($0) }.first)
+        #expect(delivery.status == MessageStatus.sending)
+    }
+}
+
+@MainActor @Test func interestAddingALoadedMemberSendsTheirCopyAfterTheWrite() async throws {
+    try await withMainSerialExecutor {
+        let db = try AppDatabase.makeInMemory()
+        let member = Identity()
+        let memberHash = interestAddress(member)
+        let other = interestRandomHex()
+        let store = await interestStoreWithLoadedStranger(db, member: member)
+        await store.send(.createGroup(name: "Mutual Aid", members: [other]))
+        await store.receive({ if case .conversationsLoaded = $0 { return true }; return false }, timeout: .seconds(5))
+        await store.skipReceivedActions(strict: false)
+        #expect(!store.state.reachablePeers.contains(memberHash.hexString), "precondition: not in the Send gate")
+        await store.send(.addGroupMembers([memberHash.hexString]))
+        await receiveGroupCopy(store, to: memberHash)
+        await store.receive({ if case .conversationsLoaded = $0 { return true }; return false }, timeout: .seconds(5))
+        await store.skipReceivedActions(strict: false)
+        let deliveries = try await db.read { try GroupDelivery.all.fetchAll($0) }
+        #expect(deliveries.first { $0.memberHex == memberHash.hexString }?.status == MessageStatus.sending)
+    }
+}
+
 // MARK: - Waiting for the rows
 
 @MainActor @Test func interestAScannedKeyDoesNotOverwriteAStoredPeer() async throws {

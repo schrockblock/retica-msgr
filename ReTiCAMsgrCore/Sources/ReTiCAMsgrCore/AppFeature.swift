@@ -1097,6 +1097,13 @@ public struct AppFeature {
         /// This peer's last tie went (a deleted one-to-one chat): it leaves `peersOfInterest` and
         /// `reachablePeers`, and the transport's working set (`.removeFromWorkingSet`).
         case unwatchPeer(String)
+        /// Internal: a group write committed with copies waiting for `members`, who were unreachable
+        /// when it was reduced. Those reachable now get their copies of this group's rows: a member
+        /// whose rows loaded in the meantime gets no `.pathLearned` (the load answered the path
+        /// request), and the load's own dispatch may have run before the rows existed.
+        /// A guard for the case where the load's dispatch runs before the write commits (TCA does not
+        /// order the two); the tests pin only the outcome, the copy going out.
+        case _dispatchCommittedGroupCopies(groupHex: String, members: Set<String>)
         /// Internal: `unblockPeer` removed the block on this sender (hex), after the write. What
         /// the block held back is tried again: their unverified rows are re-checked (if their
         /// identity is known) and their verified posts waiting for a group are tried again.
@@ -2247,7 +2254,8 @@ public struct AppFeature {
                 let myName = state.myName
                 let fallbackToPropagation = !state.effectivePropagationNodeHex.isEmpty
                 // Spec §3: members with no path get a request now; their copies wait.
-                let pathRequests = others.subtracting(reachable).map { state.pathRequestIfUnreachable($0) }
+                let unreached = others.subtracting(reachable)
+                let pathRequests = unreached.map { state.pathRequestIfUnreachable($0) }
                 let myVersion = state.myPhotoVersion
                 let myWireName = state.myWireName
                 let imageAllowed = state.profilePhotoMayRide
@@ -2270,6 +2278,11 @@ public struct AppFeature {
                                                                  now: now, myVersion: myVersion, myWireName: myWireName,
                                                                  myPhoto: myVersion.isEmpty ? nil : avatarStore.mine(),
                                                                  imageAllowed: imageAllowed, send)
+                        // Members unreachable at the reduce may have become reachable meanwhile
+                        // (their rows loaded, so no `.pathLearned` will come): theirs go now.
+                        if !unreached.isEmpty {
+                            await send(._dispatchCommittedGroupCopies(groupHex: groupHex, members: unreached))
+                        }
                     }
                     try await reloadThread(database, groupHex, send)
                     try await reloadConversations(database, send)
@@ -2842,6 +2855,10 @@ public struct AppFeature {
                 let loaded = hashes.filter { transport.rowsLoaded(for: $0) }
                 let admit = admitLoadedPeers(&state, loaded)
                 return .merge(.send(.node(.client(.endpoint(.transport(.addToWorkingSet(hashes)))))), admit)
+
+            case let ._dispatchCommittedGroupCopies(groupHex, members):
+                let reachable = members.filter { state.reachablePeers.contains($0) }
+                return groupDispatchEffect(state, members: reachable, groupHex: groupHex)
 
             case let .unwatchPeer(peer):
                 let hex = peer.lowercased()
@@ -4716,7 +4733,8 @@ public struct AppFeature {
         let identity = state.identity
         let myName = state.myName
         let fallbackToPropagation = !state.effectivePropagationNodeHex.isEmpty
-        let pathRequests = recipients.subtracting(reachable).map { state.pathRequestIfUnreachable($0) }
+        let unreached = recipients.subtracting(reachable)
+        let pathRequests = unreached.map { state.pathRequestIfUnreachable($0) }
         // The roster/leave copy carries no photo, but a waiting post for the same member may go too.
         let myVersion = state.myPhotoVersion
         let myWireName = state.myWireName
@@ -4756,6 +4774,11 @@ public struct AppFeature {
                                                          now: now, myVersion: myVersion, myWireName: myWireName,
                                                          myPhoto: myVersion.isEmpty ? nil : avatarStore.mine(),
                                                          imageAllowed: imageAllowed, send)
+                // Recipients unreachable at the reduce may have become reachable meanwhile (their
+                // rows loaded, so no `.pathLearned` will come): theirs go now.
+                if !unreached.isEmpty {
+                    await send(._dispatchCommittedGroupCopies(groupHex: groupHex, members: unreached))
+                }
             }
             try await reloadThread(database, groupHex, send)
             try await reloadConversations(database, send)
