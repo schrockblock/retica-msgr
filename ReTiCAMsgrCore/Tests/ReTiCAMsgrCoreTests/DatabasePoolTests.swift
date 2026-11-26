@@ -64,13 +64,39 @@ private func journalMode(_ database: any DatabaseWriter) throws -> String? {
     #expect(try journalMode(reopened) == "wal")
 }
 
+/// Runs a body that blocks (on a semaphore) on its own thread, never on the cooperative pool, so a
+/// parked body cannot starve the tasks that would release it. `finished()` awaits its outcome
+/// without blocking a cooperative thread either.
+final class BlockingHolder: @unchecked Sendable {
+    private let done = DispatchSemaphore(value: 0)
+    private let outcome = LockIsolated<Result<Void, any Error>?>(nil)
+
+    init(_ body: @escaping @Sendable () throws -> Void) {
+        let thread = Thread { [done, outcome] in
+            outcome.setValue(Result { try body() })
+            done.signal()
+        }
+        thread.start()
+    }
+
+    func finished() async throws {
+        let result: Result<Void, any Error> = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { [done, outcome] in
+                done.wait()
+                continuation.resume(returning: outcome.value ?? .success(()))
+            }
+        }
+        try result.get()
+    }
+}
+
 @Test func databasePoolAReadCompletesWhileAWriteIsOpen() async throws {
     let folder = try makeFolder()
     defer { cleanUp(folder) }
     let database = try AppDatabase.makeOnDisk(path: folder.appendingPathComponent("db.sqlite").path)
     let entered = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
-    let writer = Task.detached {
+    let writer = BlockingHolder {
         try database.write { db in
             try KnownDestinationRow.insert { knownRow(0x01) }.execute(db)
             entered.signal()
@@ -91,7 +117,7 @@ private func journalMode(_ database: any DatabaseWriter) throws -> String? {
     }
     let readFinishedBeforeTheTimeout = seen.value != nil
     release.signal()
-    try await writer.value
+    try await writer.finished()
     try await reader.value
 
     #expect(readFinishedBeforeTheTimeout)

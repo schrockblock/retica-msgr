@@ -91,7 +91,7 @@ private func traceLines() -> (LockIsolated<[String]>, @Sendable (String) -> Void
     let store = DestinationStore.database(db, clock: TestClock())
     let entered = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
-    let holder = Task.detached {
+    let holder = BlockingHolder {
         try db.write { _ in
             entered.signal()
             release.wait()
@@ -110,7 +110,7 @@ private func traceLines() -> (LockIsolated<[String]>, @Sendable (String) -> Void
     #expect(returned.value == false)
 
     release.signal()
-    try await holder.value
+    try await holder.finished()
     await flushing.value
     #expect(try await rows(db).learned.count == 1)
 }
