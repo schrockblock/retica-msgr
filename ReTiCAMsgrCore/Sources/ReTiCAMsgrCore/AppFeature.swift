@@ -3921,13 +3921,10 @@ public struct AppFeature {
             }
         }
         // A new service address (propagation node, static peer, push hub) is a peer of interest. One
-        // that is replaced stays until the next launch.
-        .onChange(of: { WorkingSetBuilder.serviceAddresses($0) }) { old, new in
-            Reduce { state, _ in
-                let added = new.subtracting(old).subtracting(state.peersOfInterest)
-                return added.isEmpty ? .none : .send(.watchPeers(added))
-            }
-        }
+        // that is replaced stays until the next launch. An `.onChange` on the service addresses,
+        // except that node traffic (announces, ticks, packets) is not compared: no node action
+        // changes a setting, and reading the settings twice on every one of them is not free.
+        .watchingNewServiceAddresses()
 
         Reduce { state, action in
             // Push registration over the hub's link (spec amendment A2). Translate the actions the
