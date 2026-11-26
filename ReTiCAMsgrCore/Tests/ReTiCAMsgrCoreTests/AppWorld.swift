@@ -114,8 +114,10 @@ import ReTiCAMsgrPushService
 // hub's maintenance tick) the hub points its path to the phone back at the bound connection. A
 // new connection of the phone is bound only when the hub hears, on it, an announce of the phone
 // with hops 1 of a kind it binds on: a full announce always; a quiet one (context PATH_RESPONSE)
-// only when `pushHubBindsQuietAnnounces` is true. False is the deployed hub; true is the hub after
-// the bind-path-responses change, whose `/register` response says `binds_path_responses`. So
+// only when `pushHubBindsQuietAnnounces` is true. False is rns-push origin/main / rns-1.6 b841395,
+// which binds on full announces only (what the hub host runs is unverified); true is the hub after
+// the bind-path-responses change (4338d7e, local main only), whose `/register` response says
+// `binds_path_responses`. So
 // after a reconnect that bound nothing, from the first tick on, what the hub writes for the
 // phone's delivery destination is pushed, as for a closed connection, and not carried over the
 // live socket. The hub itself stays a ReTiCA relay: like reference, it updates its path on a
@@ -466,7 +468,8 @@ final class AppWorld {
     /// node can already be pointed at it.
     let propagationNodeIdentity = Identity()
     /// The push hub binds a phone on a quiet announce with hops 1 too, not only a full one (see the
-    /// top of this file). False: the deployed hub.
+    /// top of this file). False: rns-push origin/main / rns-1.6 b841395, which binds on full
+    /// announces only; what the hub host runs is unverified.
     var pushHubBindsQuietAnnounces = false
     /// The push hub's binding of each registered phone, by name.
     private var pushBindings: [String: PushBinding] = [:]

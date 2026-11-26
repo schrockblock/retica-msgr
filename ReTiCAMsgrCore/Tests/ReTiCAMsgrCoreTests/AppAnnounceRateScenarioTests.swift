@@ -205,7 +205,8 @@ struct AppAnnounceRateScenarioTests {
         }
     }
 
-    /// Bob is registered for push with the hub as deployed today: it binds only on a full announce,
+    /// Bob is registered for push with a hub as rns-push origin/main / rns-1.6 b841395 is (what the
+    /// hub host runs is unverified): it binds only on a full announce,
     /// and its `/register` response says nothing about quiet ones. He puts the phone away and Alice
     /// writes (the hub pushes it, the extension proves it); he takes it out and, 12 s later, past
     /// the hub's re-pin tick, Alice writes again. Five times. Nothing is lost: every line is in

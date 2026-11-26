@@ -408,7 +408,9 @@ struct AppDialScenarioTests {
     // MARK: Building
 
     /// Alice and Bob launched on the hub with the propagation node beside it, Bob registered for
-    /// push with the hub as deployed (its response does not say it binds on quiet announces).
+    /// push with a hub that binds on full announces only, as rns-push origin/main / rns-1.6 b841395
+    /// does (its response does not say it binds on quiet announces); what the hub host runs is
+    /// unverified.
     private struct PushNet {
         let world: AppWorld
         let hub: Hub

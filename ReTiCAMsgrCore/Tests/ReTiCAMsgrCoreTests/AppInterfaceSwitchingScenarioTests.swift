@@ -57,7 +57,7 @@ struct AppInterfaceSwitchingScenarioTests {
         /// rns-push origin/main and rns-1.6 (b841395) do (`received_announce`, service.py:171-183;
         /// no `binds_path_responses`). So the registered app announces in full on every reconnect
         /// (ruling R9, AnnounceGovernorSettings.swift:86-99), and the world's hub (a ReTiCA relay,
-        /// AppWorld.swift:121) passes that announce on.
+        /// AppWorld.swift:123) passes that announce on.
         case watchesStore
         /// The store watcher is on, and the hub binds on a quiet announce too (`binds_path_responses`,
         /// rns-push 4338d7e, on local main c2b4282 only): the app's reconnect announce is quiet and
@@ -164,7 +164,7 @@ struct AppInterfaceSwitchingScenarioTests {
     /// to the node at 20 s only when the path was culled before the send (`longEnoughToBeEvicted`,
     /// ≤ 5 s) or when nothing wakes Bob at 20 s (`noStoreWatcher`, ≤ 31 s). In `justNow` with the
     /// watcher, the "propagated" push wakes Bob at 20 s and nothing ends the wake (the world never
-    /// sends `.pushWakeEnded`, AppWorld.swift:2241), so a reference-faithful Mac's re-routed copy
+    /// sends `.pushWakeEnded`, AppWorld.swift:2244), so a reference-faithful Mac's re-routed copy
     /// (about 28 s) goes over his live socket: it is not pushed, and his copy is the node's. There
     /// the scenario asserts what the person sees: Bob has it by 20 s, Alice's row is Delivered by
     /// 31 s.
