@@ -89,6 +89,10 @@ final class AppRuntime {
 
         static var isTestHost: Bool {
             let env = ProcessInfo.processInfo.environment
+            #if DEBUG
+            // Screenshot demo mode always runs on the throwaway test-host environment.
+            if DemoSeed.isRequested { return true }
+            #endif
             return env["XCTestConfigurationFilePath"] != nil || env["RETICAMSGR_TEST_HOST"] == "1"
         }
 
@@ -124,6 +128,10 @@ final class AppRuntime {
         guard let identity = resolved.identity else { return }
         let database = environment.database
         let pushStorage = environment.pushStorage
+        #if DEBUG
+        // Screenshot demo content, written before `onLaunch` loads the database.
+        if DemoSeed.isRequested { DemoSeed.seed(database, myAddressHex: lxmfAddressHex(identity)) }
+        #endif
         let meshCoreKeyStore = environment.meshCoreKeyStore
         let ownRatchetStore = environment.ownRatchetStore
         let tunnelIdentityStore = environment.tunnelIdentityStore
@@ -221,6 +229,9 @@ final class AppRuntime {
         }
         self.store = store
         store.send(.onLaunch)
+        #if DEBUG
+        if DemoSeed.isRequested { DemoSeed.openRequested(store) }
+        #endif
     }
 
     /// Rate-limited to once per `retryInterval`. Returns whether a build ran.
