@@ -127,6 +127,30 @@ import ReTiCAMsgrPushService
 //
 // `observer()` is a client of the hub that runs nothing: `floodedAnnounces(of:)` counts the
 // distinct full announces the hub passed on to it, the announces the rest of the network hears.
+//
+// The LAN (`phone(_:onLAN: true)`). The phone's app has AutoInterface available and on, as the
+// shipped app does on iOS and macOS (`AutoInterfaceAvailability`), and stops it in the background
+// on iOS only (`autoInterfaceStopsInBackground`, set from `platform`). Everything above the socket
+// is the real app: the slot is made at launch by `syncEndpointNodes`, each LAN peer comes up as an
+// `auto:` interface through `.interfaceConnected`, the app's `.backgrounded` sends `.auto(.stop)`
+// and `.foregrounded` starts it again (AppFeature+AutoInterface.swift). The world replaces only
+// the AutoInterface driver (`\.autoInterfaceDriver`) and carries its datagrams, as ReTiCA's
+// `MessagingWorld` does: multicast discovery reaches every other phone on the LAN, unicast reaches
+// the phone holding that link-local address, and a phone hears its own multicast echo. A driver
+// whose session is stopped sends nothing (`ENXIO`, as the live driver) and hears nothing.
+// `leaveLAN` takes a phone off the LAN: no datagram leaves it or reaches it, in either plane,
+// while its hub socket stays up and its AutoInterface stays up and is told nothing; the other
+// phones, and it, learn of the departure only by the peering timeout (22 s, found by a 4 s job, so
+// 22-26 s later). `rejoinLAN` puts it back; what was written meanwhile is lost, not queued.
+// A phone on the LAN may be launched with no hub online: its dials of the hub are then refused
+// until the hub starts.
+// What the LAN model does not do: there is ONE LAN segment and every phone on it hears every
+// other (no partial reachability); a phone has one NIC (`en0`) whose address never changes (no
+// Wi-Fi to cellular change, no address change, no NIC loss); no datagram is lost, delayed or
+// reordered except by `leaveLAN`; the Local Network permission is always granted. The hub has no
+// LAN, and the unchanged limit above still holds: the world's hub has no standby interfaces and
+// re-pins no path every 10 s as rns-push does, so a phone that leaves the LAN is found through the
+// hub only by what the phones' own announces and path requests teach it.
 
 /// One mock TCP connection. A client (phone or propagation node) has one, to the hub; the hub has
 /// one per client.
@@ -245,6 +269,67 @@ private final class WorldSocket: Sendable {
     var key: String { "\(host):\(WorldSocket.port)" }
 }
 
+/// What a phone's AutoInterface driver wrote.
+private enum LANDatagram: Sendable {
+    case multicast(token: Data)
+    case unicast(addr: String, port: UInt16, datagram: Data)
+}
+
+/// The mock AutoInterface driver of one phone on the LAN (see "The LAN" at the top of this file).
+private final class LANWiring: Sendable {
+    let nic: AutoNIC
+    /// What the driver sent, oldest first, while a session was live.
+    let out = LockIsolated<[LANDatagram]>([])
+    /// Each session's event stream, oldest first; the last is current.
+    let sessions = LockIsolated<[AsyncStream<AutoSocketEvent>.Continuation]>([])
+    /// A session is running: between `run` and `stop` (or the next `run`).
+    let live = LockIsolated(false)
+
+    init(linkLocal: String) {
+        nic = AutoNIC(name: "en0", index: 4, linkLocals: [linkLocal])
+    }
+
+    var linkLocal: String { nic.linkLocals[0] }
+
+    /// Hand `event` to the current session, if one is live.
+    func deliver(_ event: AutoSocketEvent) {
+        guard live.value else { return }
+        sessions.value.last?.yield(event)
+    }
+
+    var driver: AutoInterfaceDriver {
+        AutoInterfaceDriver(
+            interfaces: { [nic] in [nic] },
+            run: { [sessions, live] _ in
+                let session = AsyncStream<AutoSocketEvent>.makeStream()
+                // A second `run` ends the previous session.
+                sessions.withValue {
+                    $0.last?.finish()
+                    $0.append(session.continuation)
+                }
+                live.setValue(true)
+                return session.stream
+            },
+            rebind: { _ in }, unbind: { _ in },
+            sendMulticast: { [out, live] _, token, _ in
+                // The live driver fails with ENXIO for a NIC that is not bound (no session).
+                guard live.value else { return .failed(errno: ENXIO) }
+                out.withValue { $0.append(.multicast(token: token)) }
+                return .sent
+            },
+            sendUnicast: { [out, live] addr, _, port, datagram in
+                // The live driver fails with ENXIO outside a session.
+                guard live.value else { return .failed(errno: ENXIO) }
+                out.withValue { $0.append(.unicast(addr: addr, port: port, datagram: datagram)) }
+                return .sent
+            },
+            stop: { [sessions, live] in
+                live.setValue(false)
+                sessions.value.last?.finish()
+            })
+    }
+}
+
 /// One store's attachment to the simulated network.
 @MainActor
 final class WorldPort {
@@ -271,6 +356,17 @@ final class WorldPort {
     /// Until this instant of the world clock, a frame this store writes that holds a request's
     /// answer (`PacketContext.response`) is not carried yet (`NodeHost.holdAnswers`).
     fileprivate var answersHeldUntil: TestClock<Duration>.Instant?
+    /// LAN datagrams of this store carried so far (`wiring.lan`).
+    fileprivate var lanCarried = 0
+    /// While set, no LAN datagram leaves this store or reaches it (`AppWorld.leaveLAN`). Its hub
+    /// socket and its AutoInterface are untouched, and the app is told nothing.
+    fileprivate var offLAN = false
+    /// LAN datagrams delivered to this store, by the name of the store that sent them (its own echo
+    /// not counted).
+    fileprivate var lanHeardFrom: [String: Int] = [:]
+    /// The hub was not online when this phone launched, so its dials are refused until the hub
+    /// starts (`AppWorld.connect`).
+    fileprivate var refusedForAbsentHub = false
 
     fileprivate init(name: String, isHub: Bool, wiring: Wiring) {
         self.name = name
@@ -290,8 +386,11 @@ private struct Wiring: Sendable {
     let epoch: TestClock<Duration>.Instant
     /// Draws made so far by every store of the world, for `randomBytes`.
     let draws: LockIsolated<UInt64>
+    /// The phone's AutoInterface driver, nil for a store not on the LAN.
+    var lan: LANWiring? = nil
 
     func apply(_ values: inout DependencyValues) {
+        if let lan { values.autoInterfaceDriver = lan.driver }
         let sockets = sockets
         values.tcpConnectionPool = TCPConnectionPool(connection: { key in
             guard let socket = sockets[key] else {
@@ -398,9 +497,18 @@ final class AppWorld {
 
     // MARK: Building
 
-    private func makePort(_ name: String, sockets: [WorldSocket], isHub: Bool = false) -> WorldPort {
+    /// Link-local addresses issued to phones on the LAN so far.
+    private var addressesIssued = 0
+
+    private func newLinkLocal() -> String {
+        addressesIssued += 1
+        return "fe80::\(addressesIssued)"
+    }
+
+    private func makePort(_ name: String, sockets: [WorldSocket], isHub: Bool = false,
+                          lan: LANWiring? = nil) -> WorldPort {
         let wiring = Wiring(sockets: Dictionary(uniqueKeysWithValues: sockets.map { ($0.key, $0) }),
-                            clock: clock, epoch: epoch, draws: draws)
+                            clock: clock, epoch: epoch, draws: draws, lan: lan)
         let port = WorldPort(name: name, isHub: isHub, wiring: wiring)
         ports.append(port)
         return port
@@ -420,17 +528,20 @@ final class AppWorld {
     /// periodic sync" at the top of this file). `unreachableNode`: the person also added a second
     /// node, `Phone.unreachableEntry`, that never answers: every dial of it fails at once.
     /// `networkReported`: the app's path monitor has reported Wi-Fi; false, it has reported nothing
-    /// yet (`Phone.networkPath`).
+    /// yet (`Phone.networkPath`). `onLAN`: the app has AutoInterface available and on, and the phone
+    /// is on the world's one LAN segment (see "The LAN" at the top of this file); false (the
+    /// default), the app has no AutoInterface at all.
     func phone(_ name: String, usesPropagationNode: Bool = true, ratchets: Bool = true,
                platform: Phone.Platform = .iOS, pushRegistered: Bool = true, periodicSync: Bool = true,
-               unreachableNode: Bool = false, networkReported: Bool = true) -> Phone {
+               unreachableNode: Bool = false, networkReported: Bool = true, onLAN: Bool = false) -> Phone {
         precondition(hubs.isEmpty, "make every phone before the hub: the hub gets a connection per client")
-        let port = makePort(name, sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost, clock: clock)])
+        let lan: LANWiring? = onLAN ? LANWiring(linkLocal: newLinkLocal()) : nil
+        let port = makePort(name, sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost, clock: clock)],
+                            lan: lan)
         let phone = Phone(name: name, port: port, wiring: port.wiring,
                           propagationHex: usesPropagationNode ? propagationNodeAddress.hexString : nil,
                           ratchets: ratchets, periodicSync: periodicSync, unreachableNode: unreachableNode,
-                          world: self)
-        phone.platform = platform
+                          platform: platform, onLAN: onLAN, world: self)
         phone.pushRegistered = pushRegistered
         if networkReported { phone.networkPath.update(.wifi) }
         phones.append(phone)
@@ -566,8 +677,21 @@ final class AppWorld {
 
     /// The owner of `port` is up and dials: its connection reports `.connected` (buffered until the
     /// store opens it).
+    /// A phone on the LAN may come up with no hub online: its uplink is then refused (each dial
+    /// fails at once, the app redials 5 s later) until the hub's process starts, which lifts the
+    /// refusal for every such phone.
     fileprivate func connect(_ port: WorldPort) {
         port.online = true
+        if port.isHub {
+            for client in ports where client.refusedForAbsentHub {
+                client.refusedForAbsentHub = false
+                client.uplink?.refusedUntil.setValue(nil)
+            }
+        } else if port.wiring.lan != nil, !hubIsOnline {
+            port.refusedForAbsentHub = true
+            port.uplink?.refusedUntil.setValue(clock.now.advanced(by: .seconds(365 * 24 * 3600)))
+            return
+        }
         for socket in port.wiring.sockets.values {
             socket.connectedAt.setValue(clock.now)
             socket.input.yield(.connected)
@@ -675,8 +799,72 @@ final class AppWorld {
                     await Task.megaYield()
                 }
             }
+            if await carryLAN(from: sender) { moved = true }
         }
         return moved
+    }
+
+    /// Carry what `sender`'s AutoInterface driver wrote since the last pass (see "The LAN" at the top
+    /// of this file). Returns whether anything moved.
+    private func carryLAN(from sender: WorldPort) async -> Bool {
+        guard let lan = sender.wiring.lan else { return false }
+        var moved = false
+        let datagrams = lan.out.value
+        while sender.lanCarried < datagrams.count {
+            let datagram = datagrams[sender.lanCarried]
+            sender.lanCarried += 1
+            moved = true
+            guard sender.online else { continue }
+            let source = lan.linkLocal
+            // The sender's own multicast comes back to it (the echo), on the LAN or not: the
+            // kernel loops it back.
+            if case let .multicast(token) = datagram {
+                lan.deliver(.datagram(nic: lan.nic.name, plane: .multicastDiscovery, source: source,
+                                      sourceScope: lan.nic.index, payload: token))
+            }
+            guard !sender.offLAN else { continue }
+            for receiver in ports where receiver !== sender && receiver.online && !receiver.offLAN {
+                guard let theirs = receiver.wiring.lan, theirs.live.value else { continue }
+                let nic = theirs.nic
+                let event: AutoSocketEvent
+                switch datagram {
+                case let .multicast(token):
+                    event = .datagram(nic: nic.name, plane: .multicastDiscovery, source: source,
+                                      sourceScope: nic.index, payload: token)
+                case let .unicast(addr, port, payload):
+                    guard addr == theirs.linkLocal else { continue }
+                    event = .datagram(nic: nic.name,
+                                      plane: port == AutoInterfaceWire.defaultDataPort ? .data : .unicastDiscovery,
+                                      source: source, sourceScope: nic.index, payload: payload)
+                }
+                receiver.lanHeardFrom[sender.name, default: 0] += 1
+                theirs.deliver(event)
+            }
+            await Task.megaYield()
+        }
+        return moved
+    }
+
+    // MARK: The LAN
+
+    /// From now on no multicast or unicast LAN datagram leaves `phone` or reaches it. Its hub socket
+    /// is untouched. Its AutoInterface stays up and the app is told nothing: no interface goes down
+    /// at it. It learns each LAN peer is gone only when the peer's discovery packets stop, after the
+    /// peering timeout (22-26 s), and every other phone learns the same of it.
+    func leaveLAN(_ phone: Phone) {
+        precondition(phone.port.wiring.lan != nil, "\(phone.name) was not made onLAN")
+        phone.port.offLAN = true
+    }
+
+    /// `phone` is on the LAN again. Datagrams written while it was away were lost, not queued.
+    func rejoinLAN(_ phone: Phone) {
+        precondition(phone.port.wiring.lan != nil, "\(phone.name) was not made onLAN")
+        phone.port.offLAN = false
+    }
+
+    /// LAN datagrams (discovery and data) that reached `phone`'s app from `sender`'s, ever.
+    func lanDatagramsReceived(by phone: Phone, from sender: Phone) -> Int {
+        phone.port.lanHeardFrom[sender.name, default: 0]
     }
 
     // MARK: The push hub's binding and the observer
@@ -1636,11 +1824,15 @@ final class Phone {
     let periodicSync: Bool
     /// The node list also holds `unreachableEntry`.
     let unreachableNode: Bool
+    /// The app has AutoInterface and the phone is on the world's LAN (`AppWorld.phone(onLAN:)`).
+    let onLAN: Bool
 
     fileprivate init(name: String, port: WorldPort, wiring: Wiring, propagationHex: String?, ratchets: Bool,
-                     periodicSync: Bool, unreachableNode: Bool, world: AppWorld) {
+                     periodicSync: Bool, unreachableNode: Bool, platform: Platform, onLAN: Bool, world: AppWorld) {
         self.periodicSync = periodicSync
         self.unreachableNode = unreachableNode
+        self.platform = platform
+        self.onLAN = onLAN
         self.name = name
         self.identity = Identity()
         self.database = try! AppDatabase.makeInMemory()
@@ -1685,12 +1877,15 @@ final class Phone {
         let processMemory = InMemoryStorage()
         let periodicSync = periodicSync
         let unreachableNode = unreachableNode
+        let onLAN = onLAN
+        let platform = platform
         // A new destination store per process, on the world's clock: what one process has buffered
         // and not flushed is gone when it quits, as in the app.
         let destinations = DestinationStore.database(database, clock: world.clock)
         let store = TestStore(initialState: Phone.initialState(identity: identity, pushStorage: pushStorage,
                                                                periodicSync: periodicSync,
-                                                               unreachableNode: unreachableNode)) {
+                                                               unreachableNode: unreachableNode,
+                                                               onLAN: onLAN, platform: platform)) {
             AppFeature()
         } withDependencies: {
             wiring.apply(&$0)
@@ -1740,11 +1935,15 @@ final class Phone {
     /// What the app builds at launch, plus what the person set up before: the hub as their one node.
     /// Called inside the store's dependency scope (the `initialState` autoclosure).
     private static func initialState(identity: Identity, pushStorage: PushStorage, periodicSync: Bool,
-                                     unreachableNode: Bool) -> AppFeature.State {
+                                     unreachableNode: Bool, onLAN: Bool, platform: Platform) -> AppFeature.State {
         var state = AppFeature.State(identity: identity, pushStorage: pushStorage,
                                      bundleID: "co.example.app", pushEnvironment: .sandbox)
-        // The Mac app would also run an AutoInterface; the phone in these scenarios has none.
-        state.autoInterfaceAvailable = false
+        // Off the LAN the phone has no AutoInterface at all. On it, AutoInterface is available (the
+        // setting, `autoInterfaceEnabled`, is on by default) and, as `AutoInterfaceAvailability`
+        // decides on the device, stops in the background on iOS and keeps running on the Mac. The
+        // tests run on the Mac, so the iOS value is set here.
+        state.autoInterfaceAvailable = onLAN
+        if onLAN { state.autoInterfaceStopsInBackground = platform == .iOS }
         state.periodicSyncEnabled = periodicSync
         if state.nodes.isEmpty {
             state.$nodes.withLock { $0 = unreachableNode ? [Phone.hubEntry, Phone.unreachableEntry] : [Phone.hubEntry] }
@@ -1801,7 +2000,9 @@ final class Phone {
     /// waited for. The launch's work (its database reads, then the dial) is still in flight, as it
     /// is when iOS makes the scene active a moment later (`.foregrounded`).
     func open() async {
-        #expect(world.hubIsOnline, "\(name) launched before the hub was online")
+        // Only a phone on the LAN has anything to reach without the hub; its dials are refused
+        // until the hub starts (`AppWorld.connect`).
+        #expect(world.hubIsOnline || onLAN, "\(name) launched before the hub was online")
         world.connect(port)
         await store.send(.onLaunch)
     }
@@ -1886,6 +2087,29 @@ final class Phone {
 
     /// The app has the hub's interface up (`interfaceConnected` seen, no disconnect since).
     var hubInterfaceUp: Bool { store.state.connectedInterfaces.contains(Phone.hubEntry.interfaceID) }
+
+    /// LAN peers the app's AutoInterface has registered now (`autoInterfacePeerCount`): each is an
+    /// `auto:` interface. 0 for a phone not on the LAN.
+    var lanPeerCount: Int { store.state.autoInterfacePeerCount }
+
+    /// The app's route to `other` goes over the LAN now: its learned path (in state, or for a
+    /// stranger in normal mode, in the stored path rows) is on an `auto:` interface that is
+    /// connected. A route held on an `auto:` interface that has since gone (stranded) is false.
+    func routeIsOnLAN(to other: Phone) async -> Bool {
+        let interfaceID: String
+        if let route = store.state.node.client.endpoint.learned[other.address] {
+            interfaceID = route.interfaceID.rawValue
+        } else {
+            let hex = other.address.hexString
+            let row = try? await database.read { db in
+                try LearnedDestinationRow.where { $0.destinationHashHex.eq(hex) }.fetchOne(db)
+            }
+            guard let row else { return false }
+            interfaceID = row.interfaceId
+        }
+        return interfaceID.hasPrefix("auto:")
+            && store.state.connectedInterfaces.contains(InterfaceID(interfaceID))
+    }
 
     /// The person registers for push: APNs hands the app a device token, the app asks the hub to
     /// register it, and the hub answers. The `/register` link itself is not run (the world's hub has
