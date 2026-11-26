@@ -3,7 +3,7 @@ import Foundation
 import ComposableArchitecture
 import GRDB
 import SQLiteData
-import ReTiCaMsgrCore
+import ReTiCAMsgrCore
 
 /// DEBUG-only demo content for App Store screenshots. Launch with `RETICAMSGR_DEMO=1` (which implies
 /// the test-host environment: in-memory keychain and database) and the store starts with a handful
