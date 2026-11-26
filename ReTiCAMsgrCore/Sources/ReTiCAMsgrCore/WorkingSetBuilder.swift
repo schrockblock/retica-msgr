@@ -1,4 +1,3 @@
-import ComposableArchitecture
 import Foundation
 import GRDB
 import ReTiCA
@@ -44,27 +43,5 @@ enum WorkingSetBuilder {
     static func isAddress(_ hex: String) -> Bool {
         guard hex.count == 32, let data = Data(hexString: hex) else { return false }
         return data.count == 16
-    }
-}
-
-/// Runs `base`, then sends `.watchPeers` for any service address the action added. A `.node` action
-/// is passed straight through: settings never change on node traffic, which is most of the actions
-/// (every announce, packet and tick), so the addresses are not read twice for each of those.
-struct NewServiceAddressWatch<Base: Reducer>: Reducer
-where Base.State == AppFeature.State, Base.Action == AppFeature.Action {
-    let base: Base
-
-    func reduce(into state: inout AppFeature.State, action: AppFeature.Action) -> Effect<AppFeature.Action> {
-        if case .node = action { return base.reduce(into: &state, action: action) }
-        let before = WorkingSetBuilder.serviceAddresses(state)
-        let effect = base.reduce(into: &state, action: action)
-        let added = WorkingSetBuilder.serviceAddresses(state).subtracting(before).subtracting(state.peersOfInterest)
-        return added.isEmpty ? effect : .merge(effect, .send(.watchPeers(added)))
-    }
-}
-
-extension Reducer where State == AppFeature.State, Action == AppFeature.Action {
-    func watchingNewServiceAddresses() -> NewServiceAddressWatch<Self> {
-        NewServiceAddressWatch(base: self)
     }
 }
