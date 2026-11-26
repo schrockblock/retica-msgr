@@ -518,6 +518,32 @@ private func wsSeedPropagationPeer(_ db: any DatabaseWriter) async throws {
     #expect(!store.state.peerReadFailed)
 }
 
+/// Relay on at launch and turned off while the launch's reads still run: the launch's
+/// `.setTableMode(.full)`, built before the switch-off and sent after the node starts, still loads
+/// the full tables. When they are in, with no mode on, the app goes back to normal mode.
+@MainActor @Test func wsLaunchTurningRelayOffDuringTheLaunchLoadEndsInNormalMode() async throws {
+    let db = try AppDatabase.makeInMemory()
+    try await seedDestinations(db, contacts: [Identity(), Identity(), Identity()], strangers: 500)
+    let load = WSGate()
+    let store = makeWSStore(db, destinations: wsGated(DestinationStore.database(db, clock: TestClock()),
+                                                      load: load)) {
+        $0.$relayEnabled.withLock { $0 = true }
+    }
+    await store.send(.onLaunch)
+    #expect(store.state.awaitingFullTables)
+    // The launch's keyed load is held, so its start and full-table request are not out yet.
+    await store.receive({ if case .peersOfInterestLoaded = $0 { return true }; return false }, timeout: .seconds(10))
+    await store.send(.setRelayMode(false))
+    #expect(!store.state.awaitingFullTables)
+    await load.open()
+    await wsReceiveStart(store)
+    await wsReceiveFullTables(store)
+    await wsSettle(store)
+    #expect(store.state.node.client.endpoint.transport.tableMode == .workingSet)
+    #expect(store.state.node.client.endpoint.transport.learned.count == 3)
+    #expect(store.state.node.client.endpoint.transport.transportIdentity == nil)
+}
+
 @MainActor @Test func wsLaunchTurningTheLastModeOffDropsTheStrangers() async throws {
     let db = try AppDatabase.makeInMemory()
     try await seedDestinations(db, contacts: [Identity(), Identity(), Identity()], strangers: 500)

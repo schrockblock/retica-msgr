@@ -125,6 +125,27 @@ private func readStored(_ database: any DatabaseWriter, rowLimit: Int = 50) asyn
     #expect(Set(seen.keys) == Set((1...1_201).map { hex($0) }))
 }
 
+/// The Share and Copy buttons send `.diagnosticsExportRequested` to the app's store, which builds the
+/// text from its own database: here a plain `Store` (as the app builds one) whose database holds a
+/// row of each table, every one of which reaches the text.
+@MainActor @Test func diagnosticsStoredTheExportReadsTheAppDatabase() async throws {
+    let database = try AppDatabase.makeInMemory()
+    try await insert(learned: [learnedRow(1)], known: [knownRow(2)], peers: [peerRow(3)], into: database)
+    let store = Store(initialState: AppFeature.State(identity: Identity())) {
+        AppFeature()
+    } withDependencies: {
+        $0.defaultDatabase = database
+        $0.date = .constant(storedNow)
+    }
+    let text = await withCheckedContinuation { continuation in
+        store.send(.diagnosticsExportRequested(DiagnosticsExportReply { continuation.resume(returning: $0) }))
+    }
+    #expect(!text.contains("could not be read"))
+    #expect(text.contains("STORED PATHS\n  \(hex(1))"))
+    #expect(text.contains("STORED KNOWN DESTINATIONS\n  \(hex(2))"))
+    #expect(text.contains("STORED PEERS\n  \(hex(3)) Peer3"))
+}
+
 // MARK: - The refresh
 
 @MainActor

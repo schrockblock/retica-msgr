@@ -6,7 +6,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import ComposableArchitecture
-import SQLiteData
 import ReTiCAMsgrCore
 
 /// Read-only triage. All derivation lives in `DiagnosticsSnapshot`; this file renders and
@@ -114,24 +113,22 @@ struct DiagnosticsView: View {
 
 /// The full diagnostics text — every path and peer — built when it is asked for: by the Copy
 /// button's action, or by the share sheet once a destination is chosen. Never from `body`.
+///
+/// The store builds it (`.diagnosticsExportRequested`), so the stored rows come from the store's
+/// database. Resolved here, `\.defaultDatabase` would be sqlite-data's blank default: the store's
+/// dependencies do not reach a view.
 private nonisolated struct DiagnosticsExport: Transferable {
     let store: StoreOf<AppFeature>
-    let database: any DatabaseWriter
 
-    init(store: StoreOf<AppFeature>) {
-        self.store = store
-        @Dependency(\.defaultDatabase) var database
-        self.database = database
-    }
-
-    /// The snapshot of the state (taken on the main actor), then every stored row (paged off it).
+    /// The snapshot of the state, then every stored row (paged off the main actor).
     func text() async -> String {
-        let head = await MainActor.run {
-            DiagnosticsSnapshot(from: store.state, at: Date()).text
+        await withCheckedContinuation { continuation in
+            Task { @MainActor in
+                store.send(.diagnosticsExportRequested(DiagnosticsExportReply { text in
+                    continuation.resume(returning: text)
+                }))
+            }
         }
-        let stored = (try? await DiagnosticsStored.exportText(database))
-            ?? "\nSTORED ROWS\n  (the database could not be read)\n"
-        return head + stored
     }
 
     static var transferRepresentation: some TransferRepresentation {

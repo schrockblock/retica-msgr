@@ -1,7 +1,23 @@
 import Foundation
 import SQLiteData
+import GRDB
 import ReTiCA
 import ReTiCATransport
+
+/// Where `AppFeature.Action.diagnosticsExportRequested` hands the full diagnostics text: the task
+/// of the share sheet or the Copy button, waiting for it. Called exactly once. Equal by `id` (an
+/// action is `Equatable`; a closure is not).
+public struct DiagnosticsExportReply: Equatable, Sendable {
+    public let id: UUID
+    let deliver: @Sendable (String) -> Void
+
+    public init(id: UUID = UUID(), _ deliver: @escaping @Sendable (String) -> Void) {
+        self.id = id
+        self.deliver = deliver
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+}
 
 /// What the Diagnostics screen reads from the database (stage 3 of human-scale state). In normal
 /// mode `AppFeature.State` holds only the working set, so the Paths and Peers layers show the
@@ -45,10 +61,11 @@ public struct DiagnosticsStored: Equatable, Sendable {
             WHERE destinationHashHex NOT IN (SELECT destinationHashHex FROM learnedDestinationRows)
             """) ?? 0
         var byInterface: [String: Int] = [:]
-        for name in try String.fetchAll(db, sql: "SELECT DISTINCT interfaceId FROM learnedDestinationRows") {
-            byInterface[name] = try Int.fetchOne(
-                db, sql: "SELECT COUNT(*) FROM learnedDestinationRows WHERE interfaceId = ?",
-                arguments: [name]) ?? 0
+        for row in try Row.fetchAll(db, sql: """
+            SELECT interfaceId, COUNT(*) AS count FROM learnedDestinationRows GROUP BY interfaceId
+            """) {
+            let name: String = row["interfaceId"]
+            byInterface[name] = row["count"]
         }
         stored.pathsByInterface = byInterface
 

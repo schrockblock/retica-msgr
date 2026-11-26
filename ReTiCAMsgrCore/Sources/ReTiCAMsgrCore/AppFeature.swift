@@ -1058,6 +1058,11 @@ public struct AppFeature {
         case diagnosticsClosed
         /// What a read of the database found. Internal; ignored while the screen is closed.
         case diagnosticsStoredLoaded(DiagnosticsStored)
+        /// Share or Copy on the Diagnostics screen: the full text (the state's snapshot, then every
+        /// stored row, paged off the main thread) goes to `reply`. Built here, from the store's own
+        /// database: a view resolving `\.defaultDatabase` itself, outside the store's dependencies,
+        /// gets sqlite-data's blank default and every export said the database could not be read.
+        case diagnosticsExportRequested(DiagnosticsExportReply)
         /// Tap on a detected-announce row: request that peer's public key over an authenticated link.
         case announceRowTapped(destinationHashHex: String)
         case sendTapped
@@ -1523,10 +1528,19 @@ public struct AppFeature {
                         let hashes = WorkingSetBuilder.hashes(peers).sorted { $0.lexicographicallyPrecedes($1) }
                         guard !hashes.isEmpty else { return }
                         let records = await destinationStore.load(hashes)
+                        if records.isEmpty {
+                            // The store answers a failed read with no rows, which then reads as
+                            // "none stored": every peer of interest starts without its ratchet,
+                            // path and stamp cost until it announces again.
+                            AppFeature.inbound.error("the destination store answered no rows for \(hashes.count, privacy: .public) peers of interest (a failed read, or none stored): the working set starts without their rows")
+                        }
                         var byHash: [Data: DestinationStore.Record] = [:]
                         for record in records { byHash[record.hash] = record }
-                        for start in stride(from: 0, to: hashes.count, by: AppFeature.launchLoadChunk) {
-                            let chunk = Array(hashes[start..<min(start + AppFeature.launchLoadChunk, hashes.count)])
+                        // The library's own chunk, so no launch reduce restores more rows than a
+                        // library load does.
+                        let chunkSize = Transport.fullTableChunk
+                        for start in stride(from: 0, to: hashes.count, by: chunkSize) {
+                            let chunk = Array(hashes[start..<min(start + chunkSize, hashes.count)])
                             await send(.node(.client(.endpoint(.transport(.destinationsLoaded(
                                 requested: Set(chunk), records: chunk.compactMap { byHash[$0] }))))))
                         }
@@ -3378,7 +3392,12 @@ public struct AppFeature {
                 // propagation store first, once a run (`.rehydratePropagationStore` starts it, if an
                 // interface is up; otherwise `interfaceConnected` does). Relay is enabled as
                 // `interfaceConnected` would, if an interface is up; otherwise that does it.
-                guard state.awaitingFullTables else { return .none }
+                //
+                // Not waited for: the last mode went off while the load was asked for or running (the
+                // launch's `.setTableMode(.full)` goes out after its reads, so a switch-off before
+                // then is followed by it). The tables are full with no mode on: back to normal mode.
+                // A no-op while a mode is on.
+                guard state.awaitingFullTables else { return leaveFullTablesIfUnused(&state) }
                 state.awaitingFullTables = false
                 var effects: [Effect<Action>] = []
                 if state.nodeModeEnabled {
@@ -3568,6 +3587,15 @@ public struct AppFeature {
                 state.diagnosticsStored = nil
                 return .cancel(id: CancelID.diagnosticsRefresh)
 
+            case let .diagnosticsExportRequested(reply):
+                // The snapshot of the state now; the stored rows are paged in the effect.
+                let head = DiagnosticsSnapshot(from: state, at: date.now).text
+                return .run { [database] _ in
+                    let stored = (try? await DiagnosticsStored.exportText(database))
+                        ?? "\nSTORED ROWS\n  (the database could not be read)\n"
+                    reply.deliver(head + stored)
+                }
+
             case .reannounceDue:
                 return .send(.node(.client(.announceDelivery)))
 
@@ -3603,7 +3631,8 @@ public struct AppFeature {
                     state.keyLookupsAwaitingLoad = awaiting
                     return watch
                 }
-                state.publicKeyRequests[hex] = Self.publicKeyAnswer(state, hash)
+                // Keyed as the waited answer is (`hash.hexString`), whatever case the row's hex had.
+                state.publicKeyRequests[hash.hexString] = Self.publicKeyAnswer(state, hash)
                 return watch
 
             case let .node(.client(.delegate(.propagationAccepted(hash)))):
@@ -5233,11 +5262,6 @@ extension AppFeature {
         }
         state.reachablePeers = reachable
     }
-
-    /// Hashes per `.destinationsLoaded` in the launch's keyed load: the library's own chunk
-    /// (`Transport.fullTableChunk`, which is not public), so no launch reduce restores more rows
-    /// than a library load does.
-    static let launchLoadChunk = 64
 
     /// Relay or node mode turned on. In normal mode the full tables are asked for
     /// (`.setTableMode(.full)`); when their load is already running or asked for, it is waited for.
