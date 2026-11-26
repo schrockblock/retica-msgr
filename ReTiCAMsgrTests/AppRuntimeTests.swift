@@ -5,6 +5,7 @@ import GRDB
 import SQLiteData
 import StructuredQueriesCore
 import ReTiCA
+import ReTiCAInterfaces
 import ReTiCAKeychain
 import ReTiCAMsgrCore
 @testable import ReTiCAMsgr
@@ -223,10 +224,24 @@ private func makeSeed() -> (Identity, Data) {
 /// The running app saves destinations to its own database (stage 2 of human-scale state): the
 /// store it builds has the GRDB destination store installed, not the library's in-memory default,
 /// under which everything would seem to work and nothing would be saved.
+///
+/// The scan is saved once the launch's keyed load has named the peer (stage 3), and `.onLaunch`
+/// sends `.endpoint(.start)` right after that load, so this test outlives the start: the runtime is
+/// built with inert network drivers (the store keeps the dependencies around its creation), else
+/// the start reaches swift-dependencies' unimplemented AutoInterface and TCP test values.
 @MainActor
 @Test func appRuntimeSavesDestinationsToItsDatabase() async throws {
     let f = try Fixture()
-    f.runtime.build()
+    withDependencies {
+        $0.autoInterfaceDriver = AutoInterfaceDriver(
+            interfaces: { [] }, run: { _ in AsyncStream { $0.finish() } }, rebind: { _ in }, unbind: { _ in },
+            sendMulticast: { _, _, _ in .failed(errno: 0) }, sendUnicast: { _, _, _, _ in .failed(errno: 0) },
+            stop: { })
+        $0.tcpConnection = TCPConnection(open: { _, _ in AsyncStream { _ in } }, send: { _ in }, close: { })
+        $0.tcpListener = TCPListener(listen: { _ in AsyncStream { _ in } }, send: { _, _ in }, close: { _ in }, stop: { })
+    } operation: {
+        f.runtime.build()
+    }
     let alice = Identity()
     let aliceAddress = toHex(LXMessage.deliveryHash(identityHash: alice.hash))
     f.runtime.store?.send(.scannedContactKey(ScannedContact(addressHex: aliceAddress, publicKey: alice.publicKey)))
