@@ -152,7 +152,17 @@ import ReTiCAMsgrPushService
 // What the LAN model does not do: there is ONE LAN segment and every phone on it hears every
 // other (no partial reachability); a phone has one NIC (`en0`) whose address never changes (no
 // Wi-Fi to cellular change, no address change, no NIC loss); no datagram is lost, delayed or
-// reordered except by `leaveLAN`; the Local Network permission is always granted. The hub has no
+// reordered except by `leaveLAN`; the Local Network permission is always granted.
+// So `leaveLAN` models a phone whose LAN DISCOVERY stops while its hub connection stays up: an
+// access point that stops forwarding multicast while TCP keeps working, a Mac that reaches the hub
+// over Ethernet while its Wi-Fi drops, or the same on a phone that is unregistered or behind a hub
+// that binds quiet announces. It does NOT model a phone that walks off the Wi-Fi: its hub socket
+// rides the Wi-Fi it is leaving and fails within about 29 s (5 s idle, 12 x 2 s keepalive probes,
+// a 24 s user timeout; ReTiCA ReTiCAInterfaces/TCPConnection.swift:93-107), the app redials off
+// the Wi-Fi (:80), and a phone registered with a hub that binds on full announces only announces
+// in full on that reconnect (ruling R9, AnnounceGovernorSettings.swift:86-99), which the hub passes
+// on and which re-homes the sender's route onto the hub. That walk-off, and its likely rescue after
+// up to about 29 s of dead socket plus a dial, are unmodelled (final review F4). The hub has no
 // LAN, and the unchanged limit above still holds: the world's hub has no standby interfaces and
 // re-pins no path every 10 s as rns-push does, so a phone that leaves the LAN is found through the
 // hub only by what the phones' own announces and path requests teach it.
@@ -2103,10 +2113,17 @@ final class Phone {
 
     /// The interface id of the app's learned route to `other`: in state, or for a stranger in
     /// normal mode, in the stored path rows. Nil with no route.
+    ///
+    /// State is authoritative wherever Transport holds the destination's rows (full-table mode once
+    /// loaded, or a loaded working-set member; `rowsLoaded(for:)`): there, no route in state is no
+    /// route, even if a stored row is left behind. So a fix that drops a route from Transport but
+    /// leaves its `LearnedDestinationRow` is not misreported as still holding it (final review F1).
     private func routeInterfaceID(to other: Phone) async -> String? {
-        if let route = store.state.node.client.endpoint.learned[other.address] {
+        let transport = store.state.node.client.endpoint.transport
+        if let route = transport.learned[other.address] {
             return route.interfaceID.rawValue
         }
+        if transport.rowsLoaded(for: other.address) { return nil }
         let hex = other.address.hexString
         let row = try? await database.read { db in
             try LearnedDestinationRow.where { $0.destinationHashHex.eq(hex) }.fetchOne(db)
