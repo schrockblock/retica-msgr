@@ -81,10 +81,11 @@ struct PropagationPeeringTests {
         await store.send(.onLaunch)
         #expect(store.state.awaitingPeeringRehydrate)
         // `receive` consumes in order, so each of these only matches AFTER the one before it.
-        await store.receive { action in
+        // After the full tables (node mode).
+        await store.receive({ action in
             if case let .node(.rehydrate(entries, got)) = action { return entries == [entry] && got == peers }
             return false
-        }
+        }, timeout: .seconds(10))
         await store.receive { if case .node(.setAutopeer(true)) = $0 { return true }; return false }
         await store.receive { if case .node(.setStaticPeers(let s)) = $0 { return s.isEmpty }; return false }
         await store.receive { if case .node(.delegate(.peersChanged)) = $0 { return true }; return false }
@@ -156,9 +157,11 @@ struct PropagationPeeringTests {
             // The launch read touches this table too: dropping it makes that read throw.
             try db.execute(sql: "DROP TABLE propagationEntryRows")
         }
-        let store = makeStore(db)
+        // Stage 3: the store is read only for node mode, after the full tables.
+        let store = makeStore(db) { $0.$nodeModeEnabled.withLock { $0 = true } }
         await store.send(.onLaunch)
-        await store.receive { if case .propagationReadFailed = $0 { return true }; return false }
+        await store.receive({ if case .propagationReadFailed = $0 { return true }; return false },
+                            timeout: .seconds(10))
         await store.receive { if case let .rehydratePropagationStore(_, got) = $0 { return got.isEmpty }; return false }
         #expect(store.state.peerReadFailed)
 
@@ -179,12 +182,13 @@ struct PropagationPeeringTests {
             rows[2].position = 2
             for row in rows { try PNPeerRow.insert { row }.execute(db) }
         }
-        let store = makeStore(db) { $0.$nodeModeEnabled.withLock { $0 = false } }
+        // Stage 3: the store is read only for node mode, after the full tables.
+        let store = makeStore(db) { $0.$nodeModeEnabled.withLock { $0 = true } }
         await store.send(.onLaunch)
-        await store.receive { action in
+        await store.receive({ action in
             if case let .node(.rehydrate(_, got)) = action { return got == good }
             return false
-        }
+        }, timeout: .seconds(10))
         #expect(!store.state.awaitingPeeringRehydrate)
     }
 

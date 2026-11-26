@@ -452,8 +452,21 @@ public struct AppFeature {
         @Shared(.appStorage("propagationStaticPeers")) public var staticPeerHexes: [String] = []
         /// How many propagation nodes we are peered with: the size of the latest `peersChanged`.
         public var pnPeerCount: Int = 0
-        /// True from `onLaunch` until the launch rehydrate is sent: node mode is not started before it.
+        /// True while a read of the propagation store is out (`readPropagationStoreEffect`), and from
+        /// `onLaunch` with node mode on until that read lands: node mode is not started before it.
         var awaitingPeeringRehydrate = false
+        /// True from asking the transport for full tables (`.setTableMode(.full)`, for relay or node
+        /// mode) until it reports `.fullTableLoaded`: neither mode is enabled before then, since a
+        /// relay or a propagation node answers for destinations a working set does not hold.
+        /// Session-only.
+        var awaitingFullTables = false
+        /// Whether this run has read the propagation store. It is read once, the first time node mode
+        /// starts (at launch with node mode on, or when it is turned on). Session-only.
+        var propagationStoreRead = false
+        /// Node mode was turned on (`.setNodeMode(true)`) and waits for the propagation store's read:
+        /// the read starts it whether or not an interface is up, as turning it on always has. At
+        /// launch it starts only on an interface (`interfaceConnected` otherwise). Session-only.
+        var nodeModeStartsAfterRead = false
         /// The launch read failed, so what is stored is unknown: for the rest of the session
         /// `peersChanged` upserts and never deletes stored peer rows.
         var peerReadFailed = false
@@ -1064,10 +1077,11 @@ public struct AppFeature {
         /// The send could not write the attachment's bytes, so nothing was sent: show `storeFailed`
         /// in the attachment bar and give the caption back. Internal.
         case attachmentSendFailed(draft: String)
-        /// Launch rehydration of the propagation node: the stored entries and the persisted peers,
-        /// handed to the library in one `.node(.rehydrate)` (entries first, peers pruned to them).
+        /// The propagation store read (once, when node mode first starts): the stored entries and the
+        /// persisted peers, handed to the library in one `.node(.rehydrate)` (entries first, peers
+        /// pruned to them).
         case rehydratePropagationStore(entries: [Data], peers: [PNPeerTable.Peer])
-        /// The launch read of stored entries and peers failed: peer writes become upsert-only.
+        /// The read of stored entries and peers failed: peer writes become upsert-only.
         case propagationReadFailed
         case setAutopeer(Bool)
         case addStaticPeer(String)
@@ -1075,21 +1089,10 @@ public struct AppFeature {
         /// Restore the router's dedup sets (seen-message hashes + downloaded transient IDs) from the
         /// previous session. Sent on launch after reading the three durability tables.
         case rehydrateDedup(seenHashes: [Data], downloadedTransientIds: [Data])
-        /// Restore the learned-peer table (stamp costs, display names) from the previous session.
-        /// Sent on launch alongside `.rehydrateDedup`.
-        case rehydrateLearnedPeers([Data: LXMFNode.LearnedPeer])
-        /// Restore `Transport.State.learned` from the previous session so that after a cold start
-        /// the node can route to known destinations without waiting for re-announces.
-        ///
-        /// Sent on launch after the store's expiry and a read of the `learnedDestinationRows` table. Forwarded to
-        /// Transport via `.node(.client(.endpoint(.transport(.rehydrateLearnedDestinations))))`.
-        case rehydrateLearnedDestinations([Data: LearnedDestination])
-        /// Internal: the launch pass found stored unverified rows from these senders (hex). Each
-        /// whose identity the transport now recalls is re-checked (spec 2026-10-28).
-        case _recheckUnverified([String])
         /// Launch only: the peers of interest read at launch (stored peers and service addresses).
-        /// Only records them: the launch effect that sends this adds them to the working set itself,
-        /// since an awaited send returns before the effects this action returned have run.
+        /// Only records them: the launch effect that sends this loads their rows into the working set
+        /// itself (`.destinationsLoaded`), since an awaited send returns before the effects this
+        /// action returned have run.
         case peersOfInterestLoaded(Set<String>)
         /// These peers matter now: the new ones join `peersOfInterest` and the transport's working
         /// set (`.addToWorkingSet`).
@@ -1361,11 +1364,15 @@ public struct AppFeature {
 
             case .onLaunch:
                 // The service node's peering config comes from the stored settings before anything
-                // can reach it, so an announce never meets a default the user turned off. Node mode
-                // is held back until the launch rehydrate has been sent (see `interfaceConnected`).
+                // can reach it, so an announce never meets a default the user turned off. The
+                // propagation store is read only for node mode, after the full tables have loaded;
+                // node mode is held back until that read lands (see `interfaceConnected`).
                 state.node.peering.config.autopeer = state.autopeerEnabled
                 state.node.peering.config.staticPeers = Self.staticPeerSet(state.staticPeerHexes)
-                state.awaitingPeeringRehydrate = true
+                state.awaitingPeeringRehydrate = state.nodeModeEnabled
+                // Relay and node mode need the full tables: they load after the working set, beside
+                // `.endpoint(.start)`, and neither mode is enabled until they have (`.fullTableLoaded`).
+                state.awaitingFullTables = state.relayEnabled || state.nodeModeEnabled
                 // First, and synchronously: lane D's slot sync later in this arm reads it.
                 state.meshCoreKeyPresence = meshCoreKeyStore.presence()
                 // Rows this run sends are stamped from here on; older `sending` rows are orphans
@@ -1406,15 +1413,22 @@ public struct AppFeature {
                     }
                 }
                 .cancellable(id: CancelID.reannounce, cancelInFlight: true)
-                // Stored destination rows past their cut-offs are deleted at launch (in the known
-                // restore below) and then every `destinationExpiryInterval` while the app runs.
+                // Stored destination rows past their cut-offs are deleted at launch (before the
+                // working set's load below) and then every `destinationExpiryInterval` while the app runs.
                 let destinationExpiry: Effect<Action> = .run { [clock, date, destinationStore] _ in
                     for await _ in clock.timer(interval: AppFeature.destinationExpiryInterval) {
                         await destinationStore.expire(AppFeature.destinationCutoffs(now: date.now))
                     }
                 }
                 .cancellable(id: CancelID.destinationExpiry, cancelInFlight: true)
+                // Relay or node mode: the full tables are paged in once the node has started (the
+                // working set's rows are in state by then), and the modes wait for them.
+                let fullTables: Effect<Action> = state.awaitingFullTables
+                    ? .send(.node(.client(.endpoint(.transport(.setTableMode(.full)))))) : .none
                 return .merge(reannounce, destinationExpiry, .concatenate(
+                    // Normal mode first (stage 3): state holds the working set's rows only, and an
+                    // announce for anyone else goes to the store.
+                    .send(.node(.client(.endpoint(.transport(.setTableMode(.workingSet)))))),
                     launchHold,
                     // The tunnel identity likewise reaches Transport before `.endpoint(.start)`: a TCP
                     // client synthesizes its tunnel on connect, and one that connected first would
@@ -1438,11 +1452,23 @@ public struct AppFeature {
                     } catch: { error, _ in
                         AppFeature.inbound.error("blocked peers failed to load, node starts with an empty ignore list: \(String(describing: error), privacy: .public)")
                     },
-                    // The peers of interest: every peer the database ties us to, in one read, and the
-                    // service addresses as they are now. Recorded first, then added to the working
-                    // set (two sends: the awaited record returns before any effect it returned would
-                    // run). A failed read leaves the service addresses alone.
-                    .run { [database, services = WorkingSetBuilder.serviceAddresses(state)] send in
+                    // The working set's rows, all in state before `.endpoint(.start)`: an orphaned
+                    // `sending` row resends at `interfaceConnected`, and a resend that beat them
+                    // would go without the peer's ratchet (a peer enforcing ratchets drops it) or
+                    // stamp cost. No network-sized table is read: only the peers of interest.
+                    //
+                    // The store's expiry first: the library sweeps its in-memory tables on these
+                    // cut-offs, nothing bounds the disk copy but this. Then the peers of interest
+                    // (every peer the database ties us to, in one read, and the service addresses as
+                    // they are now; a failed read leaves the service addresses alone) are recorded,
+                    // before their rows land, so the load's delegate admits them. Then one keyed load,
+                    // handed to the node a chunk per `.destinationsLoaded` (each requested hash joins
+                    // the working set, and the node names every one, found or not, so a scan or tap
+                    // waiting across launch is answered). Cut-offs from `\.date` in the capture list:
+                    // reading `date.now` inside the closure would capture `self`.
+                    .run { [database, destinationStore, services = WorkingSetBuilder.serviceAddresses(state),
+                            cutoffs = AppFeature.destinationCutoffs(now: date.now)] send in
+                        await destinationStore.expire(cutoffs)
                         var peers = services
                         do {
                             peers.formUnion(try await database.read { try WorkingSetBuilder.storedPeers($0) })
@@ -1450,41 +1476,22 @@ public struct AppFeature {
                             AppFeature.inbound.error("stored peers failed to load, the working set starts with the service addresses: \(String(describing: error), privacy: .public)")
                         }
                         await send(.peersOfInterestLoaded(peers))
-                        let hashes = WorkingSetBuilder.hashes(peers)
+                        let hashes = WorkingSetBuilder.hashes(peers).sorted { $0.lexicographicallyPrecedes($1) }
                         guard !hashes.isEmpty else { return }
-                        await send(.node(.client(.endpoint(.transport(.addToWorkingSet(hashes))))))
-                    },
-                    .run { [database, destinationStore, cutoffs = AppFeature.destinationCutoffs(now: date.now)] send in
-                        // Restore the known-destination table so each peer's network-stamp link cost
-                        // and ratchet survive the relaunch (see KnownDestinationRow). It sits BEFORE
-                        // `.endpoint(.start)`, not in the `.merge` below: an orphaned `sending` row
-                        // resends at `interfaceConnected`, and a resend that beat this restore would
-                        // encrypt to the peer's identity key, which a peer enforcing ratchets drops
-                        // silently. The cost is one expiry and read ahead of the start, as
-                        // `reloadBlockedPeers` above already is.
-                        //
-                        // Expire BEFORE the reads, here and for the two tables restored below (they
-                        // run after this): the library sweeps its in-memory tables on these cut-offs,
-                        // nothing bounds the disk copy but this. Cut-offs from `\.date` in the
-                        // capture list: reading `date.now` inside the closure would capture `self`.
-                        await destinationStore.expire(cutoffs)
-                        let knownRows = try await database.read { db in
-                            try KnownDestinationRow.all.fetchAll(db)
+                        let records = await destinationStore.load(hashes)
+                        var byHash: [Data: DestinationStore.Record] = [:]
+                        for record in records { byHash[record.hash] = record }
+                        for start in stride(from: 0, to: hashes.count, by: AppFeature.launchLoadChunk) {
+                            let chunk = Array(hashes[start..<min(start + AppFeature.launchLoadChunk, hashes.count)])
+                            await send(.node(.client(.endpoint(.transport(.destinationsLoaded(
+                                requested: Set(chunk), records: chunk.compactMap { byHash[$0] }))))))
                         }
-                        var known: [Data: KnownDestination] = [:]
-                        for row in knownRows {
-                            guard let pair = row.toKnownDestination() else { continue }
-                            known[pair.hash] = pair.destination
-                        }
-                        guard !known.isEmpty else { return }
-                        await send(.node(.client(.endpoint(.transport(.rehydrateKnownDestinations(known))))))
-                    } catch: { error, _ in
-                        AppFeature.inbound.error("known destinations failed to load, peers' ratchets are unknown until they announce: \(String(describing: error), privacy: .public)")
                     },
                     .merge(
                     // Removals first (`.concatenate`): a departing slot must be gone before
-                    // `.start` could dial it.
-                    .concatenate(sync.removals, sync.radios, .send(.node(.client(.endpoint(.start))))),
+                    // `.start` could dial it. The full tables (relay or node mode) are asked for
+                    // right after the start.
+                    .concatenate(sync.removals, sync.radios, .send(.node(.client(.endpoint(.start)))), fullTables),
                     pushSyncEffects(state),
                     .send(.push(.appLaunched)),
                     // A failed read still ends the chat list's loading state.
@@ -1500,22 +1507,11 @@ public struct AppFeature {
                                                                  now: now, send)
                         try await reloadPeerProfiles(database, send)
                     },
-                    .run { [database] send in
-                        // ORDER BY storedAt so eviction during rehydration is deterministic across
-                        // launches: the oldest entries are ingested first, matching the order in which
-                        // they were originally inserted, so the same entries are evicted at the cap.
-                        // A failed read still sends the rehydrate (empty): node mode waits on it.
-                        let read = try? await database.read {
-                            (try PropagationEntryRow.all.order(by: \.storedAt).fetchAll($0),
-                             try PNPeerRow.all.order(by: \.position).fetchAll($0))
-                        }
-                        // The stored peers are unknown, not absent: later writes must not delete them.
-                        if read == nil { await send(.propagationReadFailed) }
-                        let (rows, peerRows): ([PropagationEntryRow], [PNPeerRow]) = read ?? ([], [])
-                        await send(.rehydratePropagationStore(
-                            entries: rows.map(\.lxmfData),
-                            peers: peerRows.compactMap { PNPeerCodec.decode($0.blob) }))
-                    },
+                    // The peering settings reach the service node at once. The propagation store is
+                    // not read here: only node mode uses it, and node mode reads it once the full
+                    // tables are in (`.fullTableLoaded`).
+                    .send(.node(.setAutopeer(state.autopeerEnabled))),
+                    .send(.node(.setStaticPeers(Self.staticPeerSet(state.staticPeerHexes)))),
                     .run { [database] send in
                         // Restore the router's dedup state. ORDER BY storedAt ASC is load-bearing
                         // (see SeenHashRow): the RingSet evicts at capacity, so oldest-first insertion
@@ -1530,46 +1526,6 @@ public struct AppFeature {
                         let seenHashes = seenRows.compactMap { Data(hexString: $0.hashHex) }
                         let transientIds = tidRows.compactMap { Data(hexString: $0.transientIdHex) }
                         await send(.rehydrateDedup(seenHashes: seenHashes, downloadedTransientIds: transientIds))
-                    },
-                    .run { [database] send in
-                        // Restore learned-peer data (stamp costs, display names) so outbound messages
-                        // are stamped at the costs peers last advertised, not sent unstamped until each
-                        // peer re-announces. Rows past `LXMFNode.stampCostExpiry` were deleted by the
-                        // store's expiry before the known restore above.
-                        let rows = try await database.read { db in
-                            try LearnedPeerRow.all.fetchAll(db)
-                        }
-                        var peers: [Data: LXMFNode.LearnedPeer] = [:]
-                        for row in rows {
-                            guard let hash = Data(hexString: row.destinationHashHex) else { continue }
-                            peers[hash] = LXMFNode.LearnedPeer(
-                                displayName: row.displayName,
-                                stampCost: row.stampCost,
-                                supportsCompression: row.supportsCompression,
-                                learnedAt: row.learnedAt
-                            )
-                        }
-                        await send(.rehydrateLearnedPeers(peers))
-                    },
-                    .run { [database] send in
-                        // Restore the learned transport-path table so routing works immediately after a
-                        // cold start, without waiting for announces to re-arrive. iOS kills are routine
-                        // (every background suspend is a candidate), so the dead window without this
-                        // slice is constant on mobile. Paths past `Transport.pathExpiry` were deleted
-                        // by the store's expiry before the known restore above.
-                        let destRows = try await database.read { db in
-                            try LearnedDestinationRow.all.fetchAll(db)
-                        }
-                        var destinations: [Data: LearnedDestination] = [:]
-                        for row in destRows {
-                            guard let pair = row.toLearnedDestination() else { continue }
-                            destinations[pair.hash] = pair.destination
-                        }
-                        await send(.rehydrateLearnedDestinations(destinations))
-                        // Spec 2026-10-28 settled detail 4: once at launch, with the learned table
-                        // just restored, re-check every sender with stored unverified bytes.
-                        let pending = try await UnverifiedRecheck.pendingPeers(database)
-                        if !pending.isEmpty { await send(._recheckUnverified(pending)) }
                     },
                     .run { [database, now = date.now.timeIntervalSince1970] send in
                         // Restore the stamp tickets peers gave us, so the first message to such a peer
@@ -2011,15 +1967,17 @@ public struct AppFeature {
                         effects.append(.send(.node(.client(.syncFromPropagationNode))))
                     }
                 }
-                // Not before the launch rehydrate: the rehydrate chain sends it itself if an
-                // interface is already up by then, so exactly one of the two paths fires.
-                if state.nodeModeEnabled && !state.awaitingPeeringRehydrate {
+                // Not before the full tables nor the propagation store's read: `.fullTableLoaded`
+                // and the rehydrate chain send it themselves if an interface is already up by then,
+                // so exactly one of the paths fires.
+                if state.nodeModeEnabled && !state.awaitingPeeringRehydrate && !state.awaitingFullTables {
                     effects.append(.send(.node(.setNodeMode(true))))
                 }
                 // Re-apply a persisted relay-mode setting so the node relays again after relaunch.
                 // Idempotent — setTransportIdentity/setRecursivePathRequests just overwrite the same
-                // shared Transport state on every reconnect. See `.setRelayMode`.
-                if state.relayEnabled {
+                // shared Transport state on every reconnect. See `.setRelayMode`. Not before the
+                // full tables: `.fullTableLoaded` enables it then.
+                if state.relayEnabled && !state.awaitingFullTables {
                     effects.append(.send(.node(.client(.endpoint(.enableRelay(state.identity))))))
                     effects.append(.send(.node(.client(.endpoint(.transport(.setRecursivePathRequests(true)))))))
                 }
@@ -3360,7 +3318,38 @@ public struct AppFeature {
 
             case let .setNodeMode(enabled):
                 state.$nodeModeEnabled.withLock { $0 = enabled }
-                return .send(.node(.setNodeMode(enabled)))
+                guard enabled else {
+                    state.nodeModeStartsAfterRead = false
+                    return .merge(.send(.node(.setNodeMode(false))), leaveFullTablesIfUnused(&state))
+                }
+                state.nodeModeStartsAfterRead = true
+                // Full tables first (normal mode, or their load still running): `.fullTableLoaded`
+                // starts node mode. Otherwise as before, after the propagation store's one read.
+                if let wait = awaitFullTables(&state) { return wait }
+                if !state.propagationStoreRead { return readPropagationStoreEffect(&state) }
+                return .send(.node(.setNodeMode(true)))
+
+            case .node(.client(.endpoint(.transport(.delegate(.fullTableLoaded))))):
+                // The full tables are in: the modes waiting on them start. Node mode reads the
+                // propagation store first, once a run (`.rehydratePropagationStore` starts it, if an
+                // interface is up; otherwise `interfaceConnected` does). Relay is enabled as
+                // `interfaceConnected` would, if an interface is up; otherwise that does it.
+                guard state.awaitingFullTables else { return .none }
+                state.awaitingFullTables = false
+                var effects: [Effect<Action>] = []
+                if state.nodeModeEnabled {
+                    if state.propagationStoreRead {
+                        state.nodeModeStartsAfterRead = false
+                        effects.append(.send(.node(.setNodeMode(true))))
+                    } else {
+                        effects.append(readPropagationStoreEffect(&state))
+                    }
+                }
+                if state.relayEnabled && !state.connectedInterfaces.isEmpty {
+                    effects.append(.send(.node(.client(.endpoint(.enableRelay(state.identity))))))
+                    effects.append(.send(.node(.client(.endpoint(.transport(.setRecursivePathRequests(true)))))))
+                }
+                return .merge(effects)
 
             case let .setRelayMode(enabled):
                 // Persist, then apply immediately so toggling while connected takes effect without a
@@ -3377,6 +3366,9 @@ public struct AppFeature {
                 let canRoute: Effect<Action> = state.node.client.endpoint.meshCore != nil
                     ? .send(.node(.client(.endpoint(.meshCore(.setCanRoute(enabled)))))) : .none
                 if enabled {
+                    // A relay answers for destinations a working set does not hold: full tables
+                    // first, and `.fullTableLoaded` enables it.
+                    if let wait = awaitFullTables(&state) { return .merge(wait, canRoute) }
                     let identity = state.identity
                     return .merge(
                         .send(.node(.client(.endpoint(.enableRelay(identity))))),
@@ -3387,7 +3379,8 @@ public struct AppFeature {
                     return .merge(
                         .send(.node(.client(.endpoint(.transport(.setTransportIdentity(nil)))))),
                         .send(.node(.client(.endpoint(.transport(.setRecursivePathRequests(false)))))),
-                        canRoute
+                        canRoute,
+                        leaveFullTablesIfUnused(&state)
                     )
                 }
 
@@ -3658,8 +3651,11 @@ public struct AppFeature {
                 // interface-connected handler sends later).
                 state.awaitingPeeringRehydrate = false
                 // An interface that came up before this ran skipped node mode; start it now, last.
-                let startNodeMode: Effect<Action> = state.nodeModeEnabled && !state.connectedInterfaces.isEmpty
+                // Turned on by the user: start it now in any case, as turning it on always has.
+                let startNodeMode: Effect<Action> = state.nodeModeEnabled
+                    && (!state.connectedInterfaces.isEmpty || state.nodeModeStartsAfterRead)
                     ? .send(.node(.setNodeMode(true))) : .none
+                state.nodeModeStartsAfterRead = false
                 return .concatenate(
                     .send(.node(.rehydrate(entries: entries, peers: peers))),
                     .send(.node(.setAutopeer(state.autopeerEnabled))),
@@ -3686,58 +3682,6 @@ public struct AppFeature {
                 // the transient-ID set. No app-level state to update.
                 return .send(.node(.client(.router(.rehydrateDedup(
                     seenHashes: seenHashes, downloadedTransientIds: downloadedTransientIds)))))
-
-            case let .rehydrateLearnedPeers(peers):
-                // Forward to the library reducer — it sweeps expired entries and restores the rest,
-                // never overwriting a fresher live entry that arrived via announce before this DB
-                // read completed.
-                return .send(.node(.client(.rehydrateLearnedPeers(peers))))
-
-            case let .rehydrateLearnedDestinations(destinations):
-                // Forward to Transport via the full action path. The Transport reducer sweeps
-                // expired and future-dated entries in this same pass (matching the prune done at
-                // launch) and never overwrites a fresher live entry — so an announce that arrived
-                // before this DB read completes is not displaced.
-                //
-                // Path: AppFeature → LXMFServiceNode → LXMFNode → TransportEndpoint
-                //       → Transport.rehydrateLearnedDestinations (transport is now shared at the
-                //       container level, so the address no longer traverses the tcpClients set)
-                guard !destinations.isEmpty else { return .none }
-                // Launch race: if the interface already registered before this DB read landed, the seed in
-                // interfaceConnected (Task 1) ran against an empty learned table and missed these entries. Seed
-                // from the payload now — only peers of interest whose interface is currently registered (same
-                // reachability test). No-op when disconnected: interfaceConnected will seed from Transport.learned
-                // instead.
-                var groupDispatch: Effect<Action> = .none
-                if state.connection == .connected {
-                    Self.seedReachablePeers(&state, rehydrated: destinations)
-                    groupDispatch = groupDispatchEffect(state, members: state.reachablePeers.flatSet)
-                }
-                // Final review F2: the router's `knownIdentities` is fed only by a live
-                // `.pathLearned`, so after a cold start the first message from each contact arrived
-                // unvalidated and lost its validated-only fields. Feed it the rehydrated
-                // lxmf.delivery identities too (the same destination check LXMFNode's pathLearned
-                // arm uses).
-                //
-                // Written here in one pass, not as one `.learnedIdentity` send per identity (all that
-                // action does is this write): thousands of chained sends nested deep enough to
-                // overflow the main thread's stack at launch (2026-11-01, a 24,603-row table). The
-                // identity a delivery hash names is fixed, so landing before the transport's copy
-                // changes nothing. Into a local table, written back once: a write per row into the
-                // state's table copies it whole each time (see `seedReachablePeers`).
-                var knownIdentities = state.node.client.router.knownIdentities
-                for (hash, learned) in destinations
-                where hash == LXMessage.deliveryHash(identityHash: learned.identity.hash) {
-                    knownIdentities[hash] = learned.identity
-                }
-                state.node.client.router.knownIdentities = knownIdentities
-                return .merge(
-                    .send(.node(.client(.endpoint(.transport(.rehydrateLearnedDestinations(destinations)))))),
-                    groupDispatch
-                )
-
-            case let ._recheckUnverified(peers):
-                return recheckUnverified(state, peers: peers)
 
             case let ._unblocked(hex):
                 let now = date.now
@@ -5150,12 +5094,6 @@ extension AppFeature {
     /// deregisters), so this no-ops until an interface registers. It walks the peers of interest,
     /// never the path table, so its cost is the set's whatever the network holds. Idempotent.
     static func seedReachablePeers(_ state: inout State) {
-        seedReachablePeers(&state, rehydrated: [:])
-    }
-
-    /// The same, also admitting a peer of interest whose path is in `rehydrated` (the launch's
-    /// learned rows, before Transport has been sent them) on a registered interface.
-    static func seedReachablePeers(_ state: inout State, rehydrated: [Data: LearnedDestination]) {
         let transport = state.node.client.endpoint.transport
         guard !transport.interfaces.isEmpty else { return }
         // Into a local set, written back once. An insert straight into `state.reachablePeers` copies
@@ -5164,10 +5102,63 @@ extension AppFeature {
         var reachable = state.reachablePeers
         for hex in state.peersOfInterest {
             guard let hash = Data(hexString: hex) else { continue }
-            let restored = rehydrated[hash].map { transport.interfaces[$0.interfaceID] != nil } ?? false
-            if restored || transport.reachableLearned(hash) != nil { reachable.insert(hex) }
+            if transport.reachableLearned(hash) != nil { reachable.insert(hex) }
         }
         state.reachablePeers = reachable
+    }
+
+    /// Hashes per `.destinationsLoaded` in the launch's keyed load: the library's own chunk
+    /// (`Transport.fullTableChunk`, which is not public), so no launch reduce restores more rows
+    /// than a library load does.
+    static let launchLoadChunk = 64
+
+    /// Relay or node mode turned on. In normal mode the full tables are asked for
+    /// (`.setTableMode(.full)`); when their load is already running or asked for, it is waited for.
+    /// Either way `.fullTableLoaded` enables the mode, and the caller only persists. Nil in full-table
+    /// mode with no load running: the caller enables the mode now.
+    func awaitFullTables(_ state: inout State) -> Effect<Action>? {
+        if state.awaitingFullTables { return Effect<Action>.none }
+        let transport = state.node.client.endpoint.transport
+        if transport.fullTableLoading {
+            state.awaitingFullTables = true
+            return Effect<Action>.none
+        }
+        guard transport.tableMode == .workingSet else { return nil }
+        state.awaitingFullTables = true
+        return .send(.node(.client(.endpoint(.transport(.setTableMode(.full))))))
+    }
+
+    /// Relay or node mode turned off: when neither is left on, back to normal mode (the strangers'
+    /// rows leave state, and a full-table load still running stops). Only after a launch, which is
+    /// where the app opts into normal mode: before one the tables are full from the start and stay so.
+    func leaveFullTablesIfUnused(_ state: inout State) -> Effect<Action> {
+        guard !state.relayEnabled, !state.nodeModeEnabled, state.launchedAt != nil else { return .none }
+        state.awaitingFullTables = false
+        return .send(.node(.client(.endpoint(.transport(.setTableMode(.workingSet))))))
+    }
+
+    /// The propagation store's one read a run: the stored entries and the persisted peers, handed to
+    /// `.rehydratePropagationStore` (which starts node mode if an interface is up). Node mode waits
+    /// for it (`awaitingPeeringRehydrate`).
+    func readPropagationStoreEffect(_ state: inout State) -> Effect<Action> {
+        state.propagationStoreRead = true
+        state.awaitingPeeringRehydrate = true
+        return .run { [database] send in
+            // ORDER BY storedAt so eviction during rehydration is deterministic across
+            // launches: the oldest entries are ingested first, matching the order in which
+            // they were originally inserted, so the same entries are evicted at the cap.
+            // A failed read still sends the rehydrate (empty): node mode waits on it.
+            let read = try? await database.read {
+                (try PropagationEntryRow.all.order(by: \.storedAt).fetchAll($0),
+                 try PNPeerRow.all.order(by: \.position).fetchAll($0))
+            }
+            // The stored peers are unknown, not absent: later writes must not delete them.
+            if read == nil { await send(.propagationReadFailed) }
+            let (rows, peerRows): ([PropagationEntryRow], [PNPeerRow]) = read ?? ([], [])
+            await send(.rehydratePropagationStore(
+                entries: rows.map(\.lxmfData),
+                peers: peerRows.compactMap { PNPeerCodec.decode($0.blob) }))
+        }
     }
 }
 

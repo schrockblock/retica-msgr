@@ -2134,7 +2134,11 @@ final class Phone {
             await store.send(.openConversation(hex))
         } else {
             let listed = await world.advance(upTo: 60) {
-                AnnounceList(from: self.store.state, order: AnnounceList.Order()).rows.contains { $0.hex == hex }
+                if AnnounceList(from: self.store.state, order: AnnounceList.Order()).rows.contains(where: { $0.hex == hex }) {
+                    return true
+                }
+                // Normal mode (stage 3): a stranger's announce is written to the store, not to state.
+                return await self.storedAnnounce(of: other)
             }
             #expect(listed, "\(other.name) never appeared in \(name)'s Announces")
             await store.send(.startConversation(hex))
@@ -2243,8 +2247,12 @@ final class Phone {
     @discardableResult
     func createGroup(named groupName: String, fromAnnounces heard: [Phone], byAddress typed: [Phone] = []) async -> String {
         for member in heard {
-            #expect(store.state.node.client.learnedPeers[member.address] != nil,
-                    "\(member.name) is not in \(name)'s Announces, so the picker cannot offer them")
+            // In state, or (normal mode, stage 3: a stranger's announce goes to the store) stored.
+            let offered = await world.advance(upTo: 10) {
+                if self.store.state.node.client.learnedPeers[member.address] != nil { return true }
+                return await self.storedAnnounce(of: member)
+            }
+            #expect(offered, "\(member.name) is not in \(name)'s Announces, so the picker cannot offer them")
         }
         let members = (heard + typed).map(\.address.hexString)
         await store.send(.createGroup(name: groupName, members: members))
@@ -2274,6 +2282,30 @@ final class Phone {
         })
         #expect(stored != nil, "\(name)'s app stored no post \"\(text)\"")
         return stored
+    }
+
+    /// Whether this phone's database holds `other`'s delivery announce (its learned-peer row), as
+    /// its store writes a stranger's announce in normal mode.
+    func storedAnnounce(of other: Phone) async -> Bool {
+        await storedAnnounce(of: other.address)
+    }
+
+    /// The same by delivery address.
+    func storedAnnounce(of address: Data) async -> Bool {
+        (try? await savedDestinations(database).peers.contains(address.hexString)) ?? false
+    }
+
+    /// Whether this phone knows a path to `address`: in state (a peer of interest), or, for a
+    /// stranger in normal mode (stage 3), in the stored path rows its store writes.
+    func knowsPath(to address: Data) async -> Bool {
+        if store.state.node.client.endpoint.learned[address] != nil { return true }
+        return (try? await savedDestinations(database).learned.contains(address.hexString)) ?? false
+    }
+
+    /// Whether this phone's Announces hold `address`'s delivery announce: in state, or stored.
+    func heardAnnounce(of address: Data) async -> Bool {
+        if store.state.node.client.learnedPeers[address] != nil { return true }
+        return await storedAnnounce(of: address)
     }
 
     /// The group as this phone stores it, nil when it has never heard of it.

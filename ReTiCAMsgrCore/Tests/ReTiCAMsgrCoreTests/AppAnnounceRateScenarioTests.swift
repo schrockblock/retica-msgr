@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 import ComposableArchitecture
+import SQLiteData
 import ReTiCA
 import ReTiCANode
 @testable import ReTiCAMsgrCore
@@ -141,11 +142,19 @@ struct AppAnnounceRateScenarioTests {
             let before = world.floodedAnnounces(of: alice)
 
             await alice.store.send(.setDisplayName("Alice"))
-            let heard = await world.advance(upTo: 5) {
-                world.floodedAnnounces(of: alice) == before + 1
-                    && bob.store.state.node.client.learnedPeers[alice.address]?.displayName == "Alice"
+            // Alice is a stranger to Bob's app (normal mode, stage 3): her announce goes to his store.
+            let aliceHex = alice.address.hexString
+            let storedName: @MainActor () async -> String? = {
+                try? await bob.database.read { db in
+                    try LearnedPeerRow.where { $0.destinationHashHex.eq(aliceHex) }.fetchOne(db)?.displayName
+                }
             }
-            #expect(heard, "flooded \(world.floodedAnnounces(of: alice)), bob has \(String(describing: bob.store.state.node.client.learnedPeers[alice.address]?.displayName))")
+            let heard = await world.advance(upTo: 5) {
+                guard world.floodedAnnounces(of: alice) == before + 1 else { return false }
+                return await storedName() == "Alice"
+            }
+            let stored = await storedName()
+            #expect(heard, "flooded \(world.floodedAnnounces(of: alice)), bob has stored \(String(describing: stored))")
             await world.shutDown()
         }
     }

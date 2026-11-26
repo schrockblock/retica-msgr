@@ -10,36 +10,23 @@ import ReTiCATransport
 import ReTiCAPush
 @testable import ReTiCAMsgrCore
 
-/// Launch on a device that has heard a public network: tens of thousands of learned destinations
-/// come back from the database and every one of them is seeded into the Send gate and, for a
-/// delivery destination, into the router's identity table (2026-11-18).
-///
-/// Each of those seeds used to write straight into the state's set or table, and under
-/// `@ObservableState` every such write copies the whole collection (the macro's accessors keep the
-/// old value alive while the property is mutated, so copy-on-write never finds the storage
-/// unique). Seeding 33 000 rows that way froze the main thread for seconds at every launch: the
-/// chat list showed addresses instead of names, taps queued up, and a queued tap landed on
-/// whatever row had moved under the finger by the time it was processed. The loops now fill a
-/// local copy and write it back once.
-///
-/// The time bounds sit where the quadratic version cannot pass by a wide margin (seconds against
-/// well under one), so a loaded machine does not make them flaky.
+/// Launch on a device that has heard a public network: tens of thousands of destinations are
+/// stored. Launch used to restore every one of them into state (2026-11-18: 33 000 rows froze the
+/// main thread for seconds at every launch). Since stage 3 it loads the working set's rows only,
+/// so what enters state is sized by the peers of interest, not by the network.
 
-private let hub = DefaultNode.entry.interfaceID
 private let now = Date(timeIntervalSince1970: 1_700_000_000)
-private let bound: Duration = .seconds(3)
 
 @MainActor
-private func makeStore(_ db: any DatabaseWriter, identity: Identity,
-                       configure: ((inout AppFeature.State) -> Void)? = nil) -> TestStoreOf<AppFeature> {
+private func makeStore(_ db: any DatabaseWriter, identity: Identity) -> TestStoreOf<AppFeature> {
     var initial = AppFeature.State(identity: identity)
     initial.autoInterfaceAvailable = false
-    configure?(&initial)
     let store = TestStore(initialState: initial) {
         AppFeature()
     } withDependencies: {
         $0.badge = .ignored
         $0.defaultDatabase = db
+        $0.destinationStore = DestinationStore.database(db, clock: TestClock())
         $0.attachmentStore = AttachmentStore.testValue
         $0.date = .constant(now)
         $0.transportDate = .constant(now)
@@ -57,56 +44,19 @@ private func makeStore(_ db: any DatabaseWriter, identity: Identity,
     return store
 }
 
-private func randomHash() -> Data {
-    Data((0..<16).map { _ in UInt8.random(in: 0...255) })
-}
-
-private func deliveryHash(_ identity: Identity) -> Data {
-    LXMessage.deliveryHash(identityHash: identity.hash)
-}
-
-private func learned(_ identity: Identity, on interface: InterfaceID = hub) -> LearnedDestination {
-    LearnedDestination(identity: identity, appData: nil, interfaceID: interface, hops: 2,
-                       nextHop: Data(repeating: 1, count: 16), announceEmitted: 1, learnedAt: now)
-}
-
-@MainActor
-private func timed(_ body: @MainActor () async -> Void) async -> Duration {
-    let clock = ContinuousClock()
-    let start = clock.now
-    await body()
-    return start.duration(to: clock.now)
-}
-
-/// The first interface of a launch seeds the Send gate from every restored path on it.
-@MainActor @Test func seedingTheSendGateFromALargePathTableIsLinear() async throws {
-    let scale = 40_000
-    let identity = Identity()
-    var table: [Data: LearnedDestination] = [:]
-    for _ in 0..<scale { table[randomHash()] = learned(identity) }
-    let store = makeStore(try AppDatabase.makeInMemory(), identity: Identity()) { s in
-        s.node.client.endpoint.transport.learned = SplitDictionary(table)
-    }
-    let took = await timed {
-        await store.send(.node(.client(.endpoint(.transport(.interfaceConnected(hub, .tcp))))))
-    }
-    #expect(store.state.reachablePeers.count == scale)
-    #expect(took < bound, "seeding \(scale) reachable peers took \(took)")
-}
-
-/// The restored path table also feeds the router's identity table, one entry per delivery
-/// destination, before Transport gets its copy.
-@MainActor @Test func restoringSenderIdentitiesFromALargePathTableIsLinear() async throws {
-    let scale = 20_000
-    var table: [Data: LearnedDestination] = [:]
-    for _ in 0..<scale {
-        let identity = Identity()
-        table[deliveryHash(identity)] = learned(identity)
-    }
-    let store = makeStore(try AppDatabase.makeInMemory(), identity: Identity())
-    let took = await timed {
-        await store.send(.rehydrateLearnedDestinations(table))
-    }
-    #expect(store.state.node.client.router.knownIdentities.count == scale)
-    #expect(took < bound, "restoring \(scale) sender identities took \(took)")
+/// 40 000 rows in each table and five contacts: the three tables in state hold the five.
+@MainActor @Test func wsLaunchWithALargeDatabaseLoadsOnlyTheWorkingSet() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let contacts = (0..<5).map { _ in Identity() }
+    try await seedDestinations(db, contacts: contacts, strangers: 39_995)
+    let store = makeStore(db, identity: Identity())
+    await store.send(.onLaunch)
+    await store.receive({ if case .node(.client(.endpoint(.start))) = $0 { return true }; return false },
+                        timeout: .seconds(30))
+    try await Task.sleep(for: .milliseconds(150))
+    await store.skipReceivedActions(strict: false)
+    let transport = store.state.node.client.endpoint.transport
+    #expect(transport.learned.count == 5)
+    #expect(transport.knownDestinations.count == 5)
+    #expect(store.state.node.client.learnedPeers.count == 5)
 }

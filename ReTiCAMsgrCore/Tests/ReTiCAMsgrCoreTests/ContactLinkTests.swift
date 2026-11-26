@@ -322,8 +322,10 @@ private func rows(_ db: any DatabaseWriter) throws -> [ContactLink] {
 
 @MainActor
 private func announce(_ store: TestStoreOf<AppFeature>, _ hex: String, _ name: String) async {
-    let peer = LXMFNode.LearnedPeer(displayName: name, stampCost: nil, supportsCompression: false, learnedAt: linkT0)
-    await store.send(.rehydrateLearnedPeers([Data(hexString: hex)!: peer]))
+    let hash = Data(hexString: hex)!
+    let peer = DestinationStore.Peer(displayName: name, stampCost: nil, supportsCompression: false, learnedAt: linkT0)
+    await store.send(.node(.client(.endpoint(.transport(.destinationsLoaded(
+        requested: [hash], records: [DestinationStore.Record(hash: hash, peer: peer)]))))))
     await store.skipReceivedActions(strict: false)
 }
 

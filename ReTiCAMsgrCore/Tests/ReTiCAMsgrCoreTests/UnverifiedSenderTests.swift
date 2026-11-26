@@ -85,6 +85,7 @@ private func learned(_ identity: Identity) -> LearnedDestination {
 @MainActor
 private func makeUnverifiedStore(_ db: any DatabaseWriter, identity: Identity, badge: BadgeClient,
                                  clock: TestClock<Duration> = TestClock(),
+                                 destinations: DestinationStore? = nil,
                                  configure: (inout AppFeature.State) -> Void = { _ in }) -> TestStoreOf<AppFeature> {
     // Registered, as at runtime: the re-check compares each message's destination with this.
     let memory = TestMemory()
@@ -97,6 +98,7 @@ private func makeUnverifiedStore(_ db: any DatabaseWriter, identity: Identity, b
     } withDependencies: {
         memory.apply(to: &$0)
         $0.defaultDatabase = db
+        if let destinations { $0.destinationStore = destinations }
         $0.attachmentStore = unverifiedFiles()
         $0.date = .constant(unverifiedT0)
         $0.transportDate = .constant(unverifiedT0)
@@ -335,12 +337,15 @@ private func onlyRow(_ db: any DatabaseWriter) async throws -> Message {
     try await insert(db, [storedRow(senderHex, validated: false, packed: wireMessage(from: sender, to: me).packed)])
     let destinationRow = try #require(LearnedDestinationRow(hash: senderHash, destination: learned(sender)))
     try await db.write { try LearnedDestinationRow.insert { destinationRow }.execute($0) }
-    let store = makeUnverifiedStore(db, identity: me, badge: .ignored) {
+    // The launch reads the sender's rows through the app's store, from the database.
+    let store = makeUnverifiedStore(db, identity: me, badge: .ignored,
+                                    destinations: .database(db, clock: TestClock())) {
         $0.node.client.deliveryDestinationHash = nil
     }
     await store.send(.onLaunch)
+    // The launch loads the unverified sender's rows (a peer of interest) and re-checks them.
     await store.receive { action in
-        if case let ._recheckUnverified(peers) = action { return peers == [senderHex] }
+        if case let .node(.client(.delegate(.destinationsLoaded(hashes)))) = action { return hashes.contains(senderHash) }
         return false
     }
     #expect(store.state.node.client.deliveryDestinationHash == nil, "precondition: not registered yet")
@@ -486,7 +491,8 @@ private func onlyRow(_ db: any DatabaseWriter) async throws -> Message {
     let store = makeUnverifiedStore(db, identity: me, badge: .ignored) {
         $0.node.client.linkDestinations[linkID] = myHash   // Bob's link terminates on our delivery destination
     }
-    await store.send(.rehydrateLearnedDestinations([bobHash: learned(bob)]))
+    await store.send(.node(.client(.endpoint(.transport(.destinationsLoaded(
+        requested: [bobHash], records: [DestinationStore.Record(hash: bobHash, learned: learned(bob))]))))))
     await settle(store)
 
     let first = LXMessage.create(source: bob, destinationHash: myHash, timestamp: 1699999999, title: Data(),
@@ -515,7 +521,9 @@ private func onlyRow(_ db: any DatabaseWriter) async throws -> Message {
     let otherHash = Data(repeating: 0x0D, count: 16)
     table[otherHash] = learned(Identity())
 
-    await store.send(.rehydrateLearnedDestinations(table))
+    // A full-table page: every record applied in one reduce.
+    let records = table.map { DestinationStore.Record(hash: $0.key, learned: $0.value) }
+    await store.send(.node(.client(.endpoint(.transport(.destinationsLoaded(requested: [], records: records))))))
     let known = store.state.node.client.router.knownIdentities
     #expect(known.count == 8000)
     #expect(known[otherHash] == nil)

@@ -312,8 +312,10 @@ struct AppMessagingScenarioTests {
             if away == .offAfterJoining { await carol.launch() }
 
             let heard: [Phone] = away == .offAfterJoining ? [bob, carol] : [bob]
+            // In state or (strangers, normal mode) in the store.
             let listed = await world.advance(upTo: 60) {
-                heard.allSatisfy { alice.store.state.node.client.learnedPeers[$0.address] != nil }
+                for phone in heard where !(await alice.heardAnnounce(of: phone.address)) { return false }
+                return true
             }
             #expect(listed, "Alice's Announces never listed everyone she picks")
             let groupHex = await alice.createGroup(named: "Dinner", fromAnnounces: heard,
@@ -642,10 +644,11 @@ struct AppMessagingScenarioTests {
             let carolConnectedAt = world.elapsed
             await alice.launch()
             await bob.launch()
+            // In state or (strangers, normal mode) in the store.
             let heard = await world.advance(upTo: 30) {
-                carol.store.state.node.client.endpoint.learned[alice.address] != nil
-                    && carol.store.state.node.client.endpoint.learned[bob.address] != nil
-                    && alice.store.state.node.client.learnedPeers[bob.address] != nil
+                guard await carol.knowsPath(to: alice.address) else { return false }
+                guard await carol.knowsPath(to: bob.address) else { return false }
+                return await alice.heardAnnounce(of: bob.address)
             }
             #expect(heard, "the launch announces were not heard")
             #expect(!hub.knowsPath(to: carol))
@@ -728,8 +731,10 @@ struct AppMessagingScenarioTests {
             #expect(carol.store.state.node.client.endpoint.learned[alice.address] == nil,
                     "Carol's app heard Alice before the invitation")
 
+            // In state or (strangers, normal mode) in the store.
             let listed = await world.advance(upTo: 60) {
-                [bob, carol].allSatisfy { alice.store.state.node.client.learnedPeers[$0.address] != nil }
+                for phone in [bob, carol] where !(await alice.heardAnnounce(of: phone.address)) { return false }
+                return true
             }
             #expect(listed, "Alice's Announces never listed Bob and Carol")
             let groupHex = await alice.createGroup(named: "Dinner", fromAnnounces: [bob, carol])

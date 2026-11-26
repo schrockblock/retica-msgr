@@ -26,7 +26,8 @@ private enum Seen: Equatable {
     case enableRatchets(destinationHash: Data, ring: [Data])
     case start
     case registerDelivery
-    case rehydrateKnownDestinations
+    /// A working-set load naming destinations (the launch's keyed load).
+    case destinationsLoaded
 }
 
 /// An `AppFeature` store over `db` and `ratchets`, with a recorder in front of the reducer, so the
@@ -35,7 +36,8 @@ private enum Seen: Equatable {
 @MainActor
 private func ratchetStore(_ db: any DatabaseWriter, identity: Identity, ratchets: OwnRatchetStore,
                           log: LockIsolated<[Seen]> = LockIsolated([]),
-                          now: Date = testNow) -> TestStoreOf<AppFeature> {
+                          now: Date = testNow,
+                          destinations: DestinationStore? = nil) -> TestStoreOf<AppFeature> {
     var initial = AppFeature.State(identity: identity)
     initial.autoInterfaceAvailable = false   // hermetic: no AutoInterface slot
     let store = TestStore(initialState: initial) {
@@ -48,8 +50,8 @@ private func ratchetStore(_ db: any DatabaseWriter, identity: Identity, ratchets
                     log.withValue { $0.append(.start) }
                 case .node(.client(.registerDelivery)):
                     log.withValue { $0.append(.registerDelivery) }
-                case .node(.client(.endpoint(.transport(.rehydrateKnownDestinations)))):
-                    log.withValue { $0.append(.rehydrateKnownDestinations) }
+                case let .node(.client(.endpoint(.transport(.destinationsLoaded(requested, _))))) where !requested.isEmpty:
+                    log.withValue { $0.append(.destinationsLoaded) }
                 default:
                     break
                 }
@@ -60,6 +62,7 @@ private func ratchetStore(_ db: any DatabaseWriter, identity: Identity, ratchets
     } withDependencies: {
         $0.badge = .ignored
         $0.defaultDatabase = db
+        if let destinations { $0.destinationStore = destinations }
         $0.date = .constant(now)
         $0.transportDate = .constant(now)
         $0.uuid = .incrementing
@@ -193,20 +196,27 @@ private func settle(_ store: TestStoreOf<AppFeature>) async {
     let row = try #require(try await db.read { try KnownDestinationRow.all.fetchAll($0) }.first)
     #expect(row.ratchetHex == ratchet.hexString)
     #expect(row.ratchetReceived == received)
+    // Stage 3: launch loads the rows of the peers the database ties us to; a conversation does.
+    let chat = Message(id: UUID(), peerHex: peerHash.hexString, isOutgoing: false, body: "hi",
+                       timestamp: testNow, status: MessageStatus.received, validated: true, messageHash: "")
+    try await db.write { try Message.insert { chat }.execute($0) }
 
-    // --- Session 2: relaunch, same database ---
+    // --- Session 2: relaunch, same database, read through the app's store ---
     let log2 = LockIsolated<[Seen]>([])
-    let store2 = ratchetStore(db, identity: me, ratchets: .inert, log: log2)
+    let store2 = ratchetStore(db, identity: me, ratchets: .inert, log: log2,
+                              destinations: .database(db, clock: TestClock()))
     await store2.send(.onLaunch)
     await store2.receive {
-        if case .node(.client(.endpoint(.transport(.rehydrateKnownDestinations)))) = $0 { return true }
+        if case let .node(.client(.endpoint(.transport(.destinationsLoaded(requested, _))))) = $0 {
+            return requested.contains(peerHash)
+        }
         return false
     }
     let restored = store2.state.node.client.endpoint.knownDestinations[peerHash]
     #expect(restored?.ratchet == ratchet)
     #expect(restored?.ratchetReceived == received)
     await settle(store2)
-    let rehydrateAt = try #require(log2.value.firstIndex(of: .rehydrateKnownDestinations))
+    let rehydrateAt = try #require(log2.value.firstIndex(of: .destinationsLoaded))
     let startAt = try #require(log2.value.firstIndex(of: .start))
     #expect(rehydrateAt < startAt, "the peers' ratchets must reach Transport before .endpoint(.start)")
 }

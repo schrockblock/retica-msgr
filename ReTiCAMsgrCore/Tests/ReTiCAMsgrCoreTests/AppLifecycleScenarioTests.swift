@@ -796,9 +796,8 @@ struct AppLifecycleScenarioTests {
             let danaHeardBob = await world.advance(upTo: 30) { dana.knows(bob) }
             #expect(danaHeardBob, "Dana's app never heard Bob's announce")
             await dana.announce()
-            let heard = await world.advance(upTo: 30) {
-                bob.store.state.node.client.endpoint.learned[dana.address] != nil
-            }
+            // In state or (a stranger, normal mode) in the store.
+            let heard = await world.advance(upTo: 30) { await bob.knowsPath(to: dana.address) }
             #expect(heard, "Bob's app never heard Dana's announce")
             if recipient == .backgroundedIPhone { await bob.background() }
             let start = world.elapsed

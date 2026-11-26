@@ -184,8 +184,9 @@ private struct NarrowedServices {
     let store = makeNarrowedStore(db) { services.apply(&$0) }
     await store.send(.onLaunch)
     await store.receive({ if case .peersOfInterestLoaded = $0 { return true }; return false }, timeout: .seconds(5))
+    // Stage 3, Task 10: the launch's own keyed load, which puts the requested hashes in the set.
     await store.receive({
-        if case .node(.client(.endpoint(.transport(.addToWorkingSet)))) = $0 { return true }; return false
+        if case .node(.client(.endpoint(.transport(.destinationsLoaded)))) = $0 { return true }; return false
     }, timeout: .seconds(5))
     let expected = services.all.union([a])
     #expect(store.state.peersOfInterest == expected)

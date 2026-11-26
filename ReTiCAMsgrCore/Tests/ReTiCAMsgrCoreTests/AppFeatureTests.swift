@@ -19,6 +19,7 @@ private func makeStore(_ db: any DatabaseWriter, identity: Identity,
                        attachmentStore: AttachmentStore? = nil,
                        clock: TestClock<Duration>? = nil,
                        appStorage: UserDefaults? = nil,
+                       destinations: DestinationStore? = nil,
                        configure: ((inout AppFeature.State) -> Void)? = nil) -> TestStoreOf<AppFeature> {
     // This test's own process memory (see `TestMemory`).
     let memory = TestMemory()
@@ -39,6 +40,8 @@ private func makeStore(_ db: any DatabaseWriter, identity: Identity,
         if let appStorage { $0.defaultAppStorage = appStorage }
         $0.badge = .ignored
         $0.defaultDatabase = db
+        // The app's store over this database, for a test whose launch reads stored destination rows.
+        if let destinations { $0.destinationStore = destinations }
         $0.attachmentStore = attachmentStore ?? AttachmentStore.testValue
         $0.date = .constant(Date(timeIntervalSince1970: 1700000000))
         // transportDate drives Transport's internal clock (learnedAt comparisons in
@@ -90,6 +93,15 @@ private func seed(_ db: any DatabaseWriter, _ rows: [Message]) async throws {
     try await db.write { d in
         for r in rows { try Message.insert { r }.execute(d) }
     }
+}
+
+/// One received message from `peerHex`: a conversation, so the peer is one the database ties us to
+/// (a peer of interest, whose rows launch loads).
+private func insertConversationRow(_ db: any DatabaseWriter, with peerHex: String) async throws {
+    let row = Message(id: UUID(), peerHex: peerHex, isOutgoing: false, body: "earlier",
+                      timestamp: Date(timeIntervalSince1970: 1_699_999_000), status: MessageStatus.received,
+                      validated: true, messageHash: "")
+    try await seed(db, [row])
 }
 
 private func msg(_ id: Int, _ peer: String, _ body: String, _ ts: TimeInterval,
@@ -1087,7 +1099,8 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
 /// action carries them oldest-first.
 @MainActor @Test func propagationRehydrateUsesStoredAtOrder() async throws {
     let db = try AppDatabase.makeInMemory()
-    let store = makeStore(db, identity: Identity())
+    // Stage 3: the propagation store is read only for node mode.
+    let store = makeStore(db, identity: Identity()) { $0.$nodeModeEnabled.withLock { $0 = true } }
 
     let destA = Data(repeating: 0xAA, count: 16)
     let destB = Data(repeating: 0xBB, count: 16)
@@ -1115,10 +1128,11 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
 
     await store.send(.onLaunch)
     var receivedData: [Data] = []
-    await store.receive { action in
+    // After the full tables have loaded (node mode).
+    await store.receive({ action in
         if case let .rehydratePropagationStore(data, _) = action { receivedData = data; return true }
         return false
-    }
+    }, timeout: .seconds(10))
     // Oldest first (storedAt=1700000001 < 1700000002), so bytesA must precede bytesB.
     #expect(receivedData.first == bytesA, "Expected older entry first")
     #expect(receivedData.last == bytesB, "Expected newer entry last")
@@ -1138,7 +1152,8 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
         // truth is `pn.store.targetStampCost` (`propagationStoreRehydratesOnLaunch`).
         $0.node.pn.store.targetStampCost = 4
     }
-    await store.send(.setNodeMode(true))
+    // Stage 3: no `.setNodeMode(true)` before the launch. Node mode is on (above), so the launch
+    // reads the store; turning it on first would spend the run's one read on the empty table.
 
     // A real stamped entry so it survives the store's stamp enforcement.
     let recipient = Identity()
@@ -1163,8 +1178,9 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     }
 
     await store.send(.onLaunch)
-    // Wait for the rehydration action to be dispatched and processed.
-    await store.receive { if case .rehydratePropagationStore = $0 { return true }; return false }
+    // Wait for the rehydration action (after the full tables, node mode) to be dispatched and processed.
+    await store.receive({ if case .rehydratePropagationStore = $0 { return true }; return false },
+                        timeout: .seconds(10))
     // Drain any remaining in-flight effects from the ingestContainer dispatch.
     try await Task.sleep(nanoseconds: 50_000_000)
     await store.skipReceivedActions(strict: false)
@@ -1399,15 +1415,17 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     let savedRow = try #require(peerRows.first)
     #expect(savedRow.destinationHashHex == peerDeliveryHex)
     #expect(savedRow.stampCost == stampCost)
+    // Stage 3: launch loads the rows of the peers the database ties us to; a conversation does.
+    try await insertConversationRow(db, with: peerDeliveryHex)
 
     // --- Session 2: restart — new store, same DB ---
-    let store2 = makeStore(db, identity: me) { s in
+    let store2 = makeStore(db, identity: me, destinations: .database(db, clock: TestClock())) { s in
         s.openPeerHex = peerDeliveryHex
         s.draft = "hi"
         s.reachablePeers.insert(peerDeliveryHex)
     }
     await store2.send(.onLaunch)
-    await store2.receive { if case .rehydrateLearnedPeers = $0 { return true }; return false }
+    await store2.receive { if case let .node(.client(.delegate(.destinationsLoaded(hashes)))) = $0 { return hashes.contains(peerDeliveryHash) }; return false }
     try await Task.sleep(nanoseconds: 50_000_000)
     await store2.skipReceivedActions(strict: false)
     #expect(store2.state.node.client.learnedPeers[peerDeliveryHash]?.stampCost == stampCost,
@@ -1692,22 +1710,26 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     let savedRow = try #require(destRows.first)
     #expect(savedRow.destinationHashHex == peerDeliveryHex)
 
+    // Stage 3: launch loads the rows of the peers the database ties us to; a conversation does.
+    try await insertConversationRow(db, with: peerDeliveryHex)
+
     // --- Session 2: restart — new store, same DB ---
-    let store2 = makeStore(db, identity: me)
+    let store2 = makeStore(db, identity: me, destinations: .database(db, clock: TestClock()))
     await store2.send(.onLaunch)
 
-    // Clause 2: rehydrateLearnedDestinations must carry the persisted destination.
-    // Mutation 2: remove the LearnedDestinationRow read from .onLaunch → empty payload.
+    // Clause 2: the launch's load must carry the persisted destination.
+    // Mutation 2: the launch loads nothing → no record for the peer.
     var capturedDestinations: [Data: LearnedDestination] = [:]
     await store2.receive { action in
-        if case let .rehydrateLearnedDestinations(dests) = action {
-            capturedDestinations = dests
+        if case let .node(.client(.endpoint(.transport(.destinationsLoaded(requested, records))))) = action,
+           requested.contains(peerDeliveryHash) {
+            for record in records { capturedDestinations[record.hash] = record.learned }
             return true
         }
         return false
     }
     #expect(capturedDestinations[peerDeliveryHash] != nil,
-            "rehydrateLearnedDestinations must carry the persisted destination")
+            "the launch's load must carry the persisted destination")
     try await Task.sleep(nanoseconds: 50_000_000)
     await store2.skipReceivedActions(strict: false)
 
@@ -1770,12 +1792,14 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     #expect(row.destinationHashHex == peerHash.hexString)
     #expect(row.linkCost == 3.25)
     #expect(row.stampValue == 9.5)
+    // Stage 3: launch loads the rows of the peers the database ties us to; a conversation does.
+    try await insertConversationRow(db, with: peerHash.hexString)
 
     // --- Session 2: restart, same database ---
-    let store2 = makeStore(db, identity: me)
+    let store2 = makeStore(db, identity: me, destinations: .database(db, clock: TestClock()))
     await store2.send(.onLaunch)
     await store2.receive {
-        if case .node(.client(.endpoint(.transport(.rehydrateKnownDestinations)))) = $0 { return true }
+        if case let .node(.client(.delegate(.destinationsLoaded(hashes)))) = $0 { return hashes.contains(peerHash) }
         return false
     }
     let restored = store2.state.node.client.endpoint.knownDestinations[peerHash]
@@ -1881,8 +1905,10 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     #expect(!store.state.reachablePeers.contains(peerDeliveryHex),
             "connect-before-rehydrate: nothing to seed yet")
 
-    // Rehydration lands AFTER connect — the app-level handler seeds from the payload.
-    await store.send(.rehydrateLearnedDestinations([peerDeliveryHash: destination]))
+    // The peer's rows load AFTER connect — the load's delegate admits them to the Send gate.
+    await store.send(.node(.client(.endpoint(.transport(.destinationsLoaded(
+        requested: [peerDeliveryHash], records: [DestinationStore.Record(hash: peerDeliveryHash, learned: destination)]))))))
+    await store.receive { if case .node(.client(.delegate(.destinationsLoaded))) = $0 { return true }; return false }
 
     #expect(store.state.reachablePeers.contains(peerDeliveryHex),
             "rehydration after connect must unlock Send via the launch-race guard")

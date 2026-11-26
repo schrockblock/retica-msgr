@@ -290,15 +290,20 @@ private func hex(_ identity: Identity) -> String {
                 wiringKnownRow(freshPeer, freshHash, fresh)],
         peers: [wiringPeerRow(expiredHash, wiringT0.addingTimeInterval(-(LXMFNode.stampCostExpiry + day))),
                 wiringPeerRow(freshHash, fresh)])
+    // A conversation with the fresh peer: launch loads the rows of the peers the database ties us to.
+    let chat = Message(id: UUID(), peerHex: freshHash.hexString, isOutgoing: false, body: "hi",
+                       timestamp: wiringT0, status: MessageStatus.received, validated: true, messageHash: "")
     try await db.write { db in
         for row in rows.learned { try LearnedDestinationRow.insert { row }.execute(db) }
         for row in rows.known { try KnownDestinationRow.insert { row }.execute(db) }
         for row in rows.peers { try LearnedPeerRow.insert { row }.execute(db) }
+        try Message.insert { chat }.execute(db)
     }
 
     let store = makeStore(db, identity: Identity(), clock: clock, destinations: .database(db, clock: clock))
     await store.send(.onLaunch)
-    await store.receive({ if case .rehydrateLearnedDestinations = $0 { return true }; return false },
+    // The node starts after the launch's expiry and load.
+    await store.receive({ if case .node(.client(.endpoint(.start))) = $0 { return true }; return false },
                         timeout: .seconds(5))
     await store.finish()
     await store.skipReceivedActions(strict: false)
@@ -316,7 +321,8 @@ private func hex(_ identity: Identity) -> String {
     let clock = TestClock()
     let store = makeStore(db, identity: Identity(), clock: clock, destinations: .database(db, clock: clock))
     await store.send(.onLaunch)
-    await store.receive({ if case .rehydrateLearnedDestinations = $0 { return true }; return false },
+    // The node starts after the launch's expiry and load.
+    await store.receive({ if case .node(.client(.endpoint(.start))) = $0 { return true }; return false },
                         timeout: .seconds(5))
     await store.skipReceivedActions(strict: false)
 
