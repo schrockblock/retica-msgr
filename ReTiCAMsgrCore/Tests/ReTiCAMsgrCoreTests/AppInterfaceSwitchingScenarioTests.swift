@@ -50,15 +50,18 @@ struct AppInterfaceSwitchingScenarioTests {
         var testDescription: String { rawValue }
     }
 
-    /// What the push hub does besides pushing packets.
+    /// What the push hub does besides pushing packets. What the hub host actually runs is
+    /// unverified; the two binding rules below are the two rns-push versions that exist.
     enum HubSetup: String, CaseIterable, CustomTestStringConvertible, Sendable {
-        /// The store watcher is on ((c)), and the hub binds a phone only on a FULL announce, as the
-        /// deployed hub does. So the registered app announces in full on every reconnect (ruling R9,
-        /// AnnounceGovernorSettings.swift:86-99), and the hub floods that announce.
+        /// The store watcher is on ((c)), and the hub binds a phone only on a FULL announce, as
+        /// rns-push origin/main and rns-1.6 (b841395) do (`received_announce`, service.py:171-183;
+        /// no `binds_path_responses`). So the registered app announces in full on every reconnect
+        /// (ruling R9, AnnounceGovernorSettings.swift:86-99), and the world's hub (a ReTiCA relay,
+        /// AppWorld.swift:121) passes that announce on.
         case watchesStore
-        /// The store watcher is on, and the hub binds on a quiet announce too (rns-push's
-        /// `binds_path_responses`, not deployed): the app's reconnect announce is quiet and stops at
-        /// the hub.
+        /// The store watcher is on, and the hub binds on a quiet announce too (`binds_path_responses`,
+        /// rns-push 4338d7e, on local main c2b4282 only): the app's reconnect announce is quiet and
+        /// stops at the hub.
         case watchesStoreBindsQuietAnnounces
         /// No store watcher: nothing tells a sleeping phone the node holds a message for it.
         case noStoreWatcher
@@ -75,15 +78,15 @@ struct AppInterfaceSwitchingScenarioTests {
         710-711; in ReTiCAMsgr only a trace line, SendTrace.swift:213); ReTiCA never removes a route \
         whose interface went (Transport.swift:1411-1427), where reference RNS culls it within 5 s \
         (Transport.py:1141-1144) and LXMF's next retry asks for a path (LXMRouter.py:3113-3118). The \
-        app adds no re-home: an auto: departure re-announces and requests nothing (AppFeature.swift:\
-        2046-2082), and the open chat's Send gate still admits Bob, so pathRequestIfUnreachable \
+        app adds no re-home: an auto: departure neither re-announces nor requests a path \
+        (AppFeature.swift:2046-2082; radioDownAnnounceTargets returns [] for a non-LoRa id, :1323), and the open chat's Send gate still admits Bob, so pathRequestIfUnreachable \
         (AppFeature.swift:765-769) never fires. The message is only stored on the node (20 s).
         """
 
     /// The world: Alice's Mac and Bob's iPhone on one LAN, the hub and the propagation node.
     /// `bobStartsOffLAN`: Bob's phone is away from the Wi-Fi from launch. Bob registers for pushes
-    /// over his connection when `bobRegistered`; the hub binds on full announces only (as deployed)
-    /// unless `bindsQuietAnnounces`.
+    /// over his connection when `bobRegistered`; the hub binds on full announces only (rns-push
+    /// b841395) unless `bindsQuietAnnounces`.
     private static func net(bobRegistered: Bool = true, bobStartsOffLAN: Bool = false,
                             bindsQuietAnnounces: Bool = false)
         async -> (world: AppWorld, alice: Phone, bob: Phone)
@@ -150,19 +153,27 @@ struct AppInterfaceSwitchingScenarioTests {
     /// or a minute later). The push hub should push the message: within 31 s (`justNow`) or 5 s
     /// (`longEnoughToBeEvicted`), the bounds reference RNS/LXMF meets (ReTiCA Task 3: the 5 s path
     /// cull, Transport.py:1141-1144, then a path request answered from the hub's standing path).
-    /// Bob's phone shows it after the push, once, and Alice's row ends Delivered while Bob's phone
-    /// is still asleep.
+    /// Bob's phone shows it after the push, once, and Alice's row is Delivered within the same bound.
     ///
     /// `hub` (see `HubSetup`): whether the hub's store watcher sends a "propagated" push when the
     /// node stores a message for Bob ((c), optional hub configuration), and whether the hub binds
     /// on a quiet announce. Without the watcher, Bob has the stored copy only when he next opens
     /// the app ((a)).
     ///
-    /// Measured: never pushed (IS-1); stored on the node at 20 s. With the watcher, the
-    /// "propagated" push wakes Bob's app, which redials and syncs: he has it at 20 s, from the node.
-    /// With `.watchesStore` only, the wake's redial also announces in full (ruling R9), the hub
-    /// floods it, Alice's route moves to the hub, and her 4th attempt is Delivered at 30 s. With
-    /// `.watchesStoreBindsQuietAnnounces` that announce is quiet and her row stays Stored.
+    /// Where a push is expected (`pushExpected`): reference pushes before the app hands the message
+    /// to the node at 20 s only when the path was culled before the send (`longEnoughToBeEvicted`,
+    /// ≤ 5 s) or when nothing wakes Bob at 20 s (`noStoreWatcher`, ≤ 31 s). In `justNow` with the
+    /// watcher, the "propagated" push wakes Bob at 20 s and nothing ends the wake (the world never
+    /// sends `.pushWakeEnded`, AppWorld.swift:2241), so a reference-faithful Mac's re-routed copy
+    /// (about 28 s) goes over his live socket: it is not pushed, and his copy is the node's. There
+    /// the scenario asserts what the person sees: Bob has it by 20 s, Alice's row is Delivered by
+    /// 31 s.
+    ///
+    /// Measured: never pushed (IS-1); stored on the node at 20 s. With the watcher, Bob has it at
+    /// 20 s, from the node. With `.watchesStore` only, the wake's redial also announces in full
+    /// (ruling R9), the world's hub passes it on, Alice's route moves to the hub, and her 4th
+    /// attempt is Delivered at 30 s (the rescue). With `.watchesStoreBindsQuietAnnounces` that
+    /// announce is quiet and her row stays Stored.
     @Test(arguments: Since.allCases, HubSetup.allCases)
     func aMessageFromAMacToAPhoneThatWentToSleepOnTheSameWiFiIsPushed(_ since: Since, hub: HubSetup) async throws {
         try await withMainSerialExecutor {
@@ -179,42 +190,54 @@ struct AppInterfaceSwitchingScenarioTests {
             var storedAt: Duration?
             var shownAt: Duration?
             var deliveredAt: Duration?
-            let pushed = try await world.advance(upTo: 120) {
+            @MainActor func observe() async throws {
                 let status = try await alice.status(of: hash)
                 if storedAt == nil, status == MessageStatus.propagated { storedAt = world.elapsed - sentAt }
                 if deliveredAt == nil, status == MessageStatus.delivered { deliveredAt = world.elapsed - sentAt }
                 if shownAt == nil, try await !bob.rows(withBody: text).isEmpty { shownAt = world.elapsed - sentAt }
+            }
+            let pushed = try await world.advance(upTo: 120) {
+                try await observe()
                 return !world.pushesWaiting(for: bob).isEmpty
             }
             let pushedAfter = world.elapsed - sentAt
+            let pushExpected = since == .longEnoughToBeEvicted || hub == .noStoreWatcher
             let bound: Duration = since == .justNow ? .seconds(31) : .seconds(5)
             let announces = world.announcesSent(by: bob)
             print("MEASURE asleep \(since) \(hub) pushed \(pushed) after \(pushedAfter) stored \(String(describing: storedAt)) delivered \(String(describing: deliveredAt)) shown \(String(describing: shownAt)) wakes \(bob.propagatedPushesReceived - wakesBefore) bobAnnounces full +\(announces.full - announcesBefore.full) quiet +\(announces.quiet - announcesBefore.quiet) route \(String(describing: await alice.routeMedium(to: bob))) stranded \(await alice.routeIsStranded(to: bob))")
-            withKnownIssue(Self.staleLANShortMessage) {
-                #expect(pushed, "the hub pushed nothing for bob in 120 s")
-            }
-            withKnownIssue(Self.staleLANShortMessage) {
-                #expect(pushed && pushedAfter <= bound, "pushed \(pushedAfter) after the send (bound \(bound))")
+            if pushExpected {
+                withKnownIssue(Self.staleLANShortMessage) {
+                    #expect(pushed, "the hub pushed nothing for bob in 120 s")
+                }
+                withKnownIssue(Self.staleLANShortMessage) {
+                    #expect(pushed && pushedAfter <= bound, "pushed \(pushedAfter) after the send (bound \(bound))")
+                }
             }
 
             // Bob's phone gets the pushes and the woken app takes them in.
             await bob.receiveWaitingPushes()
-            let shown = try await world.advance(upTo: 60) { try await !bob.rows(withBody: text).isEmpty }
-            // With the store watcher, the "propagated" push already woke the app, which redialed and
-            // synced ((c), then (a)); without it nothing reaches the sleeping phone.
-            withKnownIssue(Self.staleLANShortMessage) {
-                #expect(shown, "bob's sleeping phone does not show the message")
-            } when: {
-                hub == .noStoreWatcher
+            _ = try await world.advance(upTo: 60) {
+                try await observe()
+                return shownAt != nil && deliveredAt != nil
             }
-            // What Alice sees while Bob's phone sleeps. With the deployed hub's binding rule, the
-            // wake's redial announces in full (ruling R9), the hub floods it, and Alice's next
-            // attempt goes by the hub: Delivered, by a route the stale one did not give up.
-            let status = try await alice.status(of: hash)
+            // Bob's sleeping phone shows it: by the bound where a push is expected; by 20 s, from
+            // the node, where the "propagated" push wakes it first ((c), then (a)).
+            let shownBound: Duration = pushExpected ? bound : .seconds(20)
+            let shownInTime = shownAt.map { $0 <= shownBound } ?? false
             withKnownIssue(Self.staleLANShortMessage) {
-                #expect(status == MessageStatus.delivered, "what alice sees while bob's phone sleeps")
+                #expect(shownInTime, "bob's sleeping phone shows it \(String(describing: shownAt)) after the send (bound \(shownBound))")
             } when: {
-                hub != .watchesStore
+                pushExpected
+            }
+            // Alice's row is Delivered within the bound. In `justNow` with `.watchesStore` this
+            // passes by the rescue: the wake's redial announces in full (ruling R9, binding rule of
+            // rns-push b841395), the world's ReTiCA hub passes it on, and Alice's next attempt goes
+            // by the hub. It rests on the world never ending the wake hold.
+            let deliveredInTime = deliveredAt.map { $0 <= bound } ?? false
+            withKnownIssue(Self.staleLANShortMessage) {
+                #expect(deliveredInTime, "alice's row Delivered \(String(describing: deliveredAt)) after the send (bound \(bound))")
+            } when: {
+                !(since == .justNow && hub == .watchesStore)
             }
 
             // Bob opens the app: whatever way it came, he sees it once.
@@ -222,10 +245,7 @@ struct AppInterfaceSwitchingScenarioTests {
             let atBob = try await world.advance(upTo: 60) { try await bob.rows(withBody: text).count == 1 }
             #expect(atBob, "bob does not see the message once after opening the app")
             let row = try await bob.rows(withBody: text).first
-            print("MEASURE asleep \(since) \(hub) arrival \(String(describing: row?.arrivalMethod)) downloaded \(try await bob.downloadedTransientIds().count) status \(String(describing: status))")
-            withKnownIssue(Self.staleLANShortMessage) {
-                #expect(row?.arrivalMethod == ArrivalMethod.opportunistic, "the pushed packet did not deliver it")
-            }
+            print("MEASURE asleep \(since) \(hub) arrival \(String(describing: row?.arrivalMethod)) downloaded \(try await bob.downloadedTransientIds().count) shown \(String(describing: shownAt)) delivered \(String(describing: deliveredAt))")
 
             await world.advance(seconds: 90, step: 5)
             #expect(try await bob.rows(withBody: text).count == 1, "bob sees the message more than once")
@@ -283,10 +303,17 @@ struct AppInterfaceSwitchingScenarioTests {
                 #expect(world.dataPacketsCarried(to: bob).count > carriedBefore,
                         "alice's message did not reach bob over his hub socket")
             }
+            // Bob, in the app, has it within the bound. In `justNow` he has it at 20 s by the
+            // "propagated" push's sync ((c)) before a reference-faithful Mac's copy (about 28 s)
+            // would reach him, so that case passes either way; in `longEnoughToBeEvicted` reference
+            // reaches him in 5 s.
+            let shownInTime = shownAt.map { $0 <= bound } ?? false
             withKnownIssue(Self.staleLANShortMessage) {
-                #expect(row?.arrivalMethod == ArrivalMethod.opportunistic, "bob's copy came from the node")
+                #expect(shownInTime, "bob sees it \(String(describing: shownAt)) after the send (bound \(bound))")
+            } when: {
+                since == .longEnoughToBeEvicted
             }
-            // Bob sees it once, whichever way it came.
+            // Bob sees it at all, whichever way it came.
             #expect(shownAt != nil, "bob, in the app and on the hub, never sees the message")
 
             await world.advance(seconds: 90, step: 5)
