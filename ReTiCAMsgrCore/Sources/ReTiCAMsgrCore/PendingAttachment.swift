@@ -50,8 +50,12 @@ public struct PendingAttachment: Equatable, Sendable {
 /// The size notes the composer shows (spec: informational, never blocking). The limits are the
 /// reference LXMF defaults: a receiving router refuses a direct delivery over 1 000 KB, and a
 /// propagation node refuses an upload over its per-sync limit of 10 240 KB (neither is announced
-/// per peer, so these are the safe assumptions).
+/// per peer, so these are the safe assumptions). The thresholds are compared against the raw
+/// attachment bytes, which slightly under-reports the packed message size (fields, headers and
+/// the signature add to it).
 public enum AttachmentSizeNote {
+    /// "ReTiCAMsgr included" holds because the library refuses an incoming direct delivery over
+    /// `LXMFNode.State.deliveryTransferLimitKB`, which defaults to 1000.
     public static let deliveryLimitBytes = 1_000_000
     public static let nodeLimitBytes = 10_240_000
     public static let overDelivery = "Over 1 MB: most recipients refuse it, ReTiCAMsgr included"
