@@ -170,6 +170,7 @@ private func keepMeshCoreSlot(_ state: inout AppFeature.State, _ identity: MeshC
 func installMeshCoreSlot(_ state: inout AppFeature.State, _ identity: MeshCoreSlotIdentity?,
                          start: Bool) -> Effect<AppFeature.Action> {
     let relayEnabled = state.relayEnabled
+    let oldID = state.node.client.endpoint.meshCore?.interfaceID
     if let old = state.node.client.endpoint.meshCore {
         state.meshCoreRetiredCounters += MeshCoreStatus.Counters(old.counters)
     }
@@ -190,8 +191,9 @@ func installMeshCoreSlot(_ state: inout AppFeature.State, _ identity: MeshCoreSl
         channelLeftOnRadio: keepRecord && state.meshCoreStatus.channelLeftOnRadio,
         channelRemoved: keepRecord && state.meshCoreStatus.channelRemoved,
         counters: state.meshCoreRetiredCounters)
-    guard identity != nil, start else { return .none }
-    return meshCore(.start)
+    let removed = radioSlotRemoved(old: oldID, new: state.node.client.endpoint.meshCore?.interfaceID)
+    guard identity != nil, start else { return removed }
+    return .concatenate(removed, meshCore(.start))
 }
 
 /// The MeshCore slot's app-side arms: turn-off acts at once, the delegates into `meshCoreStatus`

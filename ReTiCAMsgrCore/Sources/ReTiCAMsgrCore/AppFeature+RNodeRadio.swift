@@ -95,6 +95,7 @@ func finishRNodeSwap(_ state: inout AppFeature.State) -> Effect<AppFeature.Actio
 /// is the default one: no IFAC on the RNode (spec §5.8).
 func installRNodeSlot(_ state: inout AppFeature.State, _ config: RNodeDriverConfig?,
                       start: Bool) -> Effect<AppFeature.Action> {
+    let oldID = state.node.client.endpoint.rnode?.interfaceID
     if let old = state.node.client.endpoint.rnode {
         state.rnodeRetiredCounters += RNodeStatus.Counters(old.counters)
     }
@@ -104,8 +105,9 @@ func installRNodeSlot(_ state: inout AppFeature.State, _ config: RNodeDriverConf
         state.rnodeNeedsUserAction = false
     }
     state.rnodeStatus = RNodeStatus(counters: state.rnodeRetiredCounters)
-    guard config != nil, start else { return .none }
-    return .send(.node(.client(.endpoint(.rnode(.start)))))
+    let removed = radioSlotRemoved(old: oldID, new: state.node.client.endpoint.rnode?.interfaceID)
+    guard config != nil, start else { return removed }
+    return .concatenate(removed, .send(.node(.client(.endpoint(.rnode(.start))))))
 }
 
 /// The RNode slot's delegates (spec Contract 3) → `rnodeStatus`, swap completion at `.radioOffline`,

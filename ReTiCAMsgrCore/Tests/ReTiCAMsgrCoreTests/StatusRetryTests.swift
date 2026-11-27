@@ -247,6 +247,9 @@ private func failedGroupPost(_ db: any DatabaseWriter) async throws
         s.reachablePeers = [memberD]
         // What D's announce left in the library, so ReTiCA does not ask for D's path itself.
         s.node.client.learnedPeers[Data(hexString: memberD)!] = heardAnnounce
+        // And the path it left with the router: with none, the router asks for D's path at the
+        // send (reference LXMRouter.py:2104-2109, ReTiCA stale-route Task 2).
+        s.node.client.router.knownPaths.insert(Data(hexString: memberD)!)
     }
     let gate = DatabaseGate()
     await gate.hold(db)

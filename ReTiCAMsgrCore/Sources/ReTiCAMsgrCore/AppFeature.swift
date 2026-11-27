@@ -5012,6 +5012,17 @@ private func syncEndpointNodes(_ state: inout AppFeature.State)
     return (removals, added, radios)
 }
 
+/// A radio slot (Meshtastic, MeshCore, RNode) is replaced: when the old one's interface leaves for
+/// good (no radio now, or a different radio, so a different id), Transport is told
+/// `.interfaceRemoved`, which takes every route on it. A radio's routes are kept across its drops (it
+/// reconnects under its id), so its `.interfaceDisconnected` takes none; reference removes them when
+/// the interface is detached (RNS 1.6.0 Reticulum.py:886-902, then Transport.py:1141-1144). The same
+/// radio under new parameters keeps its id and its routes.
+func radioSlotRemoved(old: InterfaceID?, new: InterfaceID?) -> Effect<AppFeature.Action> {
+    guard let old, old != new else { return .none }
+    return .send(.node(.client(.endpoint(.transport(.interfaceRemoved(old))))))
+}
+
 /// `.connect` for each of `ids` (slots `syncEndpointNodes` just added, or nodes found down).
 private func connectEffects(_ ids: some Collection<InterfaceID>) -> Effect<AppFeature.Action> {
     .merge(ids.map { .send(.node(.client(.endpoint(.tcpClients(.element(id: $0, action: .connect)))))) })

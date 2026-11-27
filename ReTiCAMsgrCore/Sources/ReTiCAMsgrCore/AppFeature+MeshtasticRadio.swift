@@ -97,13 +97,15 @@ func finishMeshtasticSwap(_ state: inout AppFeature.State) -> Effect<AppFeature.
 /// counters are carried, and the per-radio status fields reset.
 func installMeshtasticSlot(_ state: inout AppFeature.State, _ config: MeshtasticDriverConfig?,
                            start: Bool) -> Effect<AppFeature.Action> {
+    let oldID = state.node.client.endpoint.meshtastic?.interfaceID
     if let old = state.node.client.endpoint.meshtastic {
         state.meshtasticRetiredCounters += MeshtasticStatus.Counters(old.counters)
     }
     state.node.client.endpoint.meshtastic = config.map { MeshtasticEndpoint.State(config: $0) }
     state.meshtasticStatus = MeshtasticStatus(counters: state.meshtasticRetiredCounters)
-    guard config != nil, start else { return .none }
-    return .send(.node(.client(.endpoint(.meshtastic(.start)))))
+    let removed = radioSlotRemoved(old: oldID, new: state.node.client.endpoint.meshtastic?.interfaceID)
+    guard config != nil, start else { return removed }
+    return .concatenate(removed, .send(.node(.client(.endpoint(.meshtastic(.start))))))
 }
 
 /// The radio's delegates (spec Contract 3) → `MeshtasticStatus`, swap completion at

@@ -1392,6 +1392,19 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
 ///     empty after restart → deliverySend finds no cost → message is sent without a stamp →
 ///     reconstructed.stamp is nil → second #expect fails.
 ///   These mutations kill different assertions, confirming there is no shared vacuity.
+/// A send to a peer whose path this session has not heard: the router asks for the path at once and,
+/// with nobody answering, sends pathless when the 7 s path wait runs out (reference LXMF
+/// `handle_outbound`, LXMRouter.py:2104-2109, then the pathless attempt, :3137-3143; ReTiCA
+/// stale-route Task 2). Waits (up to 30 s, for a stamp search) until the router holds the copy, then
+/// runs the store's clock past the wait.
+@MainActor private func sendPathlessAfterThePathWait(_ store: TestStoreOf<AppFeature>, _ clock: TestClock<Duration>) async {
+    let held = await mcEventually(store, timeout: .seconds(30)) {
+        !store.state.node.client.router.pendingDeliveries.isEmpty
+    }
+    #expect(held, "the router never took the send")
+    await clock.advance(by: .seconds(8))
+}
+
 @MainActor @Test func peerStampCostSurvivesRestartAndIsSpent() async throws {
     let db = try AppDatabase.makeInMemory()
     let me = Identity()
@@ -1419,7 +1432,8 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     try await insertConversationRow(db, with: peerDeliveryHex)
 
     // --- Session 2: restart — new store, same DB ---
-    let store2 = makeStore(db, identity: me, destinations: .database(db, clock: TestClock())) { s in
+    let clock = TestClock()
+    let store2 = makeStore(db, identity: me, clock: clock, destinations: .database(db, clock: TestClock())) { s in
         s.openPeerHex = peerDeliveryHex
         s.draft = "hi"
         s.reachablePeers.insert(peerDeliveryHex)
@@ -1438,10 +1452,11 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     // `.sendTapped` → `deliverySend` starts an async stamp search → completes → `.router(.send)`
     // → `.sendOpportunistic` delegate fires.
     await store2.send(.sendTapped)
-    var opportunisticPayload: Data?
     // The stamp is a real proof-of-work search, bounded by its cost (8: a few hundred hashes on
     // average). It usually ends in milliseconds, but on a loaded machine it outran the default 1 s
     // (seen 2026-11-18), so the wait is for the work itself, up to 30 s.
+    await sendPathlessAfterThePathWait(store2, clock)
+    var opportunisticPayload: Data?
     await store2.receive({ action in
         if case let .node(.client(.router(.delegate(.sendOpportunistic(dest, payload, _))))) = action,
            dest == peerDeliveryHash {
@@ -1499,7 +1514,8 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
             "the received ticket must be written, one row for the peer")
 
     // --- Session 2: relaunch on the same DB ---
-    let store2 = makeStore(db, identity: me) { s in
+    let clock = TestClock()
+    let store2 = makeStore(db, identity: me, clock: clock) { s in
         s.openPeerHex = peerHex
         s.draft = "hi"
         s.reachablePeers.insert(peerHex)
@@ -1514,6 +1530,7 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     await store2.skipReceivedActions(strict: false)
 
     await store2.send(.sendTapped)
+    await sendPathlessAfterThePathWait(store2, clock)
     var opportunisticPayload: Data?
     await store2.receive { action in
         if case let .node(.client(.router(.delegate(.sendOpportunistic(dest, payload, _))))) = action,
@@ -5201,6 +5218,9 @@ let heardAnnounce = LXMFNode.LearnedPeer(displayName: nil, stampCost: nil, suppo
         // What C's announce left in the library: reachable means heard, so ReTiCA knows C's stamp
         // cost and sends without first asking for C's path.
         s.node.client.learnedPeers[Data(hexString: memberC)!] = heardAnnounce
+        // And the path it left with the router: with none, the router asks for C's path at the
+        // send (reference LXMRouter.py:2104-2109, ReTiCA stale-route Task 2).
+        s.node.client.router.knownPaths.insert(Data(hexString: memberC)!)
         s.$displayName.withLock { $0 = "Ada" }
     }
     let sent = await groupSends(store, .createGroup(name: "Mutual Aid", members: [memberC, memberD]), count: 1)

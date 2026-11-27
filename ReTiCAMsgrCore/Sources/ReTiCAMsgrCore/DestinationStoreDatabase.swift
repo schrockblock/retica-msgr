@@ -45,7 +45,8 @@ extension DestinationStore {
             expire: { cutoffs in await buffer.expire(cutoffs) },
             flush: { await buffer.flush() },
             ingest: { announce in await buffer.ingest(announce) },
-            loadPage: { after, limit in await buffer.loadPage(after: after, limit: limit) }
+            loadPage: { after, limit in await buffer.loadPage(after: after, limit: limit) },
+            removePaths: { removed in await buffer.removePaths(removed) }
         )
     }
 }
@@ -64,6 +65,10 @@ actor DestinationStoreBuffer {
     private var pending: [Data: Record] = [:]
     /// Announces for `ingest`, in arrival order.
     private var pendingIngests: [AnnounceIngest] = []
+    /// Paths Transport removed whose save may still arrive (`removePaths`): the next save of exactly
+    /// that path has its learned part dropped, once. One per destination, the latest removed;
+    /// forgotten once past the learned cutoff (`expire`).
+    private var removedPaths: [Data: LearnedDestination] = [:]
     private var timer: Task<Void, Never>?
     /// Flushes are serial: one that starts while another writes waits for it.
     private var writing = false
@@ -90,7 +95,13 @@ actor DestinationStoreBuffer {
 
     func save(_ incoming: [DestinationStore.Record]) {
         var table = pending
-        for record in incoming {
+        for var record in incoming {
+            // A save of a path Transport has since removed: it lost the race with the removal.
+            if let learned = record.learned, removedPaths[record.hash] == learned {
+                removedPaths[record.hash] = nil
+                record.learned = nil
+                if record.isEmpty { continue }
+            }
             if var held = table[record.hash] {
                 held.absorb(record)
                 table[record.hash] = held
@@ -173,7 +184,79 @@ actor DestinationStoreBuffer {
         return byHash
     }
 
+    /// Deletes the path rows Transport removed (`DestinationStore.removePaths`), leaving the known and
+    /// peer rows, so a later load (a working-set load, a relaunch) does not bring a culled route
+    /// back. Order-independent against `save`, as the library's contract asks:
+    ///  - the buffered learned part goes first, when it is the removed path or older, so no flush
+    ///    writes it afterwards;
+    ///  - the stored path is deleted when it is the removed one or older; a newer route stays;
+    ///  - the removed path is remembered unless its save is known to have landed (buffered, or
+    ///    stored as it is), and the next save of exactly that path loses its learned part, once.
+    /// The delete runs as a write, after any flush already writing (`writing`), so a batch taken from
+    /// the buffer before this call cannot land after it.
+    func removePaths(_ removed: [DestinationStore.Record]) async {
+        var gone: [Data: LearnedDestination] = [:]
+        for record in removed {
+            if let learned = record.learned { gone[record.hash] = learned }
+        }
+        guard !gone.isEmpty else { return }
+        var table = pending
+        var landed = Set<Data>()
+        for (hash, path) in gone {
+            guard var held = table[hash], let buffered = held.learned,
+                  buffered == path || buffered.learnedAt < path.learnedAt else { continue }
+            if buffered == path { landed.insert(hash) }
+            held.learned = nil
+            table[hash] = held.isEmpty ? nil : held
+        }
+        pending = table
+        var remembered = removedPaths
+        for (hash, path) in gone where !landed.contains(hash) { remembered[hash] = path }
+        removedPaths = remembered
+
+        while writing {
+            await withCheckedContinuation { waiting.append($0) }
+        }
+        writing = true
+        let targets = gone
+        let stored = (try? await database.write { db -> Set<Data> in
+            var matched = Set<Data>()
+            for (hash, path) in targets {
+                let hex = hash.hexString
+                guard let row = try LearnedDestinationRow.where({ $0.destinationHashHex.in([hex]) }).fetchOne(db)
+                else { continue }
+                let same = LearnedDestinationRow(hash: hash, destination: path).map { Self.samePath(row, $0) } ?? false
+                if same || row.learnedAt < path.learnedAt {
+                    try LearnedDestinationRow.where { $0.destinationHashHex.in([hex]) }.delete().execute(db)
+                }
+                if same { matched.insert(hash) }
+            }
+            return matched
+        }) ?? []
+        if !stored.isEmpty {
+            var remembered = removedPaths
+            for hash in stored where remembered[hash] == gone[hash] { remembered[hash] = nil }
+            removedPaths = remembered
+        }
+        writing = false
+        let resumed = waiting
+        waiting = []
+        for continuation in resumed { continuation.resume() }
+    }
+
+    /// The same path as stored: every column equal, `learnedAt` to the millisecond, and the unused
+    /// `ratchetHex` ignored (older builds wrote it).
+    private static func samePath(_ stored: LearnedDestinationRow, _ removed: LearnedDestinationRow) -> Bool {
+        var aligned = removed
+        aligned.learnedAt = stored.learnedAt
+        aligned.ratchetHex = stored.ratchetHex
+        return aligned == stored && abs(stored.learnedAt.timeIntervalSince(removed.learnedAt)) < 0.001
+    }
+
     func expire(_ cutoffs: DestinationStore.Cutoffs) async {
+        // A removed path past the learned cutoff no longer waits for its save: one that lands now is
+        // expired by the next sweep. This bounds the memory.
+        removedPaths = removedPaths.filter { $0.value.learnedAt >= cutoffs.learnedBefore }
         await flush()
         _ = try? await database.write { db in
             try LearnedDestinationRow.where { $0.learnedAt < cutoffs.learnedBefore }.delete().execute(db)

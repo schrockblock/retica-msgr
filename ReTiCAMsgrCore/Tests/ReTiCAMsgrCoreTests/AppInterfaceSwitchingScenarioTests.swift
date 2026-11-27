@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 import ComposableArchitecture
+import SQLiteData
 import ReTiCA
 @testable import ReTiCAMsgrCore
 
@@ -35,8 +36,8 @@ import ReTiCA
 //      dispatcher.py:147-151), modelled ON in AppWorld (`propagatedPushesEnabled`); it wakes a
 //      backgrounded iPhone (`.pushWake`: redial, and so (a)) and makes a foreground one sync.
 //
-// Findings are wrapped where they fail, each expectation in its own wrapper, so a fix surfaces.
-// IS-1 is the library's finding (ReTiCA InterfaceSwitchingTests); here it is the app manifestation.
+// IS-1, the library's finding (ReTiCA InterfaceSwitchingTests), was the app manifestation here;
+// it is fixed (see the note in the suite), and these expectations are no longer wrapped.
 
 @MainActor
 @Suite(.serialized)
@@ -68,49 +69,12 @@ struct AppInterfaceSwitchingScenarioTests {
         var testDescription: String { rawValue }
     }
 
-    /// IS-1 in the app. One string for every wrapper of a short message that never leaves by the hub.
-    ///
-    /// The cause has five parts, each a difference from reference (four from ReTiCA final review F2,
-    /// (e) from a simulated fix in its fix wave). A fix that only culls the route and clears
-    /// knownPaths, without (c) to (e), resends at about 37 s in `justNow` (past 32 s; reference meets
-    /// it through (d)) and at about 17 s after the eviction (past 5 s; reference meets it through
-    /// (e)) [both seen with a simulated fix in the library]; those wrappers then stay recorded while
-    /// the others surface, which is a correct failure.
-    static let staleLANShortMessage: Comment = """
-        IS-1 (app manifestation): Alice's Mac never sends the short message to Bob by the hub. \
-        Cause, in ReTiCA: (a) it never removes a route whose interface went (Transport.swift:\
-        1411-1427), where reference RNS culls it within 5 s (Transport.py:1141-1144); (b) the \
-        router's knownPaths is never told that Transport dropped a route (no path-removed delegate, \
-        Transport.swift:785-840; the age-only expiry sweep, :2207-2223, tells nobody either), so the \
-        opportunistic retry resends on the held route and asks for no path while knownPaths holds \
-        Bob (LXMFRouter.swift:1147-1155), where reference asks Transport.has_path at every attempt \
-        (LXMRouter.py:3111); Transport sends each copy into the departed LAN peer \
-        (Transport.swift:1307) or, once it is evicted, fails it .interfaceUnavailable (:1275-1278), \
-        and nothing consumes that .sendFailed (TransportEndpoint.swift:710-711; in ReTiCAMsgr only a \
-        trace line, SendTrace.swift:213); (c) a pathless retry waits out the whole 7 s even when its \
-        path is answered at once (LXMFRouter.swift:1150-1151), where reference sends on the next 4 s \
-        pass (attempt_due, LXMRouter.py:2014); (d) for a peer that left seconds ago, reference's time \
-        comes from dropping and rediscovering a path two attempts were sent on \
-        (LXMRouter.py:3120-3135), not from the cull; (e) an opportunistic send with no known path asks \
-        for none until its 10 s retry (LXMFRouter.swift:1383-1392), where reference asks at once \
-        (LXMRouter.py:2105-2108). The app adds no re-home: an auto: departure \
-        neither re-announces nor requests a path (AppFeature.swift:2046-2082; \
-        radioDownAnnounceTargets returns [] for a non-LoRa id, :1323), and the open chat's Send gate \
-        still admits Bob, so pathRequestIfUnreachable (AppFeature.swift:765-769) never fires. The \
-        message is only stored on the node (20 s).
-        """
-
-    /// IS-1 seen in the route: a minute after Alice's Mac evicted Bob's LAN peer, its route to him
-    /// is still the LAN's, stranded. Reference has culled it within 5 s. Wrapped rather than
-    /// asserted as a premise, so a fix that culls the route surfaces here ("Known issue was not
-    /// recorded") instead of failing the premise (ReTiCA final review F1).
-    static let staleLANRouteKept: Comment = """
-        IS-1 (route): a minute after Alice's Mac evicted Bob's LAN peer, its route to Bob is still \
-        the LAN's, stranded on the gone auto: interface; ReTiCA never removes a route whose \
-        interface went (Transport.swift:1411-1427), where reference RNS culls it within 5 s of the \
-        interface going (Transport.py:1141-1144; the AutoInterface peer leaves Transport at its \
-        timeout, AutoInterface.py:687-703)
-        """
+    // IS-1 (was): these scenarios carried 28 `withKnownIssue` wrappers (one per failing
+    // expectation) while ReTiCA kept a route whose interface went and its router resent on it. Fixed
+    // in ReTiCA fix/stale-route (Transport culls a departed spawned interface's routes and reports
+    // them; the LXMF router checks the path at every attempt, asks at once with none, drops and
+    // rediscovers after two attempts on one path, and sends when the path arrives). With the fix
+    // every wrapper surfaced; they are plain expectations now, and each fails on ReTiCA 7d4e300.
 
     /// Slack on the push bound for what follows a push before the person sees it: the woken app's
     /// redial and the hand-in of the pushed packet (Bob's row), and then the proof's way back across
@@ -169,8 +133,7 @@ struct AppInterfaceSwitchingScenarioTests {
         #expect(closed, "bob's app never closed its hub connection")
         if since == .longEnoughToBeEvicted {
             // The premise is the eviction (and the LAN route before he slept, checked by
-            // `onTheLANWithTheChatOpen`). That the route is still the LAN's, stranded, a minute
-            // later is IS-1 itself, so it is wrapped, not a premise (final review F1).
+            // `onTheLANWithTheChatOpen`); the route is then culled (was IS-1).
             let evicted = await world.advance(upTo: 40) { alice.lanPeerCount == 0 }
             #expect(evicted, "alice's Mac still holds bob's LAN peer 40 s after his phone slept")
             await world.advance(seconds: 20)
@@ -186,14 +149,12 @@ struct AppInterfaceSwitchingScenarioTests {
                 "premise: Send is disabled in alice's open chat")
     }
 
-    /// The IS-1 route expectation after the eviction: reference has no LAN route to Bob by now.
+    /// The route after the eviction: reference has no LAN route to Bob by now (was IS-1).
     private static func expectRouteCulled(_ alice: Phone, _ bob: Phone) async {
         let medium = await alice.routeMedium(to: bob)
         let stranded = await alice.routeIsStranded(to: bob)
         print("MEASURE route after eviction \(String(describing: medium)) stranded \(stranded)")
-        withKnownIssue(staleLANRouteKept) {
-            #expect(medium != .lan, "alice's route to bob is still the LAN's (stranded \(stranded))")
-        }
+        #expect(medium != .lan, "alice's route to bob is still the LAN's (stranded \(stranded))")
     }
 
     // MARK: 1. The reported bug
@@ -223,11 +184,12 @@ struct AppInterfaceSwitchingScenarioTests {
     /// the scenario asserts what the person sees: Bob has it by 20 s, Alice's row is Delivered by
     /// 32 s (no push precedes it there, so no `afterThePush`).
     ///
-    /// Measured: never pushed (IS-1); stored on the node at 20 s. With the watcher, Bob has it at
-    /// 20 s, from the node. With `.watchesStore` only, the wake's redial also announces in full
-    /// (ruling R9), the world's hub passes it on, Alice's route moves to the hub, and her 4th
-    /// attempt is Delivered at 30 s (the rescue). With `.watchesStoreBindsQuietAnnounces` that
-    /// announce is quiet and her row stays Stored.
+    /// Measured with the stale-route fix (ReTiCA fix/stale-route): `longEnoughToBeEvicted` pushed and
+    /// Delivered at 0 s (the route was culled; the send asks at once and the hub answers). `justNow`
+    /// pushed at 20 s (the third attempt drops and rediscovers the path) and, at the same attempt,
+    /// stored on the node (the propagation hand-off, ReTiCA Task 2 concern M4); Bob has it and
+    /// Alice's row is Delivered at 20 s in every hub setup. Before the fix it was never pushed
+    /// (IS-1) and only stored on the node at 20 s.
     @Test(arguments: Since.allCases, HubSetup.allCases)
     func aMessageFromAMacToAPhoneThatWentToSleepOnTheSameWiFiIsPushed(_ since: Since, hub: HubSetup) async throws {
         try await withMainSerialExecutor {
@@ -260,12 +222,8 @@ struct AppInterfaceSwitchingScenarioTests {
             let announces = world.announcesSent(by: bob)
             print("MEASURE asleep \(since) \(hub) pushed \(pushed) after \(pushedAfter) stored \(String(describing: storedAt)) delivered \(String(describing: deliveredAt)) shown \(String(describing: shownAt)) wakes \(bob.propagatedPushesReceived - wakesBefore) bobAnnounces full +\(announces.full - announcesBefore.full) quiet +\(announces.quiet - announcesBefore.quiet) route \(String(describing: await alice.routeMedium(to: bob))) stranded \(await alice.routeIsStranded(to: bob))")
             if pushExpected {
-                withKnownIssue(Self.staleLANShortMessage) {
-                    #expect(pushed, "the hub pushed nothing for bob in 120 s")
-                }
-                withKnownIssue(Self.staleLANShortMessage) {
-                    #expect(pushed && pushedAfter <= bound, "pushed \(pushedAfter) after the send (bound \(bound))")
-                }
+                #expect(pushed, "the hub pushed nothing for bob in 120 s")
+                #expect(pushed && pushedAfter <= bound, "pushed \(pushedAfter) after the send (bound \(bound))")
             }
 
             // Bob's phone gets the pushes and the woken app takes them in.
@@ -279,28 +237,16 @@ struct AppInterfaceSwitchingScenarioTests {
             // then (a)).
             let shownBound: Duration = pushExpected ? bound + Self.afterThePush : .seconds(20)
             let shownInTime = shownAt.map { $0 <= shownBound } ?? false
-            withKnownIssue(Self.staleLANShortMessage) {
-                #expect(shownInTime, "bob's sleeping phone shows it \(String(describing: shownAt)) after the send (bound \(shownBound))")
-            } when: {
-                pushExpected
-            }
+            #expect(shownInTime, "bob's sleeping phone shows it \(String(describing: shownAt)) after the send (bound \(shownBound))")
             // Alice's row is Delivered within the bound. Where a push is expected, plus the proof's
             // way back (`afterThePush`; Delivered follows the push and the woken app's proof, so the
             // push bound alone asks for better than reference, final review F6). Where none is
             // (`justNow` with a store watcher), Bob is awake and the copy and its proof cross his
             // live socket, so the plain bound: the slack there would accept a fix that only culls
-            // and resends at about 37 s (seen with a simulated fix; `staleLANShortMessage`). In
-            // `justNow` with `.watchesStore` this passes by the rescue: the wake's redial announces in
-            // full (ruling R9, binding rule of rns-push b841395), the world's ReTiCA hub passes it on,
-            // and Alice's next attempt goes by the hub. It rests on the world never ending the wake
-            // hold.
+            // and resends at about 37 s (seen with a simulated fix before IS-1 was fixed).
             let deliveredBound = pushExpected ? bound + Self.afterThePush : bound
             let deliveredInTime = deliveredAt.map { $0 <= deliveredBound } ?? false
-            withKnownIssue(Self.staleLANShortMessage) {
-                #expect(deliveredInTime, "alice's row Delivered \(String(describing: deliveredAt)) after the send (bound \(deliveredBound))")
-            } when: {
-                !(since == .justNow && hub == .watchesStore)
-            }
+            #expect(deliveredInTime, "alice's row Delivered \(String(describing: deliveredAt)) after the send (bound \(deliveredBound))")
 
             // Bob opens the app: whatever way it came, he sees it once.
             await bob.foreground()
@@ -334,13 +280,9 @@ struct AppInterfaceSwitchingScenarioTests {
     /// TCPConnection.swift:93-107); the app redials off the Wi-Fi (:80), and a phone registered with
     /// a hub that binds on full announces only announces in full on that reconnect (ruling R9,
     /// AnnounceGovernorSettings.swift:86-99), which re-homes Alice's route onto the hub, as the
-    /// woken phone's announce does in scenario 1's `watchesStore` cases. So "never Delivered" here
-    /// is person-visible IS-1 where the LAN goes quiet while the hub socket survives (the causes
-    /// above), and for a walk-off only where the reconnect announce is quiet and not passed on: a
-    /// recipient that is unregistered, or behind a hub that binds quiet announces
-    /// (`binds_path_responses`). A registered phone walking off the Wi-Fi to a full-only hub is
-    /// likely rescued after up to about 29 s of dead socket plus a dial; unmodelled, see AppWorld's
-    /// LAN limits.
+    /// woken phone's announce does in scenario 1's `watchesStore` cases. Before the stale-route fix
+    /// this was "never Delivered" (IS-1); measured with it: Delivered at 20 s (`justNow`) and 0 s
+    /// (`longEnoughToBeEvicted`), over the hub. A walk-off is unmodelled, see AppWorld's LAN limits.
     @Test(arguments: Since.allCases)
     func aMessageToAPhoneWhoseLANWentQuietWhileItsHubConnectionStayedUpArrivesOverTheHub(_ since: Since) async throws {
         try await withMainSerialExecutor {
@@ -349,8 +291,7 @@ struct AppInterfaceSwitchingScenarioTests {
 
             world.leaveLAN(bob)
             if since == .longEnoughToBeEvicted {
-                // The premise is the eviction at both ends; the route still being the LAN's a
-                // minute later is IS-1 itself, so it is wrapped (final review F1).
+                // The premise is the eviction at both ends; the route is then culled (was IS-1).
                 let evicted = await world.advance(upTo: 40) { alice.lanPeerCount == 0 && bob.lanPeerCount == 0 }
                 #expect(evicted, "the apps still hold each other as LAN peers 40 s after bob left")
                 await world.advance(seconds: 20)
@@ -375,26 +316,16 @@ struct AppInterfaceSwitchingScenarioTests {
             let bound: Duration = since == .justNow ? .seconds(32) : .seconds(5)
             let row = try await bob.rows(withBody: text).first
             print("MEASURE lanQuiet \(since) delivered \(delivered) after \(took) status \(String(describing: try await alice.status(of: hash))) shown \(String(describing: shownAt)) arrival \(String(describing: row?.arrivalMethod)) wakes \(bob.propagatedPushesReceived - wakesBefore) carried \(world.dataPacketsCarried(to: bob).count - carriedBefore)")
-            withKnownIssue(Self.staleLANShortMessage) {
-                #expect(delivered, "alice's row never showed Delivered")
-            }
-            withKnownIssue(Self.staleLANShortMessage) {
-                #expect(delivered && took <= bound, "delivered \(took) after the send (bound \(bound))")
-            }
-            withKnownIssue(Self.staleLANShortMessage) {
-                #expect(world.dataPacketsCarried(to: bob).count > carriedBefore,
-                        "alice's message did not reach bob over his hub socket")
-            }
+            #expect(delivered, "alice's row never showed Delivered")
+            #expect(delivered && took <= bound, "delivered \(took) after the send (bound \(bound))")
+            #expect(world.dataPacketsCarried(to: bob).count > carriedBefore,
+                    "alice's message did not reach bob over his hub socket")
             // Bob, in the app, has it within the bound. In `justNow` he has it at 20 s by the
             // "propagated" push's sync ((c)) before a reference-faithful Mac's copy (about 28 s)
             // would reach him, so that case passes either way; in `longEnoughToBeEvicted` reference
             // reaches him in 5 s.
             let shownInTime = shownAt.map { $0 <= bound } ?? false
-            withKnownIssue(Self.staleLANShortMessage) {
-                #expect(shownInTime, "bob sees it \(String(describing: shownAt)) after the send (bound \(bound))")
-            } when: {
-                since == .longEnoughToBeEvicted
-            }
+            #expect(shownInTime, "bob sees it \(String(describing: shownAt)) after the send (bound \(bound))")
             // Bob sees it at all, whichever way it came.
             #expect(shownAt != nil, "bob, in the app and on the hub, never sees the message")
 
@@ -551,6 +482,57 @@ struct AppInterfaceSwitchingScenarioTests {
             await world.advance(seconds: 90, step: 5)
             #expect(try await bob.rows(withBody: text).count == 1, "bob sees the message more than once")
             #expect(try await alice.status(of: hash) != MessageStatus.failed, "alice is told it failed")
+            await world.shutDown()
+        }
+    }
+
+    // MARK: 6. A restart after the cull
+
+    /// As scenario 2 (`longEnoughToBeEvicted`): Bob's LAN goes quiet, and a minute later Alice's Mac
+    /// has culled its LAN route to him. Then Alice's app restarts (quit and launched again). The
+    /// culled route must not come back from her database (ReTiCA `DestinationStore.removePaths`,
+    /// implemented by the app's store): her database holds no LAN route to Bob before the quit, and
+    /// right after the launch her route to Bob is not the LAN's. She opens the chat and writes to
+    /// him, and her row shows Delivered within 5 s, over the hub. Reference loads no path whose
+    /// interface is gone (Transport.py:555, 565), and it had culled this one anyway.
+    @Test func aRouteCulledBeforeTheMacRestartsDoesNotComeBackFromItsDatabase() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await Self.net()
+            await Self.onTheLANWithTheChatOpen(world, alice, bob)
+
+            world.leaveLAN(bob)
+            let evicted = await world.advance(upTo: 40) { alice.lanPeerCount == 0 && bob.lanPeerCount == 0 }
+            #expect(evicted, "the apps still hold each other as LAN peers 40 s after bob left")
+            await world.advance(seconds: 20)
+            #expect(await alice.routeMedium(to: bob) != .lan, "premise: alice's Mac still holds the LAN route")
+            let hex = bob.address.hexString
+            let storedRoute = try await alice.database.read { db in
+                try LearnedDestinationRow.where { $0.destinationHashHex.eq(hex) }.fetchOne(db)?.interfaceId
+            }
+            print("MEASURE restart stored route before the quit \(String(describing: storedRoute))")
+            #expect(storedRoute?.hasPrefix("auto:") != true,
+                    "alice's database still holds the culled LAN route (\(String(describing: storedRoute)))")
+
+            await alice.quit()
+            alice.startNewProcess()
+            await alice.launch()
+            let medium = await alice.routeMedium(to: bob)
+            print("MEASURE restart route after the launch \(String(describing: medium)) stranded \(await alice.routeIsStranded(to: bob))")
+            #expect(medium != .lan, "the culled LAN route came back at the restart")
+
+            await alice.openChat(with: bob)
+            let carriedBefore = world.dataPacketsCarried(to: bob).count
+            let hash = try await alice.send("after the restart", to: bob)
+            let sentAt = world.elapsed
+            let delivered = try await world.advance(upTo: 30) { try await alice.status(of: hash) == MessageStatus.delivered }
+            let took = world.elapsed - sentAt
+            print("MEASURE restart delivered \(delivered) after \(took) route \(String(describing: await alice.routeMedium(to: bob)))")
+            #expect(delivered, "alice's message after the restart never showed Delivered")
+            #expect(took <= .seconds(5), "delivered \(took) after the send (bound 5 s)")
+            #expect(world.dataPacketsCarried(to: bob).count > carriedBefore, "the message did not go by the hub")
+
+            await world.advance(seconds: 60, step: 5)
+            #expect(try await bob.rows(withBody: "after the restart").count == 1, "bob does not see it once")
             await world.shutDown()
         }
     }
