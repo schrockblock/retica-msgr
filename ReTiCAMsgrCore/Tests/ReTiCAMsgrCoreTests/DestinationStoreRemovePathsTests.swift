@@ -127,6 +127,67 @@ private func stored(_ db: any DatabaseWriter)
         #expect(try await stored(db).learned.count == 1, "the path learned again was dropped")
     }
 
+    /// Review I1: A is removed before its save lands, so it is remembered. Then B is learned,
+    /// written, and removed: B's save landed, so nothing is remembered for B, and A's memory must
+    /// stay (ReTiCA DestinationStore.swift:123-125). A's late save then brings nothing back.
+    @Test func anOlderRemovedPathStaysRememberedWhenALaterStoredOneIsRemoved() async throws {
+        let db = try AppDatabase.makeInMemory()
+        let store = DestinationStore.database(db, clock: TestClock())
+        let a = path(t0)
+        let b = path(t0 + 10, on: "auto:fe80::2%en0")
+        await store.removePaths([Record(hash: hash, learned: a)])
+        await store.save([Record(hash: hash, learned: b)])
+        await store.flush()
+        await store.removePaths([Record(hash: hash, learned: b)])
+        #expect(try await stored(db).learned.isEmpty, "premise: B was not removed")
+
+        await store.save([Record(hash: hash, learned: a)])
+        await store.flush()
+        #expect(try await stored(db).learned.isEmpty, "A's late save brought the culled route back")
+    }
+
+    /// Review M3: the date column keeps milliseconds. A stored route learned within a millisecond of
+    /// the removed one may be the newer of the two, so it is kept.
+    @Test func aStoredRouteWithinAMillisecondOfTheRemovedOneIsKept() async throws {
+        let db = try AppDatabase.makeInMemory()
+        let store = DestinationStore.database(db, clock: TestClock())
+        await store.save([Record(hash: hash, learned: path(t0, on: "tcp:hub:4242", hops: 2))])
+        await store.flush()
+        await store.removePaths([Record(hash: hash, learned: path(t0 + 0.000_4))])
+        #expect(try await stored(db).learned.map(\.interfaceId) == ["tcp:hub:4242"],
+                "a route too close in time to tell was deleted as older")
+    }
+
+    /// A save of the removed path that arrives while the removal's delete is still waiting for the
+    /// database is the late save too: dropped, once.
+    @Test func aSaveArrivingWhileTheDeleteRunsIsDropped() async throws {
+        let db = try AppDatabase.makeInMemory()
+        let store = DestinationStore.database(db, clock: TestClock())
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let holder = BlockingHolder {
+            try db.write { _ in
+                entered.signal()
+                release.wait()
+            }
+        }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { entered.wait(); continuation.resume() }
+        }
+        let removing = Task { await store.removePaths([Record(hash: hash, learned: path(t0))]) }
+        try await Task.sleep(for: .milliseconds(200))
+        await store.save([Record(hash: hash, learned: path(t0))])
+        release.signal()
+        try await holder.finished()
+        await removing.value
+        await store.flush()
+        #expect(try await stored(db).learned.isEmpty, "the save that arrived during the delete was written")
+
+        await store.save([Record(hash: hash, learned: path(t0))])
+        await store.flush()
+        #expect(try await stored(db).learned.count == 1, "the path learned again afterwards was dropped")
+    }
+
     /// The memory is bounded: past the learned cutoff a removed path is forgotten, and a save of it
     /// is written (the next sweep expires it).
     @Test func aRemovedPathIsForgottenPastTheLearnedCutoff() async throws {

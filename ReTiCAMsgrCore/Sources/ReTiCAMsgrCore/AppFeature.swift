@@ -398,8 +398,10 @@ public struct AppFeature {
         /// this as well as `openPeerHex`. Set by opening or starting a conversation and
         /// `.chatAppeared`, cleared by `.closeConversation` and `.chatDisappeared`. Session-only.
         public var chatVisible = false
-        // The Send gate: peers a send would route to right now (live learned path; from pathLearned
-        // and seedReachablePeers). A peer outside it gets a path request on receipt / open
+        // The Send gate: peers a path was heard to this session (from pathLearned, a load with a usable
+        // path, and seedReachablePeers). A removed route does not take a peer out: its send still
+        // works, the router asking for the path (`pathRequestIfUnreachable`'s doc). A peer outside it
+        // gets a path request on receipt / open
         // (`pathRequestIfUnreachable`); the answer lands here via pathLearned. Session-only.
         public var reachablePeers: SplitSet<String> = []
         /// The peers of interest (stage 3, working set), lowercase hex: every peer the database
@@ -757,8 +759,14 @@ public struct AppFeature {
 
         /// A path request for `hex` when the Send gate does not admit it yet, else `.none`.
         ///
-        /// The gate stays "a send would route right now" (2026-08-22 unlock-send design): this does
-        /// not widen it, it asks the network for the path that would satisfy it. The answer is an
+        /// The gate is "a path to this peer was heard this session" (2026-08-22 unlock-send design):
+        /// admitted on a learned path or a load with a usable one, and never shrunk when Transport
+        /// removes the route (a LAN peer's departure, a radio removed, an expiry). A peer whose route
+        /// was culled stays sendable on purpose: the send still works, because the LXMF router checks
+        /// the path at every attempt and, with none, asks for it at once and sends when it arrives
+        /// (ReTiCA stale-route fix; reference LXMRouter.py:2104-2109, 3110-3143). Shrinking the gate
+        /// would disable Send with nothing asking for the path. This does not widen the gate; it asks
+        /// the network for the path that would satisfy it. The answer is an
         /// announce (path response) → `.pathLearned` → `reachablePeers`, the existing unlock. Used
         /// where the app learns a peer exists but may hold no path to it: a received message (the
         /// sender needs a path to us, not the reverse) and opening a conversation (after a relaunch).
@@ -1144,6 +1152,9 @@ public struct AppFeature {
         /// A guard for the case where the load's dispatch runs before the write commits (TCA does not
         /// order the two); the tests pin only the outcome, the copy going out.
         case _dispatchCommittedGroupCopies(groupHex: String, members: Set<String>)
+        /// Internal: the TCP listener slot was sent `.stop` (`syncListenerSlot`); now it is dropped,
+        /// or replaced on the port the setting holds now.
+        case _listenerSlotStopped
         /// Internal: `unblockPeer` removed the block on this sender (hex), after the write. What
         /// the block held back is tried again: their unverified rows are re-checked (if their
         /// identity is known) and their verified posts waiting for a group are tried again.
@@ -2871,6 +2882,15 @@ public struct AppFeature {
                 let loaded = hashes.filter { transport.rowsLoaded(for: $0) }
                 let admit = admitLoadedPeers(&state, loaded)
                 return .merge(.send(.node(.client(.endpoint(.transport(.addToWorkingSet(hashes)))))), admit)
+
+            case ._listenerSlotStopped:
+                // The setting as it is now: it may have changed again while the stop ran. A slot
+                // already back up (a sync since kept it and a start reached it) is left alone.
+                let wanted = state.listenEnabled ? UInt16(exactly: state.listenPort) : nil
+                guard let slot = state.node.client.endpoint.tcpServer, slot.interface.status == .stopped,
+                      slot.connInterfaces.isEmpty, slot.interface.port != wanted else { return .none }
+                state.node.client.endpoint.tcpServer = wanted.map { TCPServerEndpoint.State(port: $0) }
+                return .none
 
             case let ._dispatchCommittedGroupCopies(groupHex, members):
                 let reachable = members.filter { state.reachablePeers.contains($0) }
@@ -4962,14 +4982,9 @@ private func syncEndpointNodes(_ state: inout AppFeature.State)
     let bleEnabled = state.bleEnabled
 
     // Add or remove the listener slot to match the current setting. Preserve an already-running
-    // listener on the same port rather than re-binding on every re-dial.
-    if listenEnabled, let listenPort {
-        if state.node.client.endpoint.tcpServer?.interface.port != listenPort {
-            state.node.client.endpoint.tcpServer = TCPServerEndpoint.State(port: listenPort)
-        }
-    } else {
-        state.node.client.endpoint.tcpServer = nil
-    }
+    // listener on the same port rather than re-binding on every re-dial. A slot that goes (turned
+    // off, or a new port) is stopped first: see `syncListenerSlot`.
+    let listenerRemoval = syncListenerSlot(&state, wantedPort: listenEnabled ? listenPort : nil)
 
     // A fresh connect attempt clears any stale Bluetooth alert (A5): the user may have resolved
     // the permission and is retrying; the library re-emits if the adapter is still unavailable.
@@ -5008,8 +5023,33 @@ private func syncEndpointNodes(_ state: inout AppFeature.State)
 
     let removals: Effect<AppFeature.Action> = .merge(stale.map {
         .send(.node(.client(.endpoint(.removeTCPClient($0)))))
-    } + [bleRemoval, autoRemoval])
+    } + [bleRemoval, autoRemoval, listenerRemoval])
     return (removals, added, radios)
+}
+
+/// Makes the TCP listener slot follow the setting (`wantedPort`: the port to listen on, nil for no
+/// listener). A slot on the wanted port is kept. A slot that must go (turned off, or another port) is
+/// replaced at once when it has nothing running (never started, or already stopped, and no accepted
+/// connection); otherwise its interface is sent `.stop` first, which reports every accepted
+/// connection disconnected (their routes are culled: spawned interfaces) and calls the listener's
+/// `stop()`, closing the port and the sockets, and only then dropped or replaced
+/// (`._listenerSlotStopped`). A slot dropped without the stop kept the port bound, kept accepting, and
+/// left its connections up with their routes (review I2 of the stale-route fix), as a BLE slot
+/// dropped without its stop kept scanning (`advanceBLESlotRemoval`). The returned effect is a
+/// removal: callers run it before `.endpoint(.start)`, so a replacement on a new port is in place
+/// when the start reaches it.
+func syncListenerSlot(_ state: inout AppFeature.State, wantedPort: UInt16?) -> Effect<AppFeature.Action> {
+    let current = state.node.client.endpoint.tcpServer
+    if let current, current.interface.port == wantedPort { return .none }
+    guard let current, current.interface.status != .stopped || !current.connInterfaces.isEmpty else {
+        state.node.client.endpoint.tcpServer = wantedPort.map { TCPServerEndpoint.State(port: $0) }
+        return .none
+    }
+    // The interface's own `.stop`, not the endpoint's (which only forwards it in a later effect):
+    // reduced here, it stops the slot and reports the connections in this one action, so the drop
+    // that follows finds the slot stopped.
+    return .concatenate(.send(.node(.client(.endpoint(.tcpServer(.interface(.stop)))))),
+                        .send(._listenerSlotStopped))
 }
 
 /// A radio slot (Meshtastic, MeshCore, RNode) is replaced: when the old one's interface leaves for

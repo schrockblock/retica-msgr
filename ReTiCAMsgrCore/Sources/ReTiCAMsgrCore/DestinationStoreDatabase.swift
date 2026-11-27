@@ -69,6 +69,9 @@ actor DestinationStoreBuffer {
     /// that path has its learned part dropped, once. One per destination, the latest removed;
     /// forgotten once past the learned cutoff (`expire`).
     private var removedPaths: [Data: LearnedDestination] = [:]
+    /// Removed paths whose delete is running (`removePaths`): a save of one arriving meanwhile is
+    /// dropped and clears its entry, which tells the removal the save has come.
+    private var removing: [Data: LearnedDestination] = [:]
     private var timer: Task<Void, Never>?
     /// Flushes are serial: one that starts while another writes waits for it.
     private var writing = false
@@ -97,7 +100,12 @@ actor DestinationStoreBuffer {
         var table = pending
         for var record in incoming {
             // A save of a path Transport has since removed: it lost the race with the removal.
-            if let learned = record.learned, removedPaths[record.hash] == learned {
+            if let learned = record.learned, removing[record.hash] == learned {
+                // Arrived while that removal's delete runs: it lost the race too.
+                removing[record.hash] = nil
+                record.learned = nil
+                if record.isEmpty { continue }
+            } else if let learned = record.learned, removedPaths[record.hash] == learned {
                 removedPaths[record.hash] = nil
                 record.learned = nil
                 if record.isEmpty { continue }
@@ -189,9 +197,12 @@ actor DestinationStoreBuffer {
     /// back. Order-independent against `save`, as the library's contract asks:
     ///  - the buffered learned part goes first, when it is the removed path or older, so no flush
     ///    writes it afterwards;
-    ///  - the stored path is deleted when it is the removed one or older; a newer route stays;
-    ///  - the removed path is remembered unless its save is known to have landed (buffered, or
-    ///    stored as it is), and the next save of exactly that path loses its learned part, once.
+    ///  - the stored path is deleted when it is the removed one or older (by more than the column's
+    ///    millisecond); a newer route, or one too close to tell, stays;
+    ///  - the removed path is remembered unless its save is known to have landed (buffered, stored
+    ///    as it is, or arriving while the delete runs), and the next save of exactly that path loses
+    ///    its learned part, once. That is decided after the delete, so an older remembered path is
+    ///    replaced only by one that still waits for its save.
     /// The delete runs as a write, after any flush already writing (`writing`), so a batch taken from
     /// the buffer before this call cannot land after it.
     func removePaths(_ removed: [DestinationStore.Record]) async {
@@ -210,9 +221,14 @@ actor DestinationStoreBuffer {
             table[hash] = held.isEmpty ? nil : held
         }
         pending = table
-        var remembered = removedPaths
-        for (hash, path) in gone where !landed.contains(hash) { remembered[hash] = path }
-        removedPaths = remembered
+        // Until the database answers whether the save landed, a save of a removed path arriving
+        // meanwhile is caught here (`save`), not in `removedPaths`: what was remembered before
+        // (an older removed path whose save has not landed) must survive a removal whose own save
+        // did land (review I1; the library's store remembers only when the stored row differs).
+        let unsure = gone.filter { !landed.contains($0.key) }
+        var inFlight = removing
+        for (hash, path) in unsure { inFlight[hash] = path }
+        removing = inFlight
 
         while writing {
             await withCheckedContinuation { waiting.append($0) }
@@ -226,22 +242,38 @@ actor DestinationStoreBuffer {
                 guard let row = try LearnedDestinationRow.where({ $0.destinationHashHex.in([hex]) }).fetchOne(db)
                 else { continue }
                 let same = LearnedDestinationRow(hash: hash, destination: path).map { Self.samePath(row, $0) } ?? false
-                if same || row.learnedAt < path.learnedAt {
+                if same || Self.storedIsOlder(row.learnedAt, than: path.learnedAt) {
                     try LearnedDestinationRow.where { $0.destinationHashHex.in([hex]) }.delete().execute(db)
                 }
                 if same { matched.insert(hash) }
             }
             return matched
         }) ?? []
-        if !stored.isEmpty {
-            var remembered = removedPaths
-            for hash in stored where remembered[hash] == gone[hash] { remembered[hash] = nil }
-            removedPaths = remembered
+        // Remember a removed path whose save is not known to have landed: not buffered as it was,
+        // not stored as it is, and not caught arriving while the delete ran. Like the library's
+        // store, this replaces what was remembered for the destination only then.
+        var remembered = removedPaths
+        var stillRemoving = removing
+        for (hash, path) in unsure {
+            let caught = stillRemoving[hash] != path
+            if stillRemoving[hash] == path { stillRemoving[hash] = nil }
+            if caught || stored.contains(hash) { continue }
+            remembered[hash] = path
         }
+        removing = stillRemoving
+        removedPaths = remembered
         writing = false
         let resumed = waiting
         waiting = []
         for continuation in resumed { continuation.resume() }
+    }
+
+    /// The stored path is older than the removed one, at the date column's precision (milliseconds,
+    /// against Transport's full-precision clock): within a millisecond the order is unknown, and the
+    /// row is kept (review M3). Keeping a row too many leaves a route the next expiry or removal
+    /// takes; deleting one too many would lose a newer route.
+    private static func storedIsOlder(_ stored: Date, than removed: Date) -> Bool {
+        stored.timeIntervalSince(removed) <= -0.001
     }
 
     /// The same path as stored: every column equal, `learnedAt` to the millisecond, and the unused
