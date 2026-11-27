@@ -53,6 +53,12 @@ public struct PendingAttachment: Equatable, Sendable {
 /// exchange original-quality images; reference peers (Sideband, MeshChat) still refuse over 1 MB.
 /// The library also sends this value as the `/get` pull cap, so a propagation node may serve this
 /// client messages of up to 64 MB.
+///
+/// Memory caveat, unmeasured on an iPhone: a 64 MB Resource holds about 3x its size in memory,
+/// the sender's data and segments, then the receiver's parts and the concatenated result
+/// (LinkSession.swift:1024-1029, :1282-1291). Before IS-10 the library accepted up to its 192 MiB
+/// advertisement bound, so 64 MB is no worse than what shipped before. The notification extension
+/// proves pushed packets without decrypting and never receives Resources.
 public enum AppDeliveryLimit {
     public static let kilobytes: UInt64 = 65_536
     public static var bytes: Int { Int(kilobytes) * 1000 }

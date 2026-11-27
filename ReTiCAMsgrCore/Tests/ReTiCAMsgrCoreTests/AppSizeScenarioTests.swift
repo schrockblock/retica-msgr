@@ -25,7 +25,7 @@ private func incompressible(_ count: Int) -> Data {
 @MainActor
 @Suite(.serialized)
 struct AppSizeScenarioTests {
-    private func twoPhones(bobLimitKB: UInt64 = AppDeliveryLimit.kilobytes) async -> (AppWorld, Phone, Phone) {
+    private func twoPhones(bobLimitKB: UInt64 = AppDeliveryLimit.kilobytes) async -> (AppWorld, Phone, Phone, NodeHost) {
         let world = AppWorld()
         let alice = world.phone("alice", periodicSync: false)
         let bob = world.phone("bob", periodicSync: false, deliveryLimitKB: bobLimitKB)
@@ -35,7 +35,7 @@ struct AppSizeScenarioTests {
         await node.start()
         await alice.launch()
         await bob.launch()
-        return (world, alice, bob)
+        return (world, alice, bob, node)
     }
 
     /// The app's own limit is the owner's 64 MB, set on the node the app builds.
@@ -49,7 +49,7 @@ struct AppSizeScenarioTests {
     /// its file is on his phone. (Reference's limit would refuse it.)
     @Test func aFileOver1MBBetweenReTiCAMsgrPhonesIsDeliveredAndShownOnce() async throws {
         try await withMainSerialExecutor {
-            let (world, alice, bob) = await twoPhones()
+            let (world, alice, bob, node) = await twoPhones()
             await alice.openChat(with: bob)
             let payload = incompressible(1_500_000)
             await alice.attach(payload, kind: AttachmentKind.file, name: "big.bin")
@@ -60,6 +60,12 @@ struct AppSizeScenarioTests {
             try await world.run(until: { try await !bob.rows(with: alice).isEmpty })
             let atBob = try await bob.rows(with: alice)
             #expect(atBob.map(\.body) == ["a big file"])
+            // Direct over a link, not through the propagation node.
+            #expect(atBob.map(\.arrivalMethod) == [ArrivalMethod.direct])
+            let sent = try await alice.rows(with: bob).first { $0.messageHash == hash }
+            #expect(sent?.sentViaPropagation != true)
+            #expect(node.store.state.pn.store.entries(forDestination: bob.address).isEmpty,
+                    "the node holds a copy of a file Bob received directly")
             let paths = try await bob.attachmentPaths(of: atBob)
             #expect(paths.count == 1)
             if let path = paths.first {
@@ -80,7 +86,7 @@ struct AppSizeScenarioTests {
     /// so Alice's 1.5 MB file is rejected, and Bob has nothing.
     @Test func aFileOverTheRecipientsLimitIsRejectedAndNeverShown() async throws {
         try await withMainSerialExecutor {
-            let (world, alice, bob) = await twoPhones(bobLimitKB: 1000)
+            let (world, alice, bob, _) = await twoPhones(bobLimitKB: 1000)
             await alice.openChat(with: bob)
             await alice.attach(incompressible(1_500_000), kind: AttachmentKind.file, name: "big.bin")
             let hash = try await alice.send("too big", to: bob)
