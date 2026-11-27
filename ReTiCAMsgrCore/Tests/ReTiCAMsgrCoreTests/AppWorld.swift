@@ -549,7 +549,8 @@ final class AppWorld {
     /// default), the app has no AutoInterface at all.
     func phone(_ name: String, usesPropagationNode: Bool = true, ratchets: Bool = true,
                platform: Phone.Platform = .iOS, pushRegistered: Bool = true, periodicSync: Bool = true,
-               unreachableNode: Bool = false, networkReported: Bool = true, onLAN: Bool = false) -> Phone {
+               unreachableNode: Bool = false, networkReported: Bool = true, onLAN: Bool = false,
+               deliveryLimitKB: UInt64 = AppDeliveryLimit.kilobytes) -> Phone {
         precondition(hubs.isEmpty, "make every phone before the hub: the hub gets a connection per client")
         let lan: LANWiring? = onLAN ? LANWiring(linkLocal: newLinkLocal()) : nil
         let port = makePort(name, sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost, clock: clock)],
@@ -557,7 +558,7 @@ final class AppWorld {
         let phone = Phone(name: name, port: port, wiring: port.wiring,
                           propagationHex: usesPropagationNode ? propagationNodeAddress.hexString : nil,
                           ratchets: ratchets, periodicSync: periodicSync, unreachableNode: unreachableNode,
-                          platform: platform, onLAN: onLAN, world: self)
+                          platform: platform, onLAN: onLAN, deliveryLimitKB: deliveryLimitKB, world: self)
         phone.pushRegistered = pushRegistered
         if networkReported { phone.networkPath.update(.wifi) }
         phones.append(phone)
@@ -1842,9 +1843,13 @@ final class Phone {
     let unreachableNode: Bool
     /// The app has AutoInterface and the phone is on the world's LAN (`AppWorld.phone(onLAN:)`).
     let onLAN: Bool
+    /// The app's delivery limit (`AppWorld.phone(deliveryLimitKB:)`); the app's own value by default.
+    let deliveryLimitKB: UInt64
 
     fileprivate init(name: String, port: WorldPort, wiring: Wiring, propagationHex: String?, ratchets: Bool,
-                     periodicSync: Bool, unreachableNode: Bool, platform: Platform, onLAN: Bool, world: AppWorld) {
+                     periodicSync: Bool, unreachableNode: Bool, platform: Platform, onLAN: Bool,
+                     deliveryLimitKB: UInt64, world: AppWorld) {
+        self.deliveryLimitKB = deliveryLimitKB
         self.periodicSync = periodicSync
         self.unreachableNode = unreachableNode
         self.platform = platform
@@ -1894,6 +1899,7 @@ final class Phone {
         let periodicSync = periodicSync
         let unreachableNode = unreachableNode
         let onLAN = onLAN
+        let deliveryLimitKB = deliveryLimitKB
         let platform = platform
         // A new destination store per process, on the world's clock: what one process has buffered
         // and not flushed is gone when it quits, as in the app.
@@ -1901,7 +1907,8 @@ final class Phone {
         let store = TestStore(initialState: Phone.initialState(identity: identity, pushStorage: pushStorage,
                                                                periodicSync: periodicSync,
                                                                unreachableNode: unreachableNode,
-                                                               onLAN: onLAN, platform: platform)) {
+                                                               onLAN: onLAN, platform: platform,
+                                                               deliveryLimitKB: deliveryLimitKB)) {
             AppFeature()
         } withDependencies: {
             wiring.apply(&$0)
@@ -1951,7 +1958,8 @@ final class Phone {
     /// What the app builds at launch, plus what the person set up before: the hub as their one node.
     /// Called inside the store's dependency scope (the `initialState` autoclosure).
     private static func initialState(identity: Identity, pushStorage: PushStorage, periodicSync: Bool,
-                                     unreachableNode: Bool, onLAN: Bool, platform: Platform) -> AppFeature.State {
+                                     unreachableNode: Bool, onLAN: Bool, platform: Platform,
+                                     deliveryLimitKB: UInt64) -> AppFeature.State {
         var state = AppFeature.State(identity: identity, pushStorage: pushStorage,
                                      bundleID: "co.example.app", pushEnvironment: .sandbox)
         // Off the LAN the phone has no AutoInterface at all. On it, AutoInterface is available (the
@@ -1961,6 +1969,7 @@ final class Phone {
         state.autoInterfaceAvailable = onLAN
         if onLAN { state.autoInterfaceStopsInBackground = platform == .iOS }
         state.periodicSyncEnabled = periodicSync
+        state.node.client.deliveryTransferLimitKB = deliveryLimitKB
         if state.nodes.isEmpty {
             state.$nodes.withLock { $0 = unreachableNode ? [Phone.hubEntry, Phone.unreachableEntry] : [Phone.hubEntry] }
         }

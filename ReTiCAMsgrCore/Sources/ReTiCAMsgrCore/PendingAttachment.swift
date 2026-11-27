@@ -47,21 +47,34 @@ public struct PendingAttachment: Equatable, Sendable {
     public var size: Int { data.count }
 }
 
-/// The size notes the composer shows (spec: informational, never blocking). The limits are the
-/// reference LXMF defaults: a receiving router refuses a direct delivery over 1 000 KB, and a
-/// propagation node refuses an upload over its per-sync limit of 10 240 KB (neither is announced
-/// per peer, so these are the safe assumptions). The thresholds are compared against the raw
-/// attachment bytes, which slightly under-reports the packed message size (fields, headers and
-/// the signature add to it).
+/// The delivery limit ReTiCAMsgr sets on its own node (`LXMFNode.State.deliveryTransferLimitKB`).
+///
+/// Owner-requested divergence from reference's 1 MB delivery limit, so ReTiCAMsgr peers can
+/// exchange original-quality images; reference peers (Sideband, MeshChat) still refuse over 1 MB.
+/// The library also sends this value as the `/get` pull cap, so a propagation node may serve this
+/// client messages of up to 64 MB.
+public enum AppDeliveryLimit {
+    public static let kilobytes: UInt64 = 65_536
+    public static var bytes: Int { Int(kilobytes) * 1000 }
+}
+
+/// The size notes the composer shows (spec: informational, never blocking). Other apps follow
+/// reference: a receiving router refuses a direct delivery over 1 000 KB, and a propagation node
+/// refuses an upload over its per-sync limit of 10 240 KB (neither is announced per peer, so these
+/// are the safe assumptions). ReTiCAMsgr recipients accept up to `AppDeliveryLimit`. The thresholds
+/// are compared against the raw attachment bytes, which slightly under-reports the packed message
+/// size (fields, headers and the signature add to it).
 public enum AttachmentSizeNote {
-    /// "ReTiCAMsgr included" holds because the library refuses an incoming direct delivery over
-    /// `LXMFNode.State.deliveryTransferLimitKB`, which defaults to 1000.
     public static let deliveryLimitBytes = 1_000_000
     public static let nodeLimitBytes = 10_240_000
-    public static let overDelivery = "Over 1 MB: most recipients refuse it, ReTiCAMsgr included"
-    public static let overNode = "Too large for the node to hold, and most recipients refuse it"
+    /// "ReTiCAMsgr accepts up to 64 MB" holds because the app sets
+    /// `LXMFNode.State.deliveryTransferLimitKB` to `AppDeliveryLimit.kilobytes` (library default 1000).
+    public static let overDelivery = "Over 1 MB: other apps (Sideband, MeshChat) refuse it; ReTiCAMsgr accepts up to 64 MB"
+    public static let overNode = "Too large for the node to hold, and other apps (Sideband, MeshChat) refuse it; ReTiCAMsgr accepts up to 64 MB"
+    public static let overApp = "Over 64 MB: too large for the node to hold, and ReTiCAMsgr recipients refuse it too"
 
     public static func note(for size: Int) -> String? {
+        if size > AppDeliveryLimit.bytes { return overApp }
         if size > nodeLimitBytes { return overNode }
         if size > deliveryLimitBytes { return overDelivery }
         return nil

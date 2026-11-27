@@ -712,11 +712,14 @@ public struct AppFeature {
             // No TCP client yet: `syncEndpointNodes` builds one slot per enabled node entry at
             // launch and connect (amendment A8). Use the LXMF library default stamp cost — one
             // constant that is both advertised in the node announce and enforced on inbound offers.
-            self.node = LXMFServiceNode.State(
+            var node = LXMFServiceNode.State(
                 identity: identity,
                 endpoint: TransportEndpoint.State(),
                 targetStampCost: LXMFPropagation.defaultPropagationStampCost
             )
+            // Reference's 1 MB delivery limit is raised for original-quality images (AppDeliveryLimit).
+            node.client.deliveryTransferLimitKB = AppDeliveryLimit.kilobytes
+            self.node = node
             self.push = PushFeature.State(
                 identity: identity, bundleID: bundleID, environment: pushEnvironment, storage: pushStorage,
                 keychainService: SharedIdentityLocation.service,
