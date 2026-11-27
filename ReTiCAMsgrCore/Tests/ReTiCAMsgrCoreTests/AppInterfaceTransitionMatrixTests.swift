@@ -18,16 +18,47 @@ import ReTiCATransport
 // (testing philosophy rule 4).
 //
 // DIMENSIONS (the parameter lists below; the table is generated from them and checked by
-// `theHeaderTableIsTheMatrix`):
+// `theHeaderTableIsTheMatrix`). A row is (first, second, transition); a transition has rows only
+// for the pairs it can apply to (`AppTransition.pairs`): a Settings switch only for the medium it
+// turns off. Every row has one cell per (recipient, size).
 //  - first × second: every ordered pair of distinct media in `AppTransitionMatrix.media`
-//    (hub, listener, lan). Plus `changeNetwork` rows: the route is on a Wi-Fi medium (the LAN or the
-//    listener) and Alice moves to cellular.
-//  - transition along the first medium (as the library's): `take` (it goes down cleanly at Alice),
-//    `silentRecently` (Bob went silent on it seconds ago), `silentLongAgo` (past the medium's own
-//    timeout, `AppWorld.silentLifetime`), `moved` (Bob moved from first to second), `comesBack` (Bob
-//    is back on the first 3 s after the send), `flapping` (Bob off and on the first every 10 s for
-//    60 s), and on Alice's side `senderComesBack` (her interface taken before the send, put back 3 s
-//    after it) and `senderFlapping` (taken and put back every 10 s for 60 s).
+//    (hub, listener, lan), for the faults the WORLD makes:
+//    `take` (it goes down cleanly at Alice), `silentRecently` (Bob went silent on it seconds ago),
+//    `silentLongAgo` (past the medium's own timeout, `AppWorld.silentLifetime`), `moved` (Bob moved
+//    from first to second), `comesBack` (Bob is back on the first 3 s after the send), `flapping`
+//    (Bob off and on the first every 10 s for 60 s), and on Alice's side `senderComesBack` (her
+//    interface taken before the send, put back 3 s after it) and `senderFlapping` (taken and put
+//    back every 10 s for 60 s).
+//  - changes of network: `changeNetwork` (Alice moves from Wi-Fi to cellular: the route is on the
+//    LAN, the listener, or the hub slot, whose socket dies and redials over cellular under the same
+//    interface id, `hub → hub`), and `bobChangesNetwork` (Bob does, the route on the LAN or the
+//    listener, the hub still reaching him once his socket redials).
+//  - the APP's own paths (review I1), each through the action the app's views send:
+//    `listenerOff` (Alice turns "Listen for direct connections" off and the app next becomes active,
+//    `.foregrounded`: syncEndpointNodes → syncListenerSlot stops the slot, then drops it,
+//    AppFeature.swift:4961-4968, :5022-5034, `._listenerSlotStopped` :2889); `listenerPortChanged`
+//    (she moves it to port 4343 the same way; Bob's entry still dials 4242, which the world refuses);
+//    `bobDisablesEntry` (Bob switches his node entry for Alice's listener off, `.setNodeEnabled`:
+//    `.removeTCPClient`, AppFeature.swift:5005-5006); `hubEntryDisabled` (Alice switches her hub
+//    entry off, the same path); `autoInterfaceOff` (Alice turns the LAN toggle off:
+//    syncAutoInterfaceSlot → `.removeAuto`); `senderRelaunchesBeforeFlush` / `AfterFlush` (the first
+//    medium goes at Alice, the route is culled, or kept on the hub, the other side of that boundary;
+//    she quits and relaunches the app, then sends; the two rows sit on either side of the app's
+//    destination store flush, `DestinationStoreTuning.flushInterval`: the culled route's save is
+//    still buffered at the cull, or already written; each asserts where the database's row is
+//    before the quit and that the relaunched app's route is not on the first medium).
+//  - recovery at the send (review I2): `silentLongAgoUnannounced` and `movedUnannounced` are those
+//    two rows with every announce of Bob's on the second medium lost until the send, quiet ones
+//    too (`AppWorld.suppressFullAnnounces(quietToo:)`), and from the send on his full ones only
+//    (`allowPathResponses`), so nothing of his moves Alice's route before the send (asserted) and
+//    her own recovery (the path request, his answer) is what is exercised. In the unsuppressed
+//    rows the route had moved before the send: `silentLongAgo` X → listener by the announce
+//    probe's repair announce on Bob's dial of Alice's listener (an outbound TCP client slot, which
+//    Alice, not a transport node, never echoes: ReTiCA LXMFNode.swift:1029-1067), `moved` by Bob's
+//    re-announce on the second's interface coming up (AppFeature.swift:1992-1994; quiet on the
+//    listener slot, which had a full announce within 30 minutes; full on a new LAN peer).
+//    `bobWakesMidSend`: Bob silent on the first and asleep, and he opens the app 3 s after the send,
+//    before the node hand-off: the message must still arrive directly, Delivered.
 //  - recipient: `online` on the second; `asleepRegistered` (his iPhone app in the background,
 //    registered with the push hub, which pushes for him); `asleepUnregistered` (in the background,
 //    nothing pushes; he opens the app later and it syncs); `off` (the app quit and never comes back:
@@ -37,12 +68,16 @@ import ReTiCATransport
 //  - BURST rows (as the library's fix round 2): several messages to Bob at once after `take` or
 //    `silentRecently`, so their path requests fall in one window: `3tiny` and `431+tiny`.
 //
+// ROLES are fixed: on the listener Alice (the Mac app) listens and Bob (the iPhone app) dials her,
+// as the library holds `.tcpServer` roles fixed and an iPhone app's listener is closed whenever it
+// is backgrounded, which every asleep cell does. HOPS differ by medium: through the hub the route
+// is one hop (a relay) and the link establishment timeout counts it; the LAN and the listener are
+// direct (0 hops) (`AppTransitionTimers.wireHops`).
+//
 // HOW EACH CELL IS BUILT (`AppTransitionScenario.build`): Alice's Mac app and Bob's iPhone app on
 // {first, second} only (plus the hub for a recipient who is not online: the world's propagation
-// node sits on the hub, as the app's default node does), launched and introduced. On the listener
-// Alice listens and Bob dials her (her route is then on a spawned `tcpserver:` interface, his on
-// his `tcp:alice:4242` slot), as the library holds `.tcpServer` roles fixed. Alice opens the chat
-// with Bob, a quiet minute passes, then Bob's app announces on its FIRST-medium interfaces only
+// node sits on the hub, as the app's default node does), launched and introduced. Alice opens the
+// chat with Bob, a quiet minute passes, then Bob's app announces on its FIRST-medium interfaces only
 // (`.announceDeliveryFullOnInterface`, the library action the app's node runs), a newer emission
 // Alice adopts, so the premise holds: Alice's route to Bob is on the first medium. (`moved`: Bob is
 // taken off the second before that, and put back on it as the transition.) An online Bob has no
@@ -65,26 +100,40 @@ import ReTiCATransport
 // (`AppTransitionTimers`): the retry wait and link establishment timeout of Alice's interface on
 // each medium from its bitrate (`LXMFDelivery.retryWait`, `LinkTiming.initiatorEstablishmentTimeout`),
 // reference LXMF's 4 s pass and 7 s path wait (LXMRouter.py:38, :40). Every medium here is TCP or
-// the LAN, so its airtime is 0; each `bound…` comment derives its sum.
+// the LAN, so its airtime is 0; each `bound…` comment derives its sum. Each cell prints Alice's
+// route medium at the send and Bob's full announces by medium (the trace of review I2).
 //
-// COST GUARD (every "arrives" cell, online): what Alice's app spends, read from what it wrote
-// (`AppWorld.pathRequests`, `fullAnnounces`): her path requests for Bob from the fault to Delivered
-// ≤ the same cell with no fault over the same window + ⌊took/window⌋ + 1, the window being
-// reference's per-destination debounce, max(7, 2·MTU·8/lowest + 6) here (no interface under
-// 2000 bit/s; LXMRouter.py:1978-1999, RNS Transport.py:3550-3553); her full announces ≤ the
-// no-fault count + one per interface that came up at her app (the app announces on every
-// `interfaceConnected`); and the SPACING rule: consecutive path requests for Bob at least that
-// window apart (reference's rule is per window, LXMRouter.py:1986-1999 and :3129; a rediscovery's
-// window, `path_request_wait()`, is the same value on these media). Burst cells have no no-fault
-// count: requests ≤ ⌈took/window⌉ + 1, and the spacing.
+// NODE cells (marked `run:NODE`): the world's only propagation node is on the hub and Alice is cut
+// off it (`take`, `hubEntryDisabled`, a relaunch with the hub taken), or Bob is (`moved` with an
+// asleep Bob). They assert Alice's HONEST row: Delivered only if Bob's app shows it, Stored for
+// pickup only if the node accepted it, Not sent only if Bob does not have it; and for an asleep
+// Bob, who is woken when Alice's row decides, that he shows it once if Alice was still sending
+// then, and never twice. Bob's half of an `off` NODE cell is n/a (he never comes back).
 //
-// N/A CELLS (legend below the table): PUSH, AW, NODE, CN, and NOMEDIUM for app radios and BLE.
+// COST GUARD (every cell), read from what each app wrote (`AppWorld.pathRequests`,
+// `fullAnnounces`), from the fault to the END of the cell (90 s after Delivered for an online cell;
+// the whole watch window for an asleep or off one): Alice's path requests for Bob ≤ the same pair
+// and media with no fault over the same span + ⌊took/window⌋ + 1 (+ one per opportunistic attempt,
+// `LXMFDelivery.opportunisticAttemptLimit`, where the message ends on the node, whose delivery copy
+// keeps trying), the window being reference's per-destination debounce, max(7, 2·MTU·8/lowest + 6)
+// here (no interface under 2000 bit/s; LXMRouter.py:1978-1999, RNS Transport.py:3550-3553); her
+// full announces ≤ the no-fault count + one per interface that came up at her app (the app
+// announces on every `interfaceConnected`), and Bob's the same with his; and the SPACING rule:
+// consecutive path requests for Bob at least that window apart (reference's rule is per window,
+// LXMRouter.py:1986-1999 and :3129; a rediscovery's window, `path_request_wait()`, is the same
+// value on these media). Burst cells have no no-fault count: requests ≤ ⌈took/window⌉ + 1, and the
+// spacing.
+//
+// N/A CELLS (legend below the table). NOMEDIUM: app BLE and radios have no AppWorld medium; the gap
+// is published in the docs by Task 10 of the stale-route plan.
 //
 // WHAT THE HARNESS DOES NOT MODEL HERE (beyond AppWorld's header): the hub's own end of a phone's
 // TCP connection is never told it died, so the hub keeps routing into a silent phone's slot and
 // answering path requests for him from its cache; a backgrounded app keeps running its timers (a
 // suspended iOS app runs nothing); the push hub is a ReTiCA relay (no standbys, no 10 s
-// re-pinning); one listener per world, every dial reaching the named phone.
+// re-pinning); one listener per world, every dial reaching the named phone; a TCP death counted
+// from the cut, not from the first retransmission; `changeNetwork` as the slow death only; the live
+// listener's stop when its stream's consumer goes.
 //
 // Known issues found by this matrix are wrapped per clause (`AppTransitionKnownIssues`); the ledger
 // is progress.md in the stale-route folder.
@@ -93,93 +142,190 @@ import ReTiCATransport
 // those cells run.
 
 // MATRIX-BEGIN
-// first → second        transition      | online: tiny 431 2000 | asleepRegistered: tiny 431 2000 | asleepUnregistered: tiny 431 2000 | off: tiny 431 2000
-// hub → listener        take            | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:NODE n/a:NODE n/a:NODE | n/a:NODE n/a:NODE n/a:NODE
-// hub → listener        silentRecently  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// hub → listener        silentLongAgo   | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// hub → listener        moved           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:NODE n/a:NODE n/a:NODE | run      run      run
-// hub → listener        comesBack       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
-// hub → listener        flapping        | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
-// hub → listener        senderComesBack | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// hub → listener        senderFlapping  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// hub → lan             take            | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:NODE n/a:NODE n/a:NODE | n/a:NODE n/a:NODE n/a:NODE
-// hub → lan             silentRecently  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// hub → lan             silentLongAgo   | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// hub → lan             moved           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:NODE n/a:NODE n/a:NODE | run      run      run
-// hub → lan             comesBack       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
-// hub → lan             flapping        | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
-// hub → lan             senderComesBack | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// hub → lan             senderFlapping  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// listener → hub        take            | run      run      run      | run      run      run      | run      run      run      | run      run      run
-// listener → hub        silentRecently  | run      run      run      | run      run      run      | run      run      run      | run      run      run
-// listener → hub        silentLongAgo   | run      run      run      | run      run      run      | run      run      run      | run      run      run
-// listener → hub        moved           | run      run      run      | run      run      run      | run      run      run      | run      run      run
-// listener → hub        comesBack       | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
-// listener → hub        flapping        | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
-// listener → hub        senderComesBack | run      run      run      | run      run      run      | run      run      run      | run      run      run
-// listener → hub        senderFlapping  | run      run      run      | run      run      run      | run      run      run      | run      run      run
-// listener → lan        take            | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// listener → lan        silentRecently  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// listener → lan        silentLongAgo   | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// listener → lan        moved           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// listener → lan        comesBack       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
-// listener → lan        flapping        | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
-// listener → lan        senderComesBack | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// listener → lan        senderFlapping  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// lan → hub             take            | run      run      run      | run      run      run      | run      run      run      | run      run      run
-// lan → hub             silentRecently  | run      run      run      | run      run      run      | run      run      run      | run      run      run
-// lan → hub             silentLongAgo   | run      run      run      | run      run      run      | run      run      run      | run      run      run
-// lan → hub             moved           | run      run      run      | run      run      run      | run      run      run      | run      run      run
-// lan → hub             comesBack       | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
-// lan → hub             flapping        | run      run      run      | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
-// lan → hub             senderComesBack | run      run      run      | run      run      run      | run      run      run      | run      run      run
-// lan → hub             senderFlapping  | run      run      run      | run      run      run      | run      run      run      | run      run      run
-// lan → listener        take            | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// lan → listener        silentRecently  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// lan → listener        silentLongAgo   | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// lan → listener        moved           | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// lan → listener        comesBack       | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
-// lan → listener        flapping        | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | n/a:AW   n/a:AW   n/a:AW   | n/a:AW   n/a:AW   n/a:AW
-// lan → listener        senderComesBack | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// lan → listener        senderFlapping  | run      run      run      | n/a:PUSH n/a:PUSH n/a:PUSH | run      run      run      | run      run      run
-// lan → hub             changeNetwork   | run      run      run      | run      run      run      | run      run      run      | run      run      run
-// lan → listener        changeNetwork   | n/a:CN   n/a:CN   n/a:CN   | n/a:CN   n/a:CN   n/a:CN   | n/a:CN   n/a:CN   n/a:CN   | n/a:CN   n/a:CN   n/a:CN
-// listener → hub        changeNetwork   | run      run      run      | run      run      run      | run      run      run      | run      run      run
-// listener → lan        changeNetwork   | n/a:CN   n/a:CN   n/a:CN   | n/a:CN   n/a:CN   n/a:CN   | n/a:CN   n/a:CN   n/a:CN   | n/a:CN   n/a:CN   n/a:CN
+// first → second        transition                  | online: tiny 431 2000 | asleepRegistered: tiny 431 2000 | asleepUnregistered: tiny 431 2000 | off: tiny 431 2000
+// hub → listener        take                        | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run:NODE     run:NODE     run:NODE     | run:NODE     run:NODE     run:NODE
+// hub → lan             take                        | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run:NODE     run:NODE     run:NODE     | run:NODE     run:NODE     run:NODE
+// listener → hub        take                        | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// listener → lan        take                        | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// lan → hub             take                        | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// lan → listener        take                        | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// hub → listener        silentRecently              | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// hub → lan             silentRecently              | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// listener → hub        silentRecently              | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// listener → lan        silentRecently              | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// lan → hub             silentRecently              | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// lan → listener        silentRecently              | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// hub → listener        silentLongAgo               | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// hub → lan             silentLongAgo               | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// listener → hub        silentLongAgo               | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// listener → lan        silentLongAgo               | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// lan → hub             silentLongAgo               | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// lan → listener        silentLongAgo               | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// hub → listener        moved                       | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run:NODE     run:NODE     run:NODE     | run          run          run
+// hub → lan             moved                       | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run:NODE     run:NODE     run:NODE     | run          run          run
+// listener → hub        moved                       | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// listener → lan        moved                       | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// lan → hub             moved                       | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// lan → listener        moved                       | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// hub → listener        comesBack                   | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW
+// hub → lan             comesBack                   | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW
+// listener → hub        comesBack                   | run          run          run          | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW
+// listener → lan        comesBack                   | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW
+// lan → hub             comesBack                   | run          run          run          | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW
+// lan → listener        comesBack                   | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW
+// hub → listener        flapping                    | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW
+// hub → lan             flapping                    | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW
+// listener → hub        flapping                    | run          run          run          | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW
+// listener → lan        flapping                    | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW
+// lan → hub             flapping                    | run          run          run          | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW
+// lan → listener        flapping                    | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | n/a:AW       n/a:AW       n/a:AW       | n/a:AW       n/a:AW       n/a:AW
+// hub → listener        senderComesBack             | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// hub → lan             senderComesBack             | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// listener → hub        senderComesBack             | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// listener → lan        senderComesBack             | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// lan → hub             senderComesBack             | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// lan → listener        senderComesBack             | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// hub → listener        senderFlapping              | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// hub → lan             senderFlapping              | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// listener → hub        senderFlapping              | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// listener → lan        senderFlapping              | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// lan → hub             senderFlapping              | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// lan → listener        senderFlapping              | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// hub → hub             changeNetwork               | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// lan → hub             changeNetwork               | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// lan → listener        changeNetwork               | n/a:CN       n/a:CN       n/a:CN       | n/a:CN       n/a:CN       n/a:CN       | n/a:CN       n/a:CN       n/a:CN       | n/a:CN       n/a:CN       n/a:CN
+// listener → hub        changeNetwork               | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// listener → lan        changeNetwork               | n/a:CN       n/a:CN       n/a:CN       | n/a:CN       n/a:CN       n/a:CN       | n/a:CN       n/a:CN       n/a:CN       | n/a:CN       n/a:CN       n/a:CN
+// lan → hub             bobChangesNetwork           | run          run          run          | run          run          run          | run          run          run          | n/a:CNOFF    n/a:CNOFF    n/a:CNOFF
+// listener → hub        bobChangesNetwork           | run          run          run          | run          run          run          | run          run          run          | n/a:CNOFF    n/a:CNOFF    n/a:CNOFF
+// listener → hub        listenerOff                 | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// listener → lan        listenerOff                 | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// listener → hub        listenerPortChanged         | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// listener → lan        listenerPortChanged         | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// listener → hub        bobDisablesEntry            | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// listener → lan        bobDisablesEntry            | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// hub → listener        hubEntryDisabled            | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run:NODE     run:NODE     run:NODE     | run:NODE     run:NODE     run:NODE
+// hub → lan             hubEntryDisabled            | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run:NODE     run:NODE     run:NODE     | run:NODE     run:NODE     run:NODE
+// lan → hub             autoInterfaceOff            | run          run          run          | run          run          run          | run          run          run          | run          run          run
+// lan → listener        autoInterfaceOff            | run          run          run          | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | run          run          run
+// hub → listener        senderRelaunchesBeforeFlush | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run:NODE     run:NODE     run:NODE
+// hub → lan             senderRelaunchesBeforeFlush | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run:NODE     run:NODE     run:NODE
+// listener → hub        senderRelaunchesBeforeFlush | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// listener → lan        senderRelaunchesBeforeFlush | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// lan → hub             senderRelaunchesBeforeFlush | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// lan → listener        senderRelaunchesBeforeFlush | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// hub → listener        senderRelaunchesAfterFlush  | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run:NODE     run:NODE     run:NODE
+// hub → lan             senderRelaunchesAfterFlush  | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run:NODE     run:NODE     run:NODE
+// listener → hub        senderRelaunchesAfterFlush  | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// listener → lan        senderRelaunchesAfterFlush  | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// lan → hub             senderRelaunchesAfterFlush  | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// lan → listener        senderRelaunchesAfterFlush  | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// hub → listener        silentLongAgoUnannounced    | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
+// hub → lan             silentLongAgoUnannounced    | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
+// listener → hub        silentLongAgoUnannounced    | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
+// listener → lan        silentLongAgoUnannounced    | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
+// lan → hub             silentLongAgoUnannounced    | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
+// lan → listener        silentLongAgoUnannounced    | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
+// hub → listener        movedUnannounced            | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
+// hub → lan             movedUnannounced            | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
+// listener → hub        movedUnannounced            | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
+// listener → lan        movedUnannounced            | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
+// lan → hub             movedUnannounced            | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
+// lan → listener        movedUnannounced            | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
+// hub → listener        bobWakesMidSend             | n/a:WAKE     n/a:WAKE     n/a:WAKE     | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | n/a:WAKE     n/a:WAKE     n/a:WAKE
+// hub → lan             bobWakesMidSend             | n/a:WAKE     n/a:WAKE     n/a:WAKE     | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | n/a:WAKE     n/a:WAKE     n/a:WAKE
+// listener → hub        bobWakesMidSend             | n/a:WAKE     n/a:WAKE     n/a:WAKE     | run          run          run          | run          run          run          | n/a:WAKE     n/a:WAKE     n/a:WAKE
+// listener → lan        bobWakesMidSend             | n/a:WAKE     n/a:WAKE     n/a:WAKE     | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | n/a:WAKE     n/a:WAKE     n/a:WAKE
+// lan → hub             bobWakesMidSend             | n/a:WAKE     n/a:WAKE     n/a:WAKE     | run          run          run          | run          run          run          | n/a:WAKE     n/a:WAKE     n/a:WAKE
+// lan → listener        bobWakesMidSend             | n/a:WAKE     n/a:WAKE     n/a:WAKE     | n/a:PUSH     n/a:PUSH     n/a:PUSH     | run          run          run          | n/a:WAKE     n/a:WAKE     n/a:WAKE
 // any pair with ble, meshtastic(longFast), rnode, meshCore| n/a:NOMEDIUM (not counted)
 //
 // BURST rows (bob online; several messages to him at once; requests guard without the no-fault count):
-// first → second        transition      | 3tiny 431+tiny
-// hub → listener        take            | run      run
-// hub → listener        silentRecently  | run      run
-// hub → lan             take            | run      run
-// hub → lan             silentRecently  | run      run
-// listener → hub        take            | run      run
-// listener → hub        silentRecently  | run      run
-// listener → lan        take            | run      run
-// listener → lan        silentRecently  | run      run
-// lan → hub             take            | run      run
-// lan → hub             silentRecently  | run      run
-// lan → listener        take            | run      run
-// lan → listener        silentRecently  | run      run
+// first → second        transition                  | 3tiny 431+tiny
+// hub → listener        take                        | run      run
+// hub → listener        silentRecently              | run      run
+// hub → lan             take                        | run      run
+// hub → lan             silentRecently              | run      run
+// listener → hub        take                        | run      run
+// listener → hub        silentRecently              | run      run
+// listener → lan        take                        | run      run
+// listener → lan        silentRecently              | run      run
+// lan → hub             take                        | run      run
+// lan → hub             silentRecently              | run      run
+// lan → listener        take                        | run      run
+// lan → listener        silentRecently              | run      run
 //
-// cells: 648, run: 426, n/a: 222 (PUSH 96, AW 84, NODE 18, CN 24)
+// cells: 1164, run: 708 (of which NODE 42), n/a: 456 (PUSH 126, AW 84, CN 24, CNOFF 6, RELAUNCH 72, UNANN 108, WAKE 36)
 // legend:
-//   n/a:PUSH: asleep and registered is crossed only where the SECOND medium is the hub (the brief): the push hub pushes what it writes for a phone whose hub socket closed (`AppWorld.recordPush`), so only a route that moves onto the hub can end in a push.
-//   n/a:AW: peer-side comesBack/flapping with the recipient asleep or off: his app is in the background or quit, so his first medium cannot come back to him mid-send; an asleep recipient's waking is that cell's own second half, an off one never wakes. The sender-side variants are cells for every recipient.
-//   n/a:NODE: the world's only propagation node is on the hub (`AppWorld.propagationNode`, as the app's default node), and the hub is the first medium: `take` cuts Alice off it, so nothing can reach a recipient who is not online; `moved` cuts Bob off it, so an asleep Bob can never collect (an off one never collects anyway, so that cell runs).
+//   run:NODE: the node (on the hub) is out of Alice's reach, or of an asleep Bob's: Alice's row must be honest, an asleep Bob shows it once if Alice was still sending when he woke; Bob's half of an off NODE cell is n/a (he never comes back).
+//   n/a:PUSH: asleep and registered is crossed only where the SECOND medium is the hub: an asleep iPhone app closes every TCP client socket on `.backgrounded` (`closeHubSockets`, AppFeature.swift:4412-4416), so the hub's slot for it goes dormant and the push hub pushes what it writes for it (`AppWorld.recordPush`); the LAN and the listener have no hub socket to go dormant, so only a route that moves onto the hub can end in a push.
+//   n/a:AW: peer-side comesBack/flapping with the recipient asleep or off: his app is in the background or quit, so his first medium cannot come back to him mid-send; an asleep recipient waking mid-send is its own row (`bobWakesMidSend`), an off one never wakes. The sender-side variants are cells for every recipient.
 //   n/a:CN: `AppWorld.changeNetwork` silences the LAN and the listener for good (and the first medium is one of them), so neither can be the medium that still reaches the recipient.
-//   n/a:NOMEDIUM: no AppWorld medium (BLE, Meshtastic, MeshCore, RNode are off by default in the app and AppWorld has no driver for them); the library tier covers it (InterfaceTransitionMatrixTests).
+//   n/a:CNOFF: bobChangesNetwork with Bob off: his app quit before the send, so nothing of his rides either network; the off column of `changeNetwork` (Alice's) covers a message stored for him.
+//   n/a:RELAUNCH: the relaunch rows cross online and off (the brief); asleep recipients are crossed by the `take` rows, whose first half the relaunch rows share.
+//   n/a:UNANN: the suppression variant isolates Alice's recovery at the send, which only an online Bob shows; an asleep or off Bob ends at the node hand-off, crossed by the unsuppressed rows.
+//   n/a:WAKE: bobWakesMidSend needs an asleep Bob: online he is awake, off he never wakes.
+//   n/a:NOMEDIUM: no AppWorld medium (BLE, Meshtastic, MeshCore, RNode are off by default in the app and AppWorld has no driver for them); the library tier covers it (InterfaceTransitionMatrixTests); the gap is published in the docs (stale-route plan Task 10).
 // MATRIX-END
 
 // MARK: - The matrix
 
 enum AppTransition: String, CaseIterable, Sendable {
     case take, silentRecently, silentLongAgo, moved, comesBack, flapping, senderComesBack, senderFlapping
+    case changeNetwork, bobChangesNetwork
+    case listenerOff, listenerPortChanged, bobDisablesEntry, hubEntryDisabled, autoInterfaceOff
+    case senderRelaunchesBeforeFlush, senderRelaunchesAfterFlush
+    case silentLongAgoUnannounced, movedUnannounced, bobWakesMidSend
+
+    /// Which suite runs it.
+    enum Family: Sendable { case world, network, settings, relaunch, recovery }
+
+    var family: Family {
+        switch self {
+        case .take, .silentRecently, .silentLongAgo, .moved, .comesBack, .flapping, .senderComesBack, .senderFlapping:
+            .world
+        case .changeNetwork, .bobChangesNetwork: .network
+        case .listenerOff, .listenerPortChanged, .bobDisablesEntry, .hubEntryDisabled, .autoInterfaceOff: .settings
+        case .senderRelaunchesBeforeFlush, .senderRelaunchesAfterFlush: .relaunch
+        case .silentLongAgoUnannounced, .movedUnannounced, .bobWakesMidSend: .recovery
+        }
+    }
+
+    var relaunches: Bool { family == .relaunch }
+
+    /// The (first, second) pairs it has rows for.
+    var pairs: [AppPair] {
+        switch self {
+        case .changeNetwork:
+            [AppPair(.hub, .hub), AppPair(.lan, .hub), AppPair(.lan, .listener), AppPair(.listener, .hub),
+             AppPair(.listener, .lan)]
+        case .bobChangesNetwork: [AppPair(.lan, .hub), AppPair(.listener, .hub)]
+        case .listenerOff, .listenerPortChanged, .bobDisablesEntry: [AppPair(.listener, .hub), AppPair(.listener, .lan)]
+        case .hubEntryDisabled: [AppPair(.hub, .listener), AppPair(.hub, .lan)]
+        case .autoInterfaceOff: [AppPair(.lan, .hub), AppPair(.lan, .listener)]
+        default: AppPair.distinct
+        }
+    }
+}
+
+struct AppPair: Hashable, Sendable {
+    let first: AppMedium
+    let second: AppMedium
+    init(_ first: AppMedium, _ second: AppMedium) {
+        self.first = first
+        self.second = second
+    }
+
+    /// Every ordered pair of distinct media, by first then second.
+    static var distinct: [AppPair] {
+        AppTransitionMatrix.media.flatMap { f in AppTransitionMatrix.media.filter { $0 != f }.map { AppPair(f, $0) } }
+    }
 }
 
 enum AppRecipient: String, CaseIterable, Sendable {
     case online, asleepRegistered, asleepUnregistered, off
+
+    var asleep: Bool { self == .asleepRegistered || self == .asleepUnregistered }
 }
 
 enum AppSize: String, CaseIterable, Sendable {
@@ -194,16 +340,15 @@ enum AppSize: String, CaseIterable, Sendable {
     }
 }
 
-/// One cell. `transition == nil` is a `changeNetwork` row.
 struct AppTransitionCell: Hashable, Sendable, CustomTestStringConvertible {
     let first: AppMedium
     let second: AppMedium
-    let transition: AppTransition?
+    let transition: AppTransition
     let recipient: AppRecipient
     let size: AppSize
 
     var testDescription: String {
-        "\(first.rawValue)→\(second.rawValue) \(transition?.rawValue ?? "changeNetwork") \(recipient.rawValue) \(size.label)"
+        "\(first.rawValue)→\(second.rawValue) \(transition.rawValue) \(recipient.rawValue) \(size.label)"
     }
 }
 
@@ -246,76 +391,126 @@ struct AppBurstCell: Hashable, Sendable, CustomTestStringConvertible {
 enum AppNotApplicable: String, CaseIterable, Sendable {
     case push = "PUSH"
     case asleepCannotComeBack = "AW"
-    case nodeBehindTheFirst = "NODE"
     case changeNetworkCuts = "CN"
+    case recipientQuit = "CNOFF"
+    case relaunch = "RELAUNCH"
+    case unannounced = "UNANN"
+    case wake = "WAKE"
     case noMedium = "NOMEDIUM"
 
     var reason: String {
         switch self {
         case .push:
-            "asleep and registered is crossed only where the SECOND medium is the hub (the brief): the push " +
-            "hub pushes what it writes for a phone whose hub socket closed (`AppWorld.recordPush`), so only " +
-            "a route that moves onto the hub can end in a push."
+            "asleep and registered is crossed only where the SECOND medium is the hub: an asleep iPhone app " +
+            "closes every TCP client socket on `.backgrounded` (`closeHubSockets`, AppFeature.swift:4412-4416), " +
+            "so the hub's slot for it goes dormant and the push hub pushes what it writes for it " +
+            "(`AppWorld.recordPush`); the LAN and the listener have no hub socket to go dormant, so only a " +
+            "route that moves onto the hub can end in a push."
         case .asleepCannotComeBack:
             "peer-side comesBack/flapping with the recipient asleep or off: his app is in the background " +
-            "or quit, so his first medium cannot come back to him mid-send; an asleep recipient's waking " +
-            "is that cell's own second half, an off one never wakes. The sender-side variants are cells " +
-            "for every recipient."
-        case .nodeBehindTheFirst:
-            "the world's only propagation node is on the hub (`AppWorld.propagationNode`, as the app's " +
-            "default node), and the hub is the first medium: `take` cuts Alice off it, so nothing can " +
-            "reach a recipient who is not online; `moved` cuts Bob off it, so an asleep Bob can never " +
-            "collect (an off one never collects anyway, so that cell runs)."
+            "or quit, so his first medium cannot come back to him mid-send; an asleep recipient waking " +
+            "mid-send is its own row (`bobWakesMidSend`), an off one never wakes. The sender-side variants " +
+            "are cells for every recipient."
         case .changeNetworkCuts:
             "`AppWorld.changeNetwork` silences the LAN and the listener for good (and the first medium is " +
             "one of them), so neither can be the medium that still reaches the recipient."
+        case .recipientQuit:
+            "bobChangesNetwork with Bob off: his app quit before the send, so nothing of his rides either " +
+            "network; the off column of `changeNetwork` (Alice's) covers a message stored for him."
+        case .relaunch:
+            "the relaunch rows cross online and off (the brief); asleep recipients are crossed by the " +
+            "`take` rows, whose first half the relaunch rows share."
+        case .unannounced:
+            "the suppression variant isolates Alice's recovery at the send, which only an online Bob shows; " +
+            "an asleep or off Bob ends at the node hand-off, crossed by the unsuppressed rows."
+        case .wake:
+            "bobWakesMidSend needs an asleep Bob: online he is awake, off he never wakes."
         case .noMedium:
             "no AppWorld medium (BLE, Meshtastic, MeshCore, RNode are off by default in the app and " +
-            "AppWorld has no driver for them); the library tier covers it (InterfaceTransitionMatrixTests)."
+            "AppWorld has no driver for them); the library tier covers it (InterfaceTransitionMatrixTests); " +
+            "the gap is published in the docs (stale-route plan Task 10)."
         }
     }
 }
 
+/// How a cell that runs is judged.
+enum AppCellKind: Sendable {
+    /// Bob online: Delivered, once, on the second.
+    case online
+    /// Asleep, registered, tiny: pushed, proved by the extension.
+    case pushed
+    /// Asleep and woken 3 s after the send: Delivered directly.
+    case woken
+    /// Asleep or off, the node reachable: Stored for pickup, then collected (asleep).
+    case stored
+    /// The node out of reach of Alice (or of an asleep Bob): Alice's honest row.
+    case honest
+}
+
 enum AppTransitionMatrix {
     static let media: [AppMedium] = [.hub, .listener, .lan]
-    /// The Wi-Fi media a `changeNetwork` row starts on.
-    static let changeNetworkFirsts: [AppMedium] = [.lan, .listener]
     /// The library's media the app tier has none for (each pair with one is n/a:NOMEDIUM).
     static let libraryOnlyMedia = ["ble", "meshtastic(longFast)", "rnode", "meshCore"]
 
     static func notApplicable(_ cell: AppTransitionCell) -> AppNotApplicable? {
-        if cell.transition == nil, [.lan, .listener].contains(cell.second) { return .changeNetworkCuts }
+        let t = cell.transition
+        if t == .changeNetwork, [.lan, .listener].contains(cell.second) { return .changeNetworkCuts }
+        if t == .bobChangesNetwork, cell.recipient == .off { return .recipientQuit }
+        if t.relaunches, cell.recipient.asleep { return .relaunch }
+        if [.silentLongAgoUnannounced, .movedUnannounced].contains(t), cell.recipient != .online { return .unannounced }
+        if t == .bobWakesMidSend, !cell.recipient.asleep { return .wake }
         if cell.recipient == .asleepRegistered, cell.second != .hub { return .push }
-        if [.comesBack, .flapping].contains(cell.transition), cell.recipient != .online { return .asleepCannotComeBack }
-        if cell.first == .hub, cell.recipient != .online {
-            if cell.transition == .take { return .nodeBehindTheFirst }
-            if cell.transition == .moved, cell.recipient == .asleepUnregistered { return .nodeBehindTheFirst }
-        }
+        if [.comesBack, .flapping].contains(t), cell.recipient != .online { return .asleepCannotComeBack }
         return nil
     }
 
-    static func allCells(first: AppMedium) -> [AppTransitionCell] {
-        media.filter { $0 != first }.flatMap { second in
-            AppTransition.allCases.flatMap { transition in
-                AppRecipient.allCases.flatMap { recipient in
-                    AppSize.allCases.map {
-                        AppTransitionCell(first: first, second: second, transition: transition, recipient: recipient, size: $0)
-                    }
-                }
+    /// The world's propagation node (on the hub) is out of reach of Alice, or of an asleep Bob.
+    static func nodeOutOfReach(_ cell: AppTransitionCell) -> Bool {
+        guard cell.first == .hub, cell.second != .hub, cell.recipient != .online else { return false }
+        switch cell.transition {
+        case .take, .hubEntryDisabled, .senderRelaunchesBeforeFlush, .senderRelaunchesAfterFlush: return true
+        case .moved: return cell.recipient == .asleepUnregistered
+        default: return false
+        }
+    }
+
+    static func kind(_ cell: AppTransitionCell) -> AppCellKind {
+        if nodeOutOfReach(cell) { return .honest }
+        if cell.transition == .bobWakesMidSend { return .woken }
+        switch cell.recipient {
+        case .online: return .online
+        case .asleepRegistered where cell.size == .tiny: return .pushed
+        default: return .stored
+        }
+    }
+
+    /// Every row: (pair, transition), by transition then pair.
+    static var rows: [(pair: AppPair, transition: AppTransition)] {
+        AppTransition.allCases.flatMap { t in t.pairs.map { (pair: $0, transition: t) } }
+    }
+
+    static func allCells(_ row: (pair: AppPair, transition: AppTransition)) -> [AppTransitionCell] {
+        AppRecipient.allCases.flatMap { recipient in
+            AppSize.allCases.map {
+                AppTransitionCell(first: row.pair.first, second: row.pair.second, transition: row.transition,
+                                  recipient: recipient, size: $0)
             }
         }
     }
 
-    static func allChangeNetworkCells() -> [AppTransitionCell] {
-        changeNetworkFirsts.flatMap { first in
-            media.filter { $0 != first }.flatMap { second in
-                AppRecipient.allCases.flatMap { recipient in
-                    AppSize.allCases.map {
-                        AppTransitionCell(first: first, second: second, transition: nil, recipient: recipient, size: $0)
-                    }
-                }
-            }
+    static var allCells: [AppTransitionCell] { rows.flatMap(allCells) }
+
+    /// The cells of `family` that run, narrowed to a first medium, a second, or some transitions.
+    static func cells(_ family: AppTransition.Family, first: AppMedium? = nil, second: AppMedium? = nil,
+                      only transitions: Set<AppTransition>? = nil) -> [AppTransitionCell] {
+        allCells.filter {
+            $0.transition.family == family && (first == nil || $0.first == first) && (second == nil || $0.second == second)
+                && (transitions == nil || transitions!.contains($0.transition)) && notApplicable($0) == nil
         }
+    }
+
+    static func burstCells(first: AppMedium, second: AppMedium) -> [AppBurstCell] {
+        burstCells(first: first).filter { $0.second == second }
     }
 
     static let burstTransitions: [AppTransition] = [.take, .silentRecently]
@@ -328,45 +523,30 @@ enum AppTransitionMatrix {
         }
     }
 
-    static func cells(first: AppMedium) -> [AppTransitionCell] { allCells(first: first).filter { notApplicable($0) == nil } }
-    static func changeNetworkCells() -> [AppTransitionCell] { allChangeNetworkCells().filter { notApplicable($0) == nil } }
-
     /// The header table: one row per (first, second, transition), one column per (recipient, size).
     static func table() -> [String] {
         func pad(_ s: String, _ n: Int) -> String { s.count >= n ? s : s + String(repeating: " ", count: n - s.count) }
         var lines: [String] = []
         let columns = AppRecipient.allCases.map { r in "\(r.rawValue): " + AppSize.allCases.map(\.label).joined(separator: " ") }
-        lines.append(pad("first → second", 22) + pad("transition", 16) + "| " + columns.joined(separator: " | "))
-        func row(_ label: String, _ transition: String, _ cells: [AppTransitionCell]) {
+        lines.append(pad("first → second", 22) + pad("transition", 28) + "| " + columns.joined(separator: " | "))
+        for row in rows {
+            let cells = allCells(row)
             var groups: [String] = []
             for recipient in AppRecipient.allCases {
                 let marks = AppSize.allCases.map { size -> String in
                     let cell = cells.first { $0.recipient == recipient && $0.size == size }!
-                    return pad(notApplicable(cell).map { "n/a:\($0.rawValue)" } ?? "run", 8)
+                    if let na = notApplicable(cell) { return pad("n/a:\(na.rawValue)", 12) }
+                    return pad(kind(cell) == .honest ? "run:NODE" : "run", 12)
                 }
                 groups.append(marks.joined(separator: " "))
             }
-            lines.append(pad(label, 22) + pad(transition, 16) + "| " + groups.joined(separator: " | "))
+            lines.append(pad("\(row.pair.first.rawValue) → \(row.pair.second.rawValue)", 22)
+                         + pad(row.transition.rawValue, 28) + "| " + groups.joined(separator: " | "))
         }
-        for first in media {
-            let all = allCells(first: first)
-            for second in media where second != first {
-                for transition in AppTransition.allCases {
-                    row("\(first.rawValue) → \(second.rawValue)", transition.rawValue,
-                        all.filter { $0.second == second && $0.transition == transition })
-                }
-            }
-        }
-        let cn = allChangeNetworkCells()
-        for first in changeNetworkFirsts {
-            for second in media where second != first {
-                row("\(first.rawValue) → \(second.rawValue)", "changeNetwork", cn.filter { $0.first == first && $0.second == second })
-            }
-        }
-        lines.append(pad("any pair with " + libraryOnlyMedia.joined(separator: ", "), 38) + "| n/a:NOMEDIUM (not counted)")
+        lines.append(pad("any pair with " + libraryOnlyMedia.joined(separator: ", "), 50) + "| n/a:NOMEDIUM (not counted)")
         lines.append("")
         lines.append("BURST rows (bob online; several messages to him at once; requests guard without the no-fault count):")
-        lines.append(pad("first → second", 22) + pad("transition", 16) + "| " + AppBurstKind.allCases.map(\.label).joined(separator: " "))
+        lines.append(pad("first → second", 22) + pad("transition", 28) + "| " + AppBurstKind.allCases.map(\.label).joined(separator: " "))
         for first in media {
             let bursts = burstCells(first: first)
             for second in media where second != first {
@@ -374,21 +554,23 @@ enum AppTransitionMatrix {
                     let marks = AppBurstKind.allCases.map { kind in
                         pad(bursts.contains(AppBurstCell(first: first, second: second, transition: transition, kind: kind)) ? "run" : "none", 8)
                     }
-                    lines.append(pad("\(first.rawValue) → \(second.rawValue)", 22) + pad(transition.rawValue, 16) + "| " + marks.joined(separator: " "))
+                    lines.append(pad("\(first.rawValue) → \(second.rawValue)", 22) + pad(transition.rawValue, 28) + "| " + marks.joined(separator: " "))
                 }
             }
         }
         lines.append("")
         let bursts = media.reduce(0) { $0 + burstCells(first: $1).count }
-        let all = media.flatMap { allCells(first: $0) } + allChangeNetworkCells()
-        let runs = all.filter { notApplicable($0) == nil }.count + bursts
+        let all = allCells
+        let runs = all.filter { notApplicable($0) == nil }
         let total = all.count + bursts
         let counts = AppNotApplicable.allCases.compactMap { na -> String? in
             let n = all.filter { notApplicable($0) == na }.count
             return n > 0 ? "\(na.rawValue) \(n)" : nil
         }
-        lines.append("cells: \(total), run: \(runs), n/a: \(total - runs) (\(counts.joined(separator: ", ")))")
+        let node = runs.filter { kind($0) == .honest }.count
+        lines.append("cells: \(total), run: \(runs.count + bursts) (of which NODE \(node)), n/a: \(total - runs.count - bursts) (\(counts.joined(separator: ", ")))")
         lines.append("legend:")
+        lines.append("  run:NODE: the node (on the hub) is out of Alice's reach, or of an asleep Bob's: Alice's row must be honest, an asleep Bob shows it once if Alice was still sending when he woke; Bob's half of an off NODE cell is n/a (he never comes back).")
         for na in AppNotApplicable.allCases { lines.append("  n/a:\(na.rawValue): \(na.reason)") }
         return lines.map { line in
             var trimmed = line
@@ -429,19 +611,23 @@ struct AppTransitionTimers {
     /// or the LAN, whose airtime is 0, so this is the pass.
     static func deliver(_ medium: AppMedium, _ size: AppSize) -> Double { pass }
 
+    /// The stale-route recovery itself, without the delivery on the second (see `stale`).
+    func staleRecovery(_ size: AppSize) -> Double {
+        switch size {
+        case .tiny: 2 * retryFirst + 2 * Self.pass
+        case .linkPacket, .resource: 2 * (establishFirst + retryFirst + Self.pass)
+        }
+    }
+
     /// The route on the first medium is stale or stranded: reference's worst case. Opportunistic:
     /// attempts at 0 and in (W, W+4] go on the held path; the third, in (2W, 2W+8], drops and
     /// rediscovers it (LXMRouter.py:3120-3135). Link copies: a link times out (E), the router asks
     /// and retries after W on the next pass, twice, then goes on the second medium.
-    func stale(_ size: AppSize) -> Double {
-        switch size {
-        case .tiny: 2 * retryFirst + 2 * Self.pass + Self.deliver(second, size)
-        case .linkPacket, .resource: 2 * (establishFirst + retryFirst + Self.pass) + Self.deliver(second, size)
-        }
-    }
+    func stale(_ size: AppSize) -> Double { staleRecovery(size) + Self.deliver(second, size) }
 
     /// The route was culled before the send (a spawned interface that went: a LAN peer, an accepted
-    /// listener connection): no path, so the send asks at once (LXMRouter.py:2105-2108).
+    /// listener connection; or an interface removed for good, a disabled hub entry): no path, so the
+    /// send asks at once (LXMRouter.py:2105-2108).
     func culled(_ size: AppSize) -> Double { Self.deliver(second, size) }
 
     /// Bob is back on the first 3 s after the send: the first attempt is lost, the next goes after
@@ -456,6 +642,9 @@ struct AppTransitionTimers {
 
     /// Reference's bound for a moved recipient (its host does not announce on connect): `stale`.
     func moved(_ size: AppSize) -> Double { stale(size) }
+
+    /// Bob opens the app 3 s after the send: from then, the stale-route worst case.
+    func woken(_ size: AppSize) -> Double { 3 + stale(size) }
 
     /// The node copy: handed off at the third counted attempt (`LXMFDelivery
     /// .propagationFallbackAfterAttempts`), each at most a retry wait (or an establishment timeout
@@ -476,12 +665,14 @@ struct AppTransitionTimers {
     /// that is lost, and the next one, at most a 7 s path wait later, is answered.
     func changeNetwork(_ size: AppSize) -> Double {
         let redial = Double(AppWorldTCP.userTimeout + 5) + Self.pathWait + Self.pass
-        let staleRecovery: Double = switch size {
-        case .tiny: 2 * retryFirst + 2 * Self.pass
-        case .linkPacket, .resource: 2 * (establishFirst + retryFirst + Self.pass)
-        }
-        let recovery = second == .hub ? max(redial, staleRecovery) : staleRecovery
+        let recovery = second == .hub ? max(redial, staleRecovery(size)) : staleRecovery(size)
         return recovery + Self.deliver(second, size)
+    }
+
+    /// bobChangesNetwork: Bob is out of reach until his hub socket, idle, dies by its keepalive
+    /// (29 s) and his app redials over cellular 5 s later; from then, the stale-route worst case.
+    func bobChangesNetwork(_ size: AppSize) -> Double {
+        Double(AppWorldTCP.keepaliveGivesUp + 5) + stale(size)
     }
 }
 
@@ -489,7 +680,8 @@ struct AppTransitionTimers {
 
 /// The clauses a cell checks, for wrapping one that fails as a known issue.
 enum AppTransitionClause: String, Sendable {
-    case outcome, inbox, medium, bound, requests, announces, spacing, pushed, pushProof, stored, collected, neverFailed
+    case outcome, inbox, medium, bound, requests, announces, bobAnnounces, spacing, pushed, pushProof, stored
+    case storedOnce, collected, neverFailed, honest, reached, boundary, sendable
 }
 
 enum AppTransitionKnownIssues {
@@ -510,14 +702,16 @@ enum AppTransitionKnownIssues {
 @MainActor
 enum AppTransitionScenario {
     struct Measured {
-        /// No-fault runs: Alice's path requests for Bob and her full announces, from the fault point,
-        /// after each virtual second (index = seconds since that point).
-        var series: [(requests: Int, full: Int)] = []
+        /// No-fault runs: Alice's path requests for Bob and full announces, and Bob's full announces,
+        /// from the fault point, after each virtual second (index = seconds since that point).
+        var series: [(requests: Int, full: Int, bobFull: Int)] = []
 
-        func at(_ seconds: Double) -> (requests: Int, full: Int) {
-            guard !series.isEmpty else { return (0, 0) }
+        func at(_ seconds: Double) -> (requests: Int, full: Int, bobFull: Int) {
+            guard !series.isEmpty else { return (0, 0, 0) }
             return series[min(series.count - 1, max(0, Int(seconds.rounded(.up))))]
         }
+
+        var seconds: Int { max(0, series.count - 1) }
     }
 
     static var baselines: [String: Measured] = [:]
@@ -629,12 +823,15 @@ enum AppTransitionScenario {
         }
     }
 
-    /// Alice and Bob on the cell's media, launched and introduced, the chat open, a quiet minute,
-    /// and Bob's announce on the first medium only. Nil (after recording why) when the premise fails.
-    static func build(_ cell: AppTransitionCell) async -> Network? {
+    /// Alice and Bob on the cell's media (or `mediaOverride`), launched and introduced, the chat
+    /// open, a quiet minute, and Bob's announce on the first medium only. Nil (after recording why)
+    /// when the premise fails.
+    static func build(_ cell: AppTransitionCell, mediaOverride: Set<AppMedium>? = nil) async -> Network? {
         let world = AppWorld()
-        let media = media(cell)
-        let stored = cell.recipient != .online
+        let media = mediaOverride ?? media(cell)
+        // Both apps use the node for a recipient who is not online, and in that cell's no-fault
+        // baseline (`mediaOverride`), so the baseline counts what the node's presence costs too.
+        let stored = cell.recipient != .online || mediaOverride != nil
         let alice = world.phone("alice", usesPropagationNode: stored, platform: .mac, pushRegistered: false,
                                 periodicSync: false, onLAN: media.contains(.lan), onHub: media.contains(.hub),
                                 listens: media.contains(.listener))
@@ -669,7 +866,7 @@ enum AppTransitionScenario {
         await alice.openChat(with: bob)
         await world.advance(seconds: 60, step: 5)
 
-        if cell.transition == .moved {
+        if [.moved, .movedUnannounced].contains(cell.transition) {
             await world.take(bob, offOf: cell.second)
             await world.advance(seconds: 30, step: 5)
         }
@@ -699,40 +896,62 @@ enum AppTransitionScenario {
         }
     }
 
-    /// How long a no-fault baseline counts: past the longest window a fault cell of this pair can
-    /// have (the slowest setup, 35 s, plus twice the largest bound).
-    static func baselineSeconds(_ timers: AppTransitionTimers) -> Int {
-        let largest = [timers.stale(.resource), timers.comesBack(.resource), timers.changeNetwork(.resource)].max() ?? 0
-        return min(3600, 35 + Int(largest * 2) + 120)
+    /// How long a no-fault baseline counts: past the longest span a cell measuring against it can
+    /// have. Online: the slowest setup (35 s), twice the largest bound, the 90 s once-window; with
+    /// the hub for the node: an asleep cell's collection and an off cell's watch window too.
+    static func baselineSeconds(_ timers: AppTransitionTimers, withNode: Bool) -> Int {
+        let largest = [timers.stale(.resource), timers.comesBack(.resource), timers.changeNetwork(.resource),
+                       timers.bobChangesNetwork(.resource)].max() ?? 0
+        return withNode ? 900 : min(3600, 35 + Int(largest * 2) + 120 + 100)
     }
 
     /// The bound for this cell (see `AppTransitionTimers`), as the library's `bound`.
     static func bound(_ cell: AppTransitionCell, _ timers: AppTransitionTimers) -> Double {
         let spawned: Set<AppMedium> = [.lan, .listener]
-        guard let transition = cell.transition else { return timers.changeNetwork(cell.size) }
+        let transition = cell.transition
         if cell.recipient == .asleepRegistered, [.senderComesBack, .senderFlapping].contains(transition) {
             // Bob is asleep, so not on the first medium when Alice's interface comes back: the copy
             // reaches the hub only once Alice holds the hub's route.
             return spawned.contains(cell.first) ? timers.culled(cell.size) : timers.stale(cell.size)
         }
         switch transition {
-        case .take: return spawned.contains(cell.first) ? timers.culled(cell.size) : timers.stale(cell.size)
+        case .take, .senderRelaunchesBeforeFlush, .senderRelaunchesAfterFlush:
+            // A relaunch row sends after the relaunch, from the state the take left.
+            return spawned.contains(cell.first) ? timers.culled(cell.size) : timers.stale(cell.size)
         case .silentRecently: return timers.stale(cell.size)
         case .flapping, .senderFlapping:
             // Reference reaches the second by rediscovery whatever the first does; the message may
             // also go on the first in an on window (both deliver in one pass here).
             return timers.stale(cell.size) - AppTransitionTimers.deliver(cell.second, cell.size)
                 + max(AppTransitionTimers.deliver(cell.first, cell.size), AppTransitionTimers.deliver(cell.second, cell.size))
-        case .silentLongAgo:
+        case .silentLongAgo, .silentLongAgoUnannounced:
             // Past the timeout a spawned interface at Alice is gone (LAN eviction, the accepted
             // connection's keepalive) and its route culled; her hub socket is fine: the route is stale.
             return spawned.contains(cell.first) ? timers.culled(cell.size) : timers.stale(cell.size)
-        case .moved: return timers.moved(cell.size)
+        case .moved, .movedUnannounced: return timers.moved(cell.size)
         case .comesBack: return timers.comesBack(cell.size)
         case .senderComesBack:
             return timers.comesBack(cell.size) - AppTransitionTimers.deliver(cell.first, cell.size)
                 + max(AppTransitionTimers.deliver(cell.first, cell.size), AppTransitionTimers.deliver(cell.second, cell.size))
+        case .changeNetwork: return timers.changeNetwork(cell.size)
+        case .bobChangesNetwork: return timers.bobChangesNetwork(cell.size)
+        case .listenerOff, .listenerPortChanged, .bobDisablesEntry, .hubEntryDisabled, .autoInterfaceOff:
+            // Each switch removes the first medium's interfaces at Alice (a stopped listener's
+            // connections, a FIN from Bob's removed slot, a removed hub slot, removed LAN peers), so
+            // its routes are culled before the send.
+            return timers.culled(cell.size)
+        case .bobWakesMidSend: return timers.woken(cell.size)
         }
+    }
+
+    /// The bound for a message that ends on the node.
+    static func storedBound(_ cell: AppTransitionCell, _ timers: AppTransitionTimers) -> Double {
+        if cell.transition == .changeNetwork, cell.first == .hub {
+            // The node is behind the hub slot that must first die and redial.
+            return max(timers.stored(cell.size), timers.changeNetwork(cell.size))
+        }
+        if cell.transition == .bobChangesNetwork { return max(timers.stored(cell.size), bound(cell, timers)) }
+        return timers.stored(cell.size)
     }
 
     /// Alice's row as the chat shows it.
@@ -743,15 +962,28 @@ enum AppTransitionScenario {
         return only.split(separator: ";").contains { $0 == description }
     }
 
+    /// The no-fault measurements for this cell's pair, size and media, measured once per process.
+    static func baseline(for cell: AppTransitionCell) async throws -> Measured? {
+        let withNode = cell.recipient != .online
+        let key = "\(cell.first.rawValue)|\(cell.second.rawValue)|\(cell.size.rawValue)|\(withNode)"
+        if let known = baselines[key] { return known }
+        let probe = AppTransitionCell(first: cell.first, second: cell.second, transition: .silentRecently,
+                                      recipient: .online, size: cell.size)
+        let measured = try await run(probe, fault: false, mediaOverride: withNode ? media(cell) : nil)
+        if let measured { baselines[key] = measured }
+        return measured
+    }
+
     /// Run one cell. `fault: false` runs it with no transition and returns its measurements (the
-    /// cost guard's baseline; online cells only).
+    /// cost guard's baseline; Bob online), over `mediaOverride` when given.
     @discardableResult
-    static func run(_ cell: AppTransitionCell, fault: Bool = true) async throws -> Measured? {
+    static func run(_ cell: AppTransitionCell, fault: Bool = true, mediaOverride: Set<AppMedium>? = nil) async throws -> Measured? {
         if fault, !only(cell.testDescription) { return nil }
-        guard let net = await build(cell) else { return nil }
+        guard let net = await build(cell, mediaOverride: mediaOverride) else { return nil }
         let (world, alice, bob, node, timers) = (net.world, net.alice, net.bob, net.node, net.timers)
         let first = cell.first, second = cell.second
         let description = cell.testDescription
+        let kind = AppTransitionMatrix.kind(cell)
         let faultAt = world.elapsed
         let wallStart = ContinuousClock.now
         defer { print("WALL \(fault ? "" : "baseline ")\(description) \(ContinuousClock.now - wallStart)") }
@@ -765,29 +997,102 @@ enum AppTransitionScenario {
         }
         func onceWindow() async { await calm(90, coarse: 15) }
         let control = world.controlMark(of: alice)
+        let bobControl = world.controlMark(of: bob)
         let ups0 = world.interfaceUps(of: alice)
+        let bobUps0 = world.interfaceUps(of: bob)
 
-        // The 2000 B message's file, picked before the fault (the composer holds it).
+        if !fault {
+            let seconds = baselineSeconds(timers, withNode: mediaOverride != nil)
+            var series: [(requests: Int, full: Int, bobFull: Int)] = []
+            func sample() {
+                series.append((world.pathRequests(by: alice, for: bob.address, since: control).count,
+                               world.fullAnnounces(by: alice, since: control),
+                               world.fullAnnounces(by: bob, since: bobControl)))
+            }
+            sample()
+            for _ in 0..<(seconds / 5 + 1) {
+                await world.advance(seconds: 5, step: 5)
+                for _ in 0..<5 { sample() }
+            }
+            await world.shutDown()
+            return Measured(series: series)
+        }
+
+        // The 2000 B message's file, picked before the fault (the composer holds it); after the
+        // relaunch for a relaunch row (a new process has an empty composer).
         let text = text(cell.size, from: alice, to: bob)
-        if cell.size == .resource {
+        if cell.size == .resource, !cell.transition.relaunches {
             await alice.attach(resourceAttachment(from: alice, to: bob, text: text), kind: AttachmentKind.file, name: "f.bin")
         }
 
         // The transition, up to the send.
-        if fault {
-            switch cell.transition {
-            case nil: world.changeNetwork(alice)
-            case .take?: await world.take(alice, offOf: first)
-            case .silentRecently?, .comesBack?, .flapping?: world.silence(bob, on: first)
-            case .silentLongAgo?:
-                world.silence(bob, on: first)
-                await world.advance(seconds: AppWorld.silentLifetime(first).goneBy + 5, step: 5)
-            case .moved?:
-                await world.putBack(bob, onto: second)
-                await world.advance(seconds: 10, step: 5)
-                await world.take(bob, offOf: first)
-                await world.advance(seconds: 2)
-            case .senderComesBack?, .senderFlapping?: await world.take(alice, offOf: first)
+        switch cell.transition {
+        case .changeNetwork: world.changeNetwork(alice)
+        case .bobChangesNetwork: world.changeNetwork(bob)
+        case .take: await world.take(alice, offOf: first)
+        case .silentRecently, .comesBack, .flapping, .bobWakesMidSend: world.silence(bob, on: first)
+        case .silentLongAgo, .silentLongAgoUnannounced:
+            if cell.transition == .silentLongAgoUnannounced { world.suppressFullAnnounces(of: bob, on: second, quietToo: true) }
+            world.silence(bob, on: first)
+            await world.advance(seconds: AppWorld.silentLifetime(first).goneBy + 5, step: 5)
+        case .moved, .movedUnannounced:
+            if cell.transition == .movedUnannounced { world.suppressFullAnnounces(of: bob, on: second, quietToo: true) }
+            await world.putBack(bob, onto: second)
+            await world.advance(seconds: 10, step: 5)
+            await world.take(bob, offOf: first)
+            await world.advance(seconds: 2)
+        case .senderComesBack, .senderFlapping: await world.take(alice, offOf: first)
+        case .listenerOff:
+            // Settings › Direct Connections; the switch applies when the app next becomes active.
+            await alice.store.send(.binding(.set(\.listenEnabled, false)))
+            await alice.foreground()
+        case .listenerPortChanged:
+            await alice.store.send(.binding(.set(\.listenPort, 4343)))
+            await alice.foreground()
+        case .bobDisablesEntry:
+            await bob.store.send(.setNodeEnabled(id: Phone.listenerEntry(host: alice.name).id, enabled: false))
+            await world.settle()
+        case .hubEntryDisabled:
+            await alice.store.send(.setNodeEnabled(id: Phone.hubEntry.id, enabled: false))
+            await world.settle()
+        case .autoInterfaceOff:
+            await alice.store.send(.binding(.set(\.autoInterfaceEnabled, false)))
+            await world.settle()
+        case .senderRelaunchesBeforeFlush, .senderRelaunchesAfterFlush:
+            let afterFlush = cell.transition == .senderRelaunchesAfterFlush
+            let flush = seconds(DestinationStoreTuning().flushInterval)
+            if afterFlush { await world.advance(seconds: Int(flush) + 8, step: 1) }
+            let age = alice.routeLearnedAt(to: bob).map { world.now.timeIntervalSince($0) } ?? -1
+            check(afterFlush ? age > flush : (age >= 0 && age < flush), .boundary, description,
+                  "premise: alice's route was learned \(String(format: "%.1f", age)) s before the cut, \(afterFlush ? "after" : "before") the \(flush) s flush")
+            await world.take(alice, offOf: first)
+            await world.advance(seconds: Int(flush) + 3, step: 1)
+            let stored = await alice.storedRouteMedium(to: bob)
+            let storedText = stored.map { $0?.rawValue ?? "other" } ?? "none"
+            if first == .hub {
+                // A TCP client keeps its routes across a drop (it reconnects under its id).
+                check(stored == .some(.hub), .boundary, description,
+                      "before the quit alice's database still holds the kept hub route: \(storedText)")
+            } else {
+                check(stored != .some(first), .boundary, description,
+                      "before the quit alice's database no longer holds the culled \(first.rawValue) route: \(storedText)")
+            }
+            await alice.quit()
+            await world.advance(seconds: 5, step: 5)
+            alice.startNewProcess()
+            await alice.open()
+            await alice.waitUntilLaunched()
+            // What the launched process holds: its rows loaded (a path on an interface that is not
+            // up is not kept), and whatever Bob's reconnect announced since.
+            let relaunched = appMedium(await alice.routeMedium(to: bob))
+            if first != .hub {
+                check(relaunched != first, .boundary, description,
+                      "the relaunched app's route to bob is not on the culled \(first.rawValue): \(relaunched?.rawValue ?? "none")")
+            }
+            await alice.openChat(with: bob, requireSend: false)
+            print("RELAUNCH \(description) age \(String(format: "%.1f", age)) stored \(storedText) at launch \(relaunched?.rawValue ?? "none") now \(appMedium(await alice.routeMedium(to: bob))?.rawValue ?? "none")")
+            if cell.size == .resource {
+                await alice.attach(resourceAttachment(from: alice, to: bob, text: text), kind: AttachmentKind.file, name: "f.bin")
             }
         }
         switch cell.recipient {
@@ -799,26 +1104,45 @@ enum AppTransitionScenario {
         case .off: await bob.quit()
         }
 
-        // The send.
+        // The send. A person can send only while the chat's Send button is enabled.
+        let sendable = alice.store.state.reachablePeers.contains(bob.address.hexString)
+        check(sendable, .sendable, description, "alice's Send button is enabled for bob")
+        guard sendable else {
+            await world.shutDown()
+            return nil
+        }
+        let routeAtSend = appMedium(await alice.routeMedium(to: bob))
+        if [.silentLongAgoUnannounced, .movedUnannounced].contains(cell.transition) {
+            // From the send on, Bob's answers to Alice's path requests go; his full announces stay lost.
+            check(routeAtSend != second, .boundary, description,
+                  "premise: nothing of bob's moved alice's route onto the \(second.rawValue) before the send: \(routeAtSend?.rawValue ?? "none")")
+            world.allowPathResponses(of: bob, on: second)
+        }
         let mark = world.arrivalMark(of: bob)
         let start = world.elapsed
         let hash = try await alice.send(text, to: bob)
         let bound = bound(cell, timers)
-        let waitCap = min(3600, Int(bound * 2) + 120)
+        let storedBound = storedBound(cell, timers)
+        let waitCap = min(3600, Int(max(bound, kind == .online ? 0 : storedBound) * 2) + 120)
         let step = 1
         let resolution = Double(step)
-        let fineFor = Int(max(bound, timers.stored(cell.size))) + step + 2
+        let fineFor = Int(max(bound, storedBound)) + step + 2
         func since(_ d: Duration) -> Double { seconds(d - start) }
         var confirmedAt: Duration?
         var storedAt: Duration?
         var failedSeen = false
         var pushedAt: Duration?
-        var costAtConfirmation = (requests: 0, full: 0, ups: 0)
         var requestTimes: [Duration] = []
-        // The most copies for Bob the node held at once (a collected copy is purged from it).
+        // The most copies for Bob the node held at once, and every copy it ever accepted for him
+        // (a collected copy is purged from it).
         var mostHeld = 0
+        var accepted: Set<String> = []
         func note() async throws {
-            if let node { mostHeld = max(mostHeld, node.store.state.pn.store.entries(forDestination: bob.address).count) }
+            if let node {
+                let entries = node.store.state.pn.store.entries(forDestination: bob.address)
+                mostHeld = max(mostHeld, entries.count)
+                accepted.formUnion(entries.map(\.transientId.hexString))
+            }
             let status = try await alice.status(of: hash)
             if status == MessageStatus.failed { failedSeen = true }
             if storedAt == nil, status == MessageStatus.propagated { storedAt = world.elapsed }
@@ -827,38 +1151,39 @@ enum AppTransitionScenario {
             }
             guard confirmedAt == nil, status == MessageStatus.delivered else { return }
             confirmedAt = world.elapsed
-            let requests = world.pathRequests(by: alice, for: bob.address, since: control)
-            requestTimes = requests
-            costAtConfirmation = (requests.count, world.fullAnnounces(by: alice, since: control),
-                                  world.interfaceUps(of: alice) - ups0)
+            requestTimes = world.pathRequests(by: alice, for: bob.address, since: control)
         }
         // Registered and asleep: the extension proves a pushed copy the moment it is pushed.
         var confirmedByPush: Bool?
         var proofsSent = 0
         func observe() async throws {
             try await note()
-            guard cell.recipient == .asleepRegistered, cell.size == .tiny, pushedAt != nil, confirmedByPush == nil
-            else { return }
+            guard kind == .pushed, pushedAt != nil, confirmedByPush == nil else { return }
             proofsSent = await bob.deliverWaitingPushes().count
             // No virtual time passes: Delivered now follows the pushed copy's proof.
             confirmedByPush = try await alice.status(of: hash) == MessageStatus.delivered
             try await note()
         }
-        if fault, cell.transition == .comesBack {
+        if cell.transition == .comesBack {
             await world.advance(seconds: 3)
             try await observe()
             world.restore(bob, on: first)
         }
-        if fault, cell.transition == .senderComesBack {
+        if cell.transition == .senderComesBack {
             await world.advance(seconds: 3)
             try await observe()
             await world.putBack(alice, onto: first)
         }
-        if fault, cell.transition == .flapping || cell.transition == .senderFlapping {
+        if cell.transition == .bobWakesMidSend {
+            await world.advance(seconds: 3)
+            try await observe()
+            await bob.foreground()
+        }
+        if cell.transition == .flapping || cell.transition == .senderFlapping {
             let senderSide = cell.transition == .senderFlapping
-            for second in 0..<60 {
-                if second > 0, second % 10 == 0 {
-                    let off = (second / 10) % 2 == 0
+            for tick in 0..<60 {
+                if tick > 0, tick % 10 == 0 {
+                    let off = (tick / 10) % 2 == 0
                     switch (senderSide, off) {
                     case (false, true): world.silence(bob, on: first)
                     case (false, false): world.restore(bob, on: first)
@@ -876,22 +1201,46 @@ enum AppTransitionScenario {
             }
         }
 
-        switch cell.recipient {
-        case .online:
-            if !fault {
-                var series: [(requests: Int, full: Int)] = []
-                func sample() {
-                    series.append((world.pathRequests(by: alice, for: bob.address, since: control).count,
-                                   world.fullAnnounces(by: alice, since: control)))
+        /// What both apps spent from the fault to now, against the same pair and media with no fault.
+        /// `took`: from the send to the decision the guard allows requests for; `attempts`: further
+        /// requests allowed (a delivery copy that keeps trying beside the node copy).
+        func costGuard(took: Double?, attempts: Int) async throws {
+            let span = seconds(world.elapsed - faultAt)
+            let requests = world.pathRequests(by: alice, for: bob.address, since: control)
+            let full = world.fullAnnounces(by: alice, since: control)
+            let ups = world.interfaceUps(of: alice) - ups0
+            let bobFull = world.fullAnnounces(by: bob, since: bobControl)
+            let bobUps = world.interfaceUps(of: bob) - bobUps0
+            let window = referenceWindow(cell)
+            print("GUARD \(description) span \(Int(span)) requests \(requests.count) at \(requests.map { Int(since($0)) }) full \(full) ups \(ups) bobFull \(bobFull) bobUps \(bobUps)")
+            if let baseline = try await baseline(for: cell) {
+                if Int(span.rounded(.up)) > baseline.seconds {
+                    print("NOTE \(description) span \(Int(span)) s outruns the \(baseline.seconds) s baseline")
                 }
-                sample()
-                for _ in 0..<(baselineSeconds(timers) / 5 + 1) {
-                    await world.advance(seconds: 5, step: 5)
-                    for _ in 0..<5 { sample() }
+                let base = baseline.at(span)
+                if let took {
+                    let allowed = base.requests + Int(took / window) + 1 + attempts
+                    check(requests.count <= allowed, .requests, description,
+                          "path requests for bob over \(Int(span)) s: \(requests.count) ≤ no-fault \(base.requests) + ⌊\(Int(took))/\(String(format: "%.1f", window))⌋ + 1 + \(attempts) = \(allowed)")
                 }
-                await world.shutDown()
-                return Measured(series: series)
+                check(full <= base.full + ups, .announces, description,
+                      "alice's full announces over \(Int(span)) s: \(full) ≤ no-fault \(base.full) + \(ups) of her interface ups")
+                check(bobFull <= base.bobFull + bobUps, .bobAnnounces, description,
+                      "bob's full announces over \(Int(span)) s: \(bobFull) ≤ no-fault \(base.bobFull) + \(bobUps) of his interface ups")
             }
+            let gaps = zip(requests.dropFirst(), requests).map { seconds($0 - $1) }
+            check(gaps.allSatisfy { $0 + resolution >= window }, .spacing, description,
+                  "consecutive path requests for bob at least \(String(format: "%.1f", window)) s apart: gaps \(gaps.map { Int($0) }) at \(requests.map { Int(since($0)) }) s")
+        }
+        func trace() -> String {
+            let announces = world.fullAnnounceTimes(by: bob, since: bobControl)
+                .map { "\($0.medium.rawValue)@\(Int(seconds($0.at - start)))" }
+            return "routeAtSend \(routeAtSend?.rawValue ?? "none") bobFull [\(announces.joined(separator: " "))] suppressed \(world.suppressedAnnounces(of: bob))"
+        }
+        let attemptsAllowance = LXMFDelivery.opportunisticAttemptLimit
+
+        switch kind {
+        case .online, .woken:
             let decided = try await wait(world, upTo: waitCap, step: step, fineFor: fineFor, until: {
                 try await note()
                 let status = try await alice.status(of: hash)
@@ -899,20 +1248,18 @@ enum AppTransitionScenario {
             })
             try await note()
             let took = decided ? confirmedAt.map(since) : nil
-            let window = confirmedAt.map { seconds($0 - faultAt) } ?? 0
-            let (requests, full, ups) = costAtConfirmation
             let media = world.arrivalMedia(of: bob, since: mark)
             await onceWindow()
             let status = try await alice.status(of: hash)
             let rows = try await bob.rows(withBody: text).count
-            print("CELL \(description) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) row \(label(status)) failedSeen \(failedSeen) media \(media.map(\.rawValue).sorted()) rows \(rows) requests \(requests) at \(requestTimes.map { Int(since($0)) }) full \(full) ups \(ups) window \(Int(window))")
+            print("CELL \(description) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) row \(label(status)) failedSeen \(failedSeen) media \(media.map(\.rawValue).sorted()) rows \(rows) requests \(requestTimes.count) at \(requestTimes.map { Int(since($0)) }) \(trace())")
             check(status == MessageStatus.delivered && !failedSeen, .outcome, description,
                   "alice's row says Delivered and never said Not sent: \(label(status)), Not sent seen \(failedSeen)")
             check(rows == 1, .inbox, description, "bob's chat shows it once: \(rows)")
             let expected: String
             let mediaOK: Bool
             switch cell.transition {
-            case .comesBack?, .flapping?, .senderComesBack?, .senderFlapping?:
+            case .comesBack, .flapping, .senderComesBack, .senderFlapping:
                 expected = "the first or the second (\(first.rawValue), \(second.rawValue))"
                 mediaOK = !media.isEmpty && media.isSubset(of: [first, second])
             default:
@@ -922,31 +1269,11 @@ enum AppTransitionScenario {
             check(mediaOK, .medium, description, "it reached bob's app by \(expected): \(media.map(\.rawValue).sorted())")
             check((took ?? .infinity) - resolution <= bound, .bound, description,
                   "Delivered within \(String(format: "%.1f", bound)) s of the send: \(took.map { String(format: "%.1f", $0) } ?? "never")")
-            // Cost guard: against the same cell with no fault.
-            let key = "\(first.rawValue)|\(second.rawValue)|\(cell.size.rawValue)"
-            var baseline = baselines[key]
-            if baseline == nil {
-                baseline = try await run(AppTransitionCell(first: first, second: second, transition: .silentRecently,
-                                                           recipient: .online, size: cell.size), fault: false)
-                if let baseline { baselines[key] = baseline }
-            }
-            let window7 = referenceWindow(cell)
-            if let baseline, let took {
-                let base = baseline.at(window)
-                let allowed = base.requests + Int(took / window7) + 1
-                check(requests <= allowed, .requests, description,
-                      "path requests for bob \(requests) ≤ no-fault \(base.requests) over the same \(Int(window)) s + ⌊\(Int(took))/\(String(format: "%.1f", window7))⌋ + 1 (reference's window)")
-                let allowedAnnounces = base.full + ups
-                check(full <= allowedAnnounces, .announces, description,
-                      "full announces \(full) ≤ no-fault \(base.full) over the same \(Int(window)) s + \(ups) of alice's interface ups")
-            }
-            let gaps = zip(requestTimes.dropFirst(), requestTimes).map { seconds($0 - $1) }
-            check(gaps.allSatisfy { $0 + resolution >= window7 }, .spacing, description,
-                  "consecutive path requests for bob at least \(String(format: "%.1f", window7)) s apart: gaps \(gaps.map { Int($0) }) at \(requestTimes.map { Int(since($0)) }) s")
+            try await costGuard(took: took, attempts: 0)
             await world.shutDown()
             return nil
 
-        case .asleepRegistered where cell.size == .tiny:
+        case .pushed:
             try await observe()
             var waited = 0
             while pushedAt == nil, waited < waitCap {
@@ -956,7 +1283,7 @@ enum AppTransitionScenario {
                 try await observe()
             }
             let took = pushedAt.map(since)
-            print("CELL \(description) pushed \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) row \(label(try await alice.status(of: hash))) byPush \(String(describing: confirmedByPush)) proofs \(proofsSent)")
+            print("CELL \(description) pushed \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) row \(label(try await alice.status(of: hash))) byPush \(String(describing: confirmedByPush)) proofs \(proofsSent) \(trace())")
             check(pushedAt != nil, .pushed, description, "the hub pushed a packet for bob")
             check((took ?? .infinity) - resolution <= bound, .bound, description,
                   "pushed within \(String(format: "%.1f", bound)) s: \(took.map { String(format: "%.1f", $0) } ?? "never")")
@@ -972,10 +1299,11 @@ enum AppTransitionScenario {
             check(rows == 1, .inbox, description, "once: \(rows)")
             check(status == MessageStatus.delivered && !failedSeen, .outcome, description,
                   "alice's row says Delivered, never Not sent: \(label(status)), Not sent seen \(failedSeen)")
+            try await costGuard(took: took, attempts: 0)
             await world.shutDown()
             return nil
 
-        case .asleepRegistered, .asleepUnregistered, .off:
+        case .stored:
             let node = node!
             let decided = try await wait(world, upTo: waitCap, step: step, fineFor: fineFor, until: {
                 try await note()
@@ -984,10 +1312,9 @@ enum AppTransitionScenario {
             })
             try await note()
             let took = decided ? storedAt.map(since) : nil
-            let storedBound = timers.stored(cell.size)
             let held = node.store.state.pn.store.entries(forDestination: bob.address).count
             let decision = try await alice.status(of: hash)
-            print("CELL \(description) stored \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", storedBound)) row \(label(decision)) held \(held)")
+            print("CELL \(description) stored \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", storedBound)) row \(label(decision)) held \(held) \(trace())")
             check(took != nil, .stored, description, "alice's row says Stored for pickup: \(label(decision))")
             check((took ?? .infinity) - resolution <= storedBound, .bound, description,
                   "stored within \(String(format: "%.1f", storedBound)) s: \(took.map { String(format: "%.1f", $0) } ?? "never")")
@@ -1001,7 +1328,8 @@ enum AppTransitionScenario {
                 let held = node.store.state.pn.store.entries(forDestination: bob.address).count
                 check(!failedSeen && status == MessageStatus.propagated, .neverFailed, description,
                       "alice's row still says Stored for pickup and never said Not sent: \(label(status)), Not sent seen \(failedSeen)")
-                check(held == 1 && mostHeld == 1, .outcome, description, "stored on the node once: \(held) now, at most \(mostHeld)")
+                check(held == 1 && accepted.count == 1, .storedOnce, description,
+                      "the node accepted one copy for bob and holds it: accepted \(accepted.count), holds \(held)")
             } else {
                 await bob.foreground()
                 let collected = try await wait(world, upTo: 900, fineFor: 120, until: {
@@ -1013,15 +1341,52 @@ enum AppTransitionScenario {
                 let status = try await alice.status(of: hash)
                 // A registered Bob's "propagated" push can wake him and collect the copy within the
                 // pass that stored it, before the node is sampled: count what he downloaded too.
-                let downloads = try await bob.downloadedTransientIds().count
-                print("CELL \(description) collected \(collected) rows \(rows.count) arrival \(rows.map(\.arrivalMethod)) row \(label(status)) mostHeld \(mostHeld) downloads \(downloads)")
+                let downloads = try await bob.downloadedTransientIds()
+                let copies = Set(accepted.map { $0.lowercased() }).union(downloads.map { $0.lowercased() })
+                print("CELL \(description) collected \(collected) rows \(rows.count) arrival \(rows.map(\.arrivalMethod)) row \(label(status)) mostHeld \(mostHeld) accepted \(accepted.count) downloads \(downloads.count)")
                 check(collected, .collected, description, "bob's chat shows it after he opens the app")
                 check(rows.count == 1, .inbox, description, "once: \(rows.count)")
                 check(!failedSeen && status != MessageStatus.failed, .neverFailed, description,
                       "alice's row never said Not sent: \(label(status)), Not sent seen \(failedSeen)")
-                check(mostHeld <= 1 && downloads <= 1 && max(mostHeld, downloads) == 1, .outcome, description,
-                      "stored on the node once: at most \(mostHeld) held at a time, \(downloads) downloaded by bob")
+                check(copies.count == 1 && mostHeld <= 1, .storedOnce, description,
+                      "the node accepted one copy for bob (accepted or downloaded: \(copies.count)), at most one held at a time (\(mostHeld))")
             }
+            try await costGuard(took: took, attempts: attemptsAllowance)
+            await world.shutDown()
+            return nil
+
+        case .honest:
+            // The node is out of reach: whatever the row ends as, it must be true.
+            let decided = try await wait(world, upTo: waitCap, step: step, fineFor: fineFor, until: {
+                try await note()
+                let status = try await alice.status(of: hash)
+                return status == MessageStatus.propagated || status == MessageStatus.delivered || status == MessageStatus.failed
+            })
+            try await note()
+            let decisionTook = decided ? seconds(world.elapsed - start) : nil
+            let atDecision = try await alice.status(of: hash)
+            if cell.recipient.asleep { await bob.foreground() }
+            // Past the delivery copy's last attempt, as an off stored cell.
+            let watch = Int(6 * (max(timers.retryFirst, timers.retrySecond) + max(timers.establishFirst, timers.establishSecond)
+                                 + AppTransitionTimers.pass)) + 60
+            await calm(watch, coarse: 15)
+            try await note()
+            let status = try await alice.status(of: hash)
+            let rows = cell.recipient == .off ? 0 : try await bob.rows(withBody: text).count
+            let media = world.arrivalMedia(of: bob, since: mark)
+            print("CELL \(description) decided \(decisionTook.map { String(format: "%.1f", $0) } ?? "never") at \(label(atDecision)) row \(label(status)) failedSeen \(failedSeen) storedSeen \(storedAt != nil) accepted \(accepted.count) rows \(rows) media \(media.map(\.rawValue).sorted()) \(trace())")
+            check(status != MessageStatus.delivered || rows == 1, .honest, description,
+                  "alice's row says Delivered only if bob's chat shows it: \(label(status)), bob shows \(rows)")
+            check(storedAt == nil || !accepted.isEmpty, .honest, description,
+                  "alice's row said Stored for pickup only if the node accepted it: accepted \(accepted.count)")
+            check(!(failedSeen && rows > 0), .honest, description,
+                  "alice's row said Not sent only while bob does not have it: bob shows \(rows)")
+            check(rows <= 1, .inbox, description, "bob's chat never shows it twice: \(rows)")
+            if cell.recipient.asleep, atDecision != MessageStatus.failed, atDecision != MessageStatus.propagated {
+                check(rows == 1, .reached, description,
+                      "alice was still sending when bob woke (\(label(atDecision))), so he shows it once: \(rows)")
+            }
+            try await costGuard(took: decisionTook, attempts: attemptsAllowance)
             await world.shutDown()
             return nil
         }
@@ -1112,46 +1477,153 @@ enum AppTransitionScenario {
     }
 }
 
-// MARK: - Suites, one per first medium (so they can run as separate processes)
+// MARK: - Suites (separate processes, split by pair so that each stays under 20 minutes; see the report)
 
-@MainActor @Suite(.serialized) struct AppTransitionsFromHub {
-    @Test(arguments: AppTransitionMatrix.cells(first: .hub))
+/// The world's faults, hub → listener.
+@MainActor @Suite(.serialized) struct AppTransitionsHubToListener {
+    @Test(arguments: AppTransitionMatrix.cells(.world, first: .hub, second: .listener))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
     }
 
-    @Test(arguments: AppTransitionMatrix.burstCells(first: .hub))
+    @Test(arguments: AppTransitionMatrix.burstCells(first: .hub, second: .listener))
     func burst(_ cell: AppBurstCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.runBurst(cell) }
     }
 }
 
-@MainActor @Suite(.serialized) struct AppTransitionsFromListener {
-    @Test(arguments: AppTransitionMatrix.cells(first: .listener))
+/// The world's faults, hub → lan.
+@MainActor @Suite(.serialized) struct AppTransitionsHubToLAN {
+    @Test(arguments: AppTransitionMatrix.cells(.world, first: .hub, second: .lan))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
     }
 
-    @Test(arguments: AppTransitionMatrix.burstCells(first: .listener))
+    @Test(arguments: AppTransitionMatrix.burstCells(first: .hub, second: .lan))
     func burst(_ cell: AppBurstCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.runBurst(cell) }
     }
 }
 
-@MainActor @Suite(.serialized) struct AppTransitionsFromLAN {
-    @Test(arguments: AppTransitionMatrix.cells(first: .lan))
+/// The world's faults, listener → hub.
+@MainActor @Suite(.serialized) struct AppTransitionsListenerToHub {
+    @Test(arguments: AppTransitionMatrix.cells(.world, first: .listener, second: .hub))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
     }
 
-    @Test(arguments: AppTransitionMatrix.burstCells(first: .lan))
+    @Test(arguments: AppTransitionMatrix.burstCells(first: .listener, second: .hub))
     func burst(_ cell: AppBurstCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.runBurst(cell) }
     }
 }
 
+/// The world's faults, listener → lan.
+@MainActor @Suite(.serialized) struct AppTransitionsListenerToLAN {
+    @Test(arguments: AppTransitionMatrix.cells(.world, first: .listener, second: .lan))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+
+    @Test(arguments: AppTransitionMatrix.burstCells(first: .listener, second: .lan))
+    func burst(_ cell: AppBurstCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.runBurst(cell) }
+    }
+}
+
+/// The world's faults, lan → hub.
+@MainActor @Suite(.serialized) struct AppTransitionsLANToHub {
+    @Test(arguments: AppTransitionMatrix.cells(.world, first: .lan, second: .hub))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+
+    @Test(arguments: AppTransitionMatrix.burstCells(first: .lan, second: .hub))
+    func burst(_ cell: AppBurstCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.runBurst(cell) }
+    }
+}
+
+/// The world's faults, lan → listener.
+@MainActor @Suite(.serialized) struct AppTransitionsLANToListener {
+    @Test(arguments: AppTransitionMatrix.cells(.world, first: .lan, second: .listener))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+
+    @Test(arguments: AppTransitionMatrix.burstCells(first: .lan, second: .listener))
+    func burst(_ cell: AppBurstCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.runBurst(cell) }
+    }
+}
+
+/// Alice changes network.
 @MainActor @Suite(.serialized) struct AppTransitionsChangeNetwork {
-    @Test(arguments: AppTransitionMatrix.changeNetworkCells())
+    @Test(arguments: AppTransitionMatrix.cells(.network, only: [.changeNetwork]))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+}
+
+/// Bob changes network (review I5).
+@MainActor @Suite(.serialized) struct AppTransitionsBobChangesNetwork {
+    @Test(arguments: AppTransitionMatrix.cells(.network, only: [.bobChangesNetwork]))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+}
+
+/// The app's own paths: the listener's switches (review I1).
+@MainActor @Suite(.serialized) struct AppTransitionsListenerSettings {
+    @Test(arguments: AppTransitionMatrix.cells(.settings, first: .listener))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+}
+
+/// The app's own paths: the hub entry and the LAN toggle (review I1).
+@MainActor @Suite(.serialized) struct AppTransitionsHubAndLANSettings {
+    @Test(arguments: AppTransitionMatrix.cells(.settings, only: [.hubEntryDisabled, .autoInterfaceOff]))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+}
+
+/// The sender quits and relaunches between the cut of hub and the send (review I1).
+@MainActor @Suite(.serialized) struct AppTransitionsRelaunchFromHub {
+    @Test(arguments: AppTransitionMatrix.cells(.relaunch, first: .hub))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+}
+
+/// The sender quits and relaunches between the cut of listener and the send (review I1).
+@MainActor @Suite(.serialized) struct AppTransitionsRelaunchFromListener {
+    @Test(arguments: AppTransitionMatrix.cells(.relaunch, first: .listener))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+}
+
+/// The sender quits and relaunches between the cut of lan and the send (review I1).
+@MainActor @Suite(.serialized) struct AppTransitionsRelaunchFromLAN {
+    @Test(arguments: AppTransitionMatrix.cells(.relaunch, first: .lan))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+}
+
+/// Recovery at the send (review I2).
+@MainActor @Suite(.serialized) struct AppTransitionsUnannounced {
+    @Test(arguments: AppTransitionMatrix.cells(.recovery, only: [.silentLongAgoUnannounced, .movedUnannounced]))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+}
+
+/// A recipient who wakes mid-send (review M1).
+@MainActor @Suite(.serialized) struct AppTransitionsWakesMidSend {
+    @Test(arguments: AppTransitionMatrix.cells(.recovery, only: [.bobWakesMidSend]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
     }

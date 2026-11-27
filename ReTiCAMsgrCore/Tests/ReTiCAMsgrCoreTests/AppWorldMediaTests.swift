@@ -211,7 +211,154 @@ struct AppWorldMediaTests {
         }
     }
 
+    // MARK: The cost readers
+
+    /// The readers count what the app wrote: one full announce per interface it went on (Bob's path
+    /// response to Alice's request is not one), each path request with a fresh tag once, with when it
+    /// went, and every interface that came back up after a take and put-back.
+    @Test(arguments: AppMedium.allCases)
+    func theCostReadersCountWhatTheAppWrote(on medium: AppMedium) async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await Self.pair(on: medium)
+            // Bob's rows in Alice's working set, as in every matrix cell.
+            await alice.openChat(with: bob)
+            await world.advance(seconds: 5)
+            let mark = world.controlMark(of: alice)
+            let bobMark = world.controlMark(of: bob)
+            let interfaces = alice.connectedInterfaces(on: medium)
+            #expect(!interfaces.isEmpty, "premise: alice is up on \(medium)")
+            for id in interfaces.sorted(by: { $0.rawValue < $1.rawValue }) {
+                await alice.store.send(.node(.client(.announceDeliveryFullOnInterface(id))))
+            }
+            await world.advance(seconds: 2)
+            #expect(world.fullAnnounces(by: alice, since: mark) == interfaces.count,
+                    "\(world.fullAnnounces(by: alice, since: mark)) full announces counted for \(interfaces.count) interfaces")
+            #expect(world.fullAnnounceTimes(by: alice, since: mark).allSatisfy { $0.medium == medium })
+
+            let firstAt = world.elapsed
+            await alice.store.send(.node(.client(.endpoint(.transport(.requestPath(destinationHash: bob.address))))))
+            await world.advance(seconds: 10)
+            let secondAt = world.elapsed
+            await alice.store.send(.node(.client(.endpoint(.transport(.requestPath(destinationHash: bob.address))))))
+            await world.advance(seconds: 2)
+            let requests = world.pathRequests(by: alice, for: bob.address, since: mark)
+            #expect(requests.count == 2 && zip(requests, [firstAt, secondAt]).allSatisfy { $0 >= $1 && $0 - $1 <= .seconds(1) },
+                    "path requests counted at \(requests), sent at \(firstAt) and \(secondAt)")
+            #expect(world.pathRequests(by: alice, for: alice.address, since: mark).isEmpty)
+            #expect(world.fullAnnounces(by: bob, since: bobMark) == 0, "bob's path responses were counted as full announces")
+
+            let ups = world.interfaceUps(of: alice)
+            await world.take(alice, offOf: medium)
+            await world.advance(seconds: 2)
+            await world.putBack(alice, onto: medium)
+            let back = await world.advance(upTo: 30) { !alice.connectedInterfaces(on: medium).isEmpty }
+            #expect(back, "premise: alice came back up on \(medium)")
+            await world.advance(seconds: 2)
+            #expect(world.interfaceUps(of: alice) - ups == alice.connectedInterfaces(on: medium).count,
+                    "\(world.interfaceUps(of: alice) - ups) ups counted for \(alice.connectedInterfaces(on: medium).count) interfaces back up")
+            await world.shutDown()
+        }
+    }
+
+    // MARK: The listener's port and a new listen
+
+    /// The listener moved to port 4343: Bob's entry dials 4242, so his dials are refused and he
+    /// stays down while Alice listens on 4343; moved back, his redial connects.
+    @Test func aListenerOnAnotherPortRefusesTheOldPort() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await Self.pair(on: .listener)
+            await alice.store.send(.binding(.set(\.listenPort, 4343)))
+            await alice.store.send(.connectTapped)
+            let moved = await world.advance(upTo: 10) {
+                alice.store.state.node.client.endpoint.tcpServer?.interface.port == 4343
+                    && alice.store.state.node.client.endpoint.tcpServer?.interface.status == .listening
+            }
+            #expect(moved, "premise: alice's listener is not listening on 4343")
+            let down = await world.advance(upTo: 10) { bob.connectedInterfaces(on: .listener).isEmpty }
+            #expect(down, "bob's connection to the old port stayed up")
+            let cameBack = await world.advance(upTo: 30) { !bob.connectedInterfaces(on: .listener).isEmpty }
+            #expect(!cameBack, "bob's dial of 4242 connected while alice listens on 4343")
+
+            await alice.store.send(.binding(.set(\.listenPort, 4242)))
+            await alice.store.send(.connectTapped)
+            let up = await world.advance(upTo: 30) { !bob.connectedInterfaces(on: .listener).isEmpty }
+            #expect(up, "bob did not connect once alice listened on 4242 again")
+            await world.shutDown()
+        }
+    }
+
+    /// A second `listen` replaces the listener: Bob's connection is dropped under him, his redial
+    /// connects to the new one, and Alice holds one connection from him, not two.
+    @Test func aNewListenReplacesTheListener() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await Self.pair(on: .listener)
+            let before = alice.connectedInterfaces(on: .listener)
+            #expect(before.count == 1, "premise: alice holds one connection from bob")
+            await alice.store.send(.node(.client(.endpoint(.tcpServer(.start)))))
+            let dropped = await world.advance(upTo: 5) { bob.connectedInterfaces(on: .listener).isEmpty }
+            #expect(dropped, "bob's connection outlived the listener that accepted it")
+            let back = await world.advance(upTo: 20) { !bob.connectedInterfaces(on: .listener).isEmpty }
+            #expect(back, "bob's redial did not reach the new listener")
+            await world.advance(seconds: 2)
+            let after = alice.connectedInterfaces(on: .listener)
+            #expect(after.count == 1 && after != before, "alice holds \(after) after the new listen (before: \(before))")
+            #expect(world.listenerConnections(of: alice, from: bob) == 1)
+            await world.shutDown()
+        }
+    }
+
+    // MARK: Suppressed announces
+
+    /// Bob's announces on a medium are suppressed, quiet ones too: they never reach Alice (her route
+    /// is not renewed) and are counted; on a direct medium his path response to her request is lost
+    /// too, and goes once path responses are allowed again.
+    @Test(arguments: AppMedium.allCases)
+    func aSuppressedFullAnnounceIsLostButAPathResponseGoes(on medium: AppMedium) async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await Self.pair(on: medium)
+            await alice.openChat(with: bob)
+            await world.advance(seconds: 5)
+            world.suppressFullAnnounces(of: bob, on: medium, quietToo: true)
+            let learned = alice.routeLearnedAt(to: bob)
+            #expect(learned != nil, "premise: alice holds a route to bob")
+            for id in bob.connectedInterfaces(on: medium).sorted(by: { $0.rawValue < $1.rawValue }) {
+                await bob.store.send(.node(.client(.announceDeliveryFullOnInterface(id))))
+            }
+            await world.advance(seconds: 3)
+            #expect(world.suppressedAnnounces(of: bob) >= 1, "no announce of bob's was suppressed")
+            #expect(alice.routeLearnedAt(to: bob) == learned, "a suppressed announce renewed alice's route")
+            if medium != .hub {
+                await alice.store.send(.node(.client(.endpoint(.transport(.requestPath(destinationHash: bob.address))))))
+                let early = await world.advance(upTo: 10) { alice.routeLearnedAt(to: bob) != learned }
+                #expect(!early, "bob's path response reached alice on \(medium) while quiet announces were suppressed")
+                world.allowPathResponses(of: bob, on: medium)
+                await alice.store.send(.node(.client(.endpoint(.transport(.requestPath(destinationHash: bob.address))))))
+                let answered = await world.advance(upTo: 10) { alice.routeLearnedAt(to: bob) != learned }
+                #expect(answered, "bob's path response did not reach alice on \(medium)")
+            }
+            await world.shutDown()
+        }
+    }
+
     // MARK: Changing network
+
+    /// After a change of network, a hub dial the app makes itself (a backgrounded iPhone closed its
+    /// socket and redials when opened) goes over cellular at once, with no connect timeout.
+    @Test func aRedialTheAppMakesAfterAChangeOfNetworkGoesOverCellular() async throws {
+        try await withMainSerialExecutor {
+            let (world, _, bob) = await Self.pair(on: .hub)
+            world.changeNetwork(bob)
+            await bob.background()
+            let closed = await world.advance(upTo: 10) { !bob.hubSocketOpen }
+            #expect(closed, "premise: bob's backgrounded app did not close its hub socket")
+            await world.advance(seconds: 5)
+            await bob.foreground()
+            let up = await world.advance(upTo: 5) { bob.hubInterfaceUp }
+            #expect(up, "bob's redial after the change of network did not connect within 5 s")
+            #expect(world.dialTimeouts(of: bob, on: .hub).isEmpty, "a dial of bob's waited out the connect timeout")
+            await world.shutDown()
+        }
+    }
 
     /// Alice on the hub, the LAN and her listener (Bob dials it), moves to cellular. Her hub
     /// interface is still up at 23 s, drops by 30 s (the keepalive; she wrote an announce after the

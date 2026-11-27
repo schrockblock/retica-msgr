@@ -182,7 +182,14 @@ import ReTiCAMsgrPushService
 // the FIN can reach it, else when the listener's end dies of its keepalive; a listener's close or
 // stop does the same the other way. The listening phone's routes are on spawned `tcpserver:<n>`
 // interfaces; the dialer's on its `tcp:<host>:4242` slot. One listener per world is dialed; the
-// listener has no address or port model (every dial reaches the named phone).
+// listener has no address model (every dial reaches the named phone). Ports: every dial is of port
+// 4242 (`Phone.listenerEntry`), and the listener listens on the port of its last `listen`
+// (`listenPort`, 4242 by default), so after the person moves it to another port the dial is refused.
+// A new `listen` replaces the listener, as the live one does (ReTiCA TCPListener.swift:167-177):
+// every connection accepted before it is dropped (the dialer told by FIN when it can be reached) and
+// reported `.closed` on the new stream. Not modelled: the live listener's stop when its stream's
+// consumer goes (`onTermination`, TCPListener.swift:78-81), so a slot dropped without its stop keeps
+// listening here.
 //
 // Faults by medium (`take` / `putBack`, `silence` / `restore`, `changeNetwork`; `AppMedium`), as
 // ReTiCA's `MessagingWorld+Faults` has them. `take`: the phone goes off the medium cleanly, its
@@ -194,7 +201,13 @@ import ReTiCAMsgrPushService
 // there wait until the connect timeout; on the LAN it is `leaveLAN` (eviction by the peering
 // timeout, 22-26 s). `changeNetwork`: the phone leaves the Wi-Fi for cellular; the LAN and the
 // listener stop carrying for good, the hub socket until it dies by its keepalive, after which the
-// app's own redial (5 s later) connects over cellular.
+// app's own redial (5 s later) connects over cellular; a hub dial made earlier (the app closed the
+// old socket itself, as a backgrounded iPhone does) goes over cellular at once. `suppressFull-
+// Announces(of:on:)`: the phone's full announces of its own destination on a medium are lost (its
+// path responses still go), so a cell can keep the recipient from moving the sender's route.
+// Two TCP approximations: a death is counted from the cut (the silence), not from the first
+// unacknowledged retransmission; and `changeNetwork` models only the slow death (the keepalive or
+// user timeout), never an immediate reset by the old network.
 // What these do not model: the HUB's end of a phone's connection is never told it died (ReTiCA's
 // `MessagingWorld` does the same), so the hub keeps its slot for the phone and goes on routing
 // into it and answering path requests from its cache; SYN retry timing within the connect
@@ -459,6 +472,13 @@ private final class ListenerWiring: Sendable {
     let closes = LockIsolated<[TCPConnID]>([])
     /// How many times the app stopped the listener.
     let stops = LockIsolated(0)
+    /// The port of the current `listen` (nil before the first): a dial of another port is refused
+    /// (`AppWorld.carryDials`), as nothing listens on it.
+    let port = LockIsolated<UInt16?>(nil)
+    /// How many times the app called `listen`. The live listener (ReTiCA TCPListener.swift:167-177)
+    /// tears the previous listener down on a new `listen`: every accepted connection is dropped and
+    /// reported `.closed` on the new stream (`AppWorld.carryListener`).
+    let listens = LockIsolated(0)
 
     init(clock: TestClock<Duration>) { self.clock = clock }
 
@@ -471,13 +491,15 @@ private final class ListenerWiring: Sendable {
 
     var driver: TCPListener {
         TCPListener(
-            listen: { [sessions, live] _ in
+            listen: { [sessions, live, port, listens] wanted in
                 let session = AsyncStream<TCPListenerEvent>.makeStream()
                 // A second `listen` ends the previous session.
                 sessions.withValue {
                     $0.last?.finish()
                     $0.append(session.continuation)
                 }
+                port.setValue(wanted)
+                listens.withValue { $0 += 1 }
                 live.setValue(true)
                 session.continuation.yield(.started)
                 return session.stream
@@ -570,6 +592,14 @@ final class WorldPort {
     fileprivate var listenerSendsCarried = 0
     fileprivate var listenerClosesCarried = 0
     fileprivate var listenerStopsCarried = 0
+    fileprivate var listenerListensCarried = 0
+    /// Media on which a frame or datagram this phone writes that holds a FULL announce of its own
+    /// delivery destination is lost (`AppWorld.suppressFullAnnounces`); a path response still goes.
+    fileprivate var announcesSuppressed: Set<AppMedium> = []
+    /// Media on which its quiet announces (context PATH_RESPONSE) are lost too.
+    fileprivate var quietSuppressed: Set<AppMedium> = []
+    /// How many frames or datagrams were lost that way.
+    fileprivate(set) var suppressedAnnounces = 0
     /// DATA and LINKREQUEST packets that reached this phone's app, with their destination and the
     /// medium they came by, in order (`AppWorld.arrivalMedia`).
     fileprivate(set) var arrivals: [(destination: Data, medium: AppMedium)] = []
@@ -1035,6 +1065,7 @@ final class AppWorld {
                         sender.framesLostToDeafHub += 1
                         continue
                     }
+                    if socket.role == .uplink, suppressesAnnounce(written, by: sender, on: .hub) { continue }
                     var frame = written
                     if sender.isHub, let hub = hubs.first {
                         guard let kept = hub.pathTableFilter(frame, now: now) else { continue }
@@ -1089,6 +1120,8 @@ final class AppWorld {
                                       sourceScope: lan.nic.index, payload: token))
             }
             guard !sender.lanBlocked else { continue }
+            if case let .unicast(_, port, payload) = datagram, port == AutoInterfaceWire.defaultDataPort,
+               suppressesAnnounce(payload, by: sender, on: .lan, framed: false) { continue }
             for receiver in ports where receiver !== sender && receiver.online && !receiver.lanBlocked {
                 guard let theirs = receiver.wiring.lan, theirs.live.value else { continue }
                 let nic = theirs.nic
@@ -1123,6 +1156,8 @@ final class AppWorld {
         var dialer: WorldPort
         var socket: WorldSocket
         var orphanedAt: TestClock<Duration>.Instant?
+        /// `ListenerWiring.listens` when it was accepted: a later `listen` drops it.
+        var listenGeneration = 0
     }
     /// The dialer's end of one connection: the listener and the connection, and the generation of
     /// the dialer's socket it belongs to (a later open or close of the socket ends it).
@@ -1154,6 +1189,15 @@ final class AppWorld {
                 let waited = clock.now >= since.advanced(by: .seconds(AppWorldTCP.connectTimeout))
                 switch socket.role {
                 case .uplink:
+                    // After `changeNetwork` only the connection that rode the Wi-Fi is cut: a new
+                    // dial (the old socket closed by the app, as a backgrounded iPhone does) goes
+                    // over cellular, so the silence ends with it.
+                    if port.online, port.silenceEndsWhenSocketDies.contains(.hub) {
+                        port.silenceEndsWhenSocketDies.remove(.hub)
+                        port.silenced.remove(.hub)
+                        port.cutSince[.hub] = nil
+                        socket.dialsWait.setValue(false)
+                    }
                     if port.online, !port.silenced.contains(.hub), hubIsOnline {
                         socket.answerDial(connected: true)
                         moved = true
@@ -1177,13 +1221,17 @@ final class AppWorld {
                         continue
                     }
                     moved = true
-                    guard listener.live.value, !target.taken.contains(.listener) else {
+                    // Every dial is of port 4242 (`Phone.listenerEntry`); a listener moved to
+                    // another port (`listenPort`) has nothing listening there.
+                    guard listener.live.value, listener.port.value == WorldSocket.port,
+                          !target.taken.contains(.listener) else {
                         socket.answerDial(connected: false)
                         continue
                     }
                     connsIssued += 1
                     let conn = connsIssued
-                    listenerEnds[name, default: [:]][conn] = ListenerEnd(dialer: port, socket: socket)
+                    listenerEnds[name, default: [:]][conn] = ListenerEnd(dialer: port, socket: socket,
+                                                                         listenGeneration: listener.listens.value)
                     dialerEnds[ObjectIdentifier(socket)] = DialerEnd(listener: name, conn: conn,
                                                                      generation: socket.generation.value)
                     listener.deliver(.accepted(TCPConnID(conn)))
@@ -1278,6 +1326,7 @@ final class AppWorld {
             noteControl(frame, by: sender, on: .listener)
             guard !socket.down.value, let end = dialerEnds[id], end.generation == socket.generation.value,
                   listenerEnds[name]?[end.conn] != nil, listenerCarries(sender, target) else { continue }
+            if suppressesAnnounce(frame, by: sender, on: .listener) { continue }
             target.wiring.listener?.deliver(.data(TCPConnID(end.conn), frame))
             noteArrival(frame, at: target, on: .listener)
             await Task.megaYield()
@@ -1299,6 +1348,7 @@ final class AppWorld {
             guard let end = listenerEnds[sender.name]?[conn.rawValue],
                   dialerEnds[ObjectIdentifier(end.socket)]?.conn == conn.rawValue,
                   listenerCarries(sender, end.dialer) else { continue }
+            if suppressesAnnounce(frame, by: sender, on: .listener) { continue }
             end.socket.input.yield(.data(frame))
             noteArrival(frame, at: end.dialer, on: .listener)
             await Task.megaYield()
@@ -1328,6 +1378,18 @@ final class AppWorld {
             // A stopped listener drops every accepted connection.
             for conn in (listenerEnds[sender.name] ?? [:]).keys.sorted() {
                 endDialerSide(conn, reason: "listener stopped")
+            }
+        }
+        let listens = listener.listens.value
+        if sender.listenerListensCarried < listens {
+            sender.listenerListensCarried = listens
+            moved = true
+            // A new `listen` replaces the listener (ReTiCA TCPListener.swift:167-177): every
+            // connection accepted before it is dropped, and reported closed on the new stream.
+            let old = (listenerEnds[sender.name] ?? [:]).filter { $0.value.listenGeneration < listens }
+            for conn in old.keys.sorted() {
+                endDialerSide(conn, reason: "listener restarted")
+                listener.deliver(.closed(TCPConnID(conn), reason: nil))
             }
         }
         return moved
@@ -1543,6 +1605,43 @@ final class AppWorld {
         }
     }
 
+    /// From now on every frame or LAN datagram `phone` writes on `medium` that holds a FULL announce
+    /// of its own delivery destination is lost on the way (its app believes it announced); a path
+    /// response (an announce with context PATH_RESPONSE, the answer to a path request) still goes.
+    /// For a cell whose recipient must not move the sender's route by announcing on the second
+    /// medium, so the sender's own recovery at the send is what is exercised.
+    /// `quietToo`: its QUIET announces (context PATH_RESPONSE: the app's governed re-announce on a
+    /// reconnect, and its answers to path requests alike) are lost as well, until
+    /// `allowPathResponses(of:on:)`.
+    func suppressFullAnnounces(of phone: Phone, on medium: AppMedium, quietToo: Bool = false) {
+        phone.port.announcesSuppressed.insert(medium)
+        if quietToo { phone.port.quietSuppressed.insert(medium) }
+    }
+
+    /// From now on `phone`'s announces with context PATH_RESPONSE go again on `medium` (its full
+    /// ones stay suppressed).
+    func allowPathResponses(of phone: Phone, on medium: AppMedium) {
+        phone.port.quietSuppressed.remove(medium)
+    }
+
+    /// Frames and datagrams `suppressFullAnnounces` lost for `phone`.
+    func suppressedAnnounces(of phone: Phone) -> Int { phone.port.suppressedAnnounces }
+
+    /// Whether `frame` (written by `sender` on `medium`) holds a full announce of the sender's own
+    /// delivery destination that `suppressFullAnnounces` loses (or a quiet one, while those are
+    /// suppressed too); counts it.
+    private func suppressesAnnounce(_ frame: Data, by sender: WorldPort, on medium: AppMedium,
+                                    framed: Bool = true) -> Bool {
+        guard sender.announcesSuppressed.contains(medium),
+              let phone = phones.first(where: { $0.port === sender }) else { return false }
+        let quiet = sender.quietSuppressed.contains(medium)
+        let holds = AppWorld.packets(in: frame, framed: framed).contains {
+            $0.packetType == .announce && $0.destinationHash == phone.address && (quiet || $0.context != .pathResponse)
+        }
+        if holds { sender.suppressedAnnounces += 1 }
+        return holds
+    }
+
     // MARK: Reading what each medium carried
 
     /// A mark for `arrivalMedia(of:since:)`.
@@ -1573,6 +1672,12 @@ final class AppWorld {
     /// interface each went on.
     func fullAnnounces(by phone: Phone, since mark: Int) -> Int {
         phone.port.control.dropFirst(mark).filter(\.fullAnnounce).count
+    }
+
+    /// The full announces of its own delivery destination `phone`'s app wrote since `mark`: the
+    /// medium each went on and when (time since the world began), oldest first.
+    func fullAnnounceTimes(by phone: Phone, since mark: Int) -> [(medium: AppMedium, at: Duration)] {
+        phone.port.control.dropFirst(mark).filter(\.fullAnnounce).map { ($0.medium, $0.at) }
     }
 
     /// How many times an interface came up at `phone`'s app (sampled at every pass of the network).
@@ -2936,6 +3041,23 @@ final class Phone {
             Issue.record("\(name)'s route to \(other.name) is on \(id), which is neither the LAN, the hub nor a listener")
             return nil
         }
+    }
+
+    /// The medium of the path row this phone's DATABASE holds for `other` (what a relaunch loads),
+    /// whatever Transport holds in state; nil with no row. `.some(nil)`: a row on an interface that
+    /// is none of the three media.
+    func storedRouteMedium(to other: Phone) async -> AppMedium?? {
+        let hex = other.address.hexString
+        let row = try? await database.read { db in
+            try LearnedDestinationRow.where { $0.destinationHashHex.eq(hex) }.fetchOne(db)
+        }
+        guard let id = row?.interfaceId else { return nil }
+        return .some(medium(of: InterfaceID(id)))
+    }
+
+    /// When the app's Transport learned the route to `other` it holds in state; nil with none.
+    func routeLearnedAt(to other: Phone) -> Date? {
+        store.state.node.client.endpoint.transport.learned[other.address]?.learnedAt
     }
 
     /// The app's route to `other` is held on the LAN. Kind only: it may be stranded
