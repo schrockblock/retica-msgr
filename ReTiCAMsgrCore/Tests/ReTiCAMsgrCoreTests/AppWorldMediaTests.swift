@@ -340,6 +340,111 @@ struct AppWorldMediaTests {
         }
     }
 
+    /// Bob's quiet announces (context PATH_RESPONSE: the app's governed re-announce on an interface
+    /// that had a full one within 30 minutes) are lost while `quietToo` holds, and recorded as quiet;
+    /// on a direct medium Alice's route is not renewed by them. Once path responses are allowed his
+    /// quiet announce goes (on a direct medium it renews her route), and his full one is still lost,
+    /// recorded as full. The premise of every `Unannounced` matrix cell rests on both halves.
+    /// The hub and the listener only: those are TCP client slots of the app's node list, where the
+    /// app consents to quiet announces (`AnnounceGovernorSettings`, `.setQuietAnnouncesAllowed`); on
+    /// the LAN its governed announce is always full, so a quiet frame there is only an answer to a
+    /// path request, which `aSuppressedFullAnnounceIsLostButAPathResponseGoes` covers.
+    @Test(arguments: [AppMedium.hub, .listener])
+    func quietAnnouncesAreLostUntilPathResponsesAreAllowedAndFullOnesStayLost(on medium: AppMedium) async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await Self.pair(on: medium)
+            await alice.openChat(with: bob)
+            await world.advance(seconds: 5)
+            let interfaces = bob.connectedInterfaces(on: medium).sorted(by: { $0.rawValue < $1.rawValue })
+            #expect(!interfaces.isEmpty, "premise: bob is up on \(medium)")
+            world.suppressFullAnnounces(of: bob, on: medium, quietToo: true)
+            let learned = alice.routeLearnedAt(to: bob)
+            #expect(learned != nil, "premise: alice holds a route to bob")
+
+            // His governed re-announce: quiet, as each interface had a full one within 30 minutes.
+            for id in interfaces { await bob.store.send(.node(.client(.announceDeliveryOnInterface(id)))) }
+            await world.advance(seconds: 3)
+            let quietLost = world.suppressedAnnounceFrames(of: bob)
+            #expect(quietLost.contains { $0.quiet && $0.medium == medium },
+                    "no quiet announce of bob's was lost on \(medium): \(quietLost.map { "\($0.quiet ? "quiet" : "full")@\($0.at)" })")
+            if medium != .hub {
+                #expect(alice.routeLearnedAt(to: bob) == learned, "a suppressed quiet announce renewed alice's route on \(medium)")
+            }
+
+            world.allowPathResponses(of: bob, on: medium)
+            let before = world.suppressedAnnounceFrames(of: bob).count
+            for id in interfaces { await bob.store.send(.node(.client(.announceDeliveryOnInterface(id)))) }
+            await world.advance(seconds: 3)
+            let afterQuiet = Array(world.suppressedAnnounceFrames(of: bob).dropFirst(before))
+            #expect(afterQuiet.isEmpty, "a quiet announce of bob's was lost after path responses were allowed: \(afterQuiet.count)")
+            if medium != .hub {
+                #expect(alice.routeLearnedAt(to: bob) != learned, "bob's quiet announce did not reach alice on \(medium) once allowed")
+            }
+
+            let beforeFull = world.suppressedAnnounceFrames(of: bob).count
+            for id in interfaces { await bob.store.send(.node(.client(.announceDeliveryFullOnInterface(id)))) }
+            await world.advance(seconds: 3)
+            let fullLost = Array(world.suppressedAnnounceFrames(of: bob).dropFirst(beforeFull))
+            #expect(!fullLost.isEmpty && fullLost.allSatisfy { !$0.quiet && $0.medium == medium },
+                    "bob's full announce was not lost (as full) on \(medium) after path responses were allowed: \(fullLost.count)")
+            await world.shutDown()
+        }
+    }
+
+    // MARK: The push hub and a socket closed under silence
+
+    /// Bob (an iPhone registered for pushes, on the hub only) backgrounds, and his app closes its hub
+    /// socket. When he can reach the hub the FIN does, and what the hub writes for him from then on
+    /// is pushed. When he was silenced on the hub first (he left the Wi-Fi), the FIN is lost: the
+    /// hub's end lingers until its own keepalive gives up, 24 s after the cut (the hub wrote into it),
+    /// and only what the hub writes after that is pushed (see `AppWorld.recordPush`).
+    @Test(arguments: [false, true])
+    func aClosedSocketIsPushedForOnceTheHubsEndKnowsItClosed(silenced: Bool) async throws {
+        try await withMainSerialExecutor {
+            let world = AppWorld()
+            let alice = world.phone("alice", usesPropagationNode: false, platform: .mac, pushRegistered: false,
+                                    periodicSync: false, onLAN: false)
+            let bob = world.phone("bob", usesPropagationNode: false, platform: .iOS, pushRegistered: true,
+                                  periodicSync: false, onLAN: false)
+            let hub = world.hub()
+            await hub.start()
+            await alice.open()
+            await bob.open()
+            await alice.waitUntilLaunched()
+            await bob.waitUntilLaunched()
+            let introduced = await world.advance(upTo: 60) {
+                guard await alice.knowsPath(to: bob.address) else { return false }
+                return await bob.knowsPath(to: alice.address)
+            }
+            #expect(introduced, "premise: alice and bob never learned each other on the hub")
+            await world.advance(seconds: 10)
+            await bob.registerForPush(bindsPathResponses: false)
+            await alice.openChat(with: bob)
+            await world.advance(seconds: 30, step: 5)
+
+            if silenced { world.silence(bob, on: .hub) }
+            let cutAt = world.elapsed
+            await bob.background()
+            let closed = await world.advance(upTo: 10) { !bob.hubSocketOpen }
+            #expect(closed, "premise: bob's backgrounded app did not close its hub socket")
+            _ = try await alice.send("pushed?", to: bob)
+            if silenced {
+                let early = await world.advance(upTo: AppWorldTCP.userTimeout - 1 - Int((world.elapsed - cutAt).components.seconds)) {
+                    !world.pushesWaiting(for: bob).isEmpty
+                }
+                #expect(!early, "the hub pushed for bob \(world.elapsed - cutAt) after the cut, before its own end died")
+                let pushed = await world.advance(upTo: 60) { !world.pushesWaiting(for: bob).isEmpty }
+                #expect(pushed, "the hub never pushed for bob after its end died")
+                #expect(world.elapsed - cutAt >= .seconds(AppWorldTCP.userTimeout),
+                        "pushed \(world.elapsed - cutAt) after the cut")
+            } else {
+                let pushed = await world.advance(upTo: 5) { !world.pushesWaiting(for: bob).isEmpty }
+                #expect(pushed, "the hub did not push for bob within 5 s of the send although his FIN reached it")
+            }
+            await world.shutDown()
+        }
+    }
+
     // MARK: Changing network
 
     /// After a change of network, a hub dial the app makes itself (a backgrounded iPhone closed its

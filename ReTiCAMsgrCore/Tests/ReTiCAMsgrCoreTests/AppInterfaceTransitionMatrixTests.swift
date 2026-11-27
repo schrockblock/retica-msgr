@@ -46,7 +46,10 @@ import ReTiCATransport
 //    she quits and relaunches the app, then sends; the two rows sit on either side of the app's
 //    destination store flush, `DestinationStoreTuning.flushInterval`: the culled route's save is
 //    still buffered at the cull, or already written; each asserts where the database's row is
-//    before the quit and that the relaunched app's route is not on the first medium).
+//    before the quit and that the relaunched app's route is not on the first medium). The app's
+//    GRDB `removePaths` is defence in depth here, invisible to the person: only those `boundary`
+//    checks carry it (no mutation, alone or with the library's Tasks 1 and 2 undone, breaks a
+//    person-visible clause of a relaunch cell; a newer path replaces the stale one before the send).
 //  - recovery at the send (review I2): `silentLongAgoUnannounced` and `movedUnannounced` are those
 //    two rows with every announce of Bob's on the second medium lost until the send, quiet ones
 //    too (`AppWorld.suppressFullAnnounces(quietToo:)`), and from the send on his full ones only
@@ -56,7 +59,12 @@ import ReTiCATransport
 //    probe's repair announce on Bob's dial of Alice's listener (an outbound TCP client slot, which
 //    Alice, not a transport node, never echoes: ReTiCA LXMFNode.swift:1029-1067), `moved` by Bob's
 //    re-announce on the second's interface coming up (AppFeature.swift:1992-1994; quiet on the
-//    listener slot, which had a full announce within 30 minutes; full on a new LAN peer).
+//    listener slot, which had a full announce within 30 minutes; full on a new LAN peer). Counted,
+//    not inferred: `trace()` prints every frame the suppression loses with its kind and time, and
+//    in each `movedUnannounced` X → listener cell the frame lost before the send is one QUIET
+//    announce on the listener 7-12 s before it (the put-back's re-announce; fix round 2 run
+//    fr2-green1u), the other the full announce at +78 s; X → hub lose one quiet frame on the hub
+//    at -7 or -12 s, X → lan one full frame at -7 s.
 //    `bobWakesMidSend`: Bob silent on the first and asleep, and he opens the app 3 s after the send,
 //    before the node hand-off: the message must still arrive directly, Delivered.
 //  - recipient: `online` on the second; `asleepRegistered` (his iPhone app in the background,
@@ -106,9 +114,12 @@ import ReTiCATransport
 // NODE cells (marked `run:NODE`): the world's only propagation node is on the hub and Alice is cut
 // off it (`take`, `hubEntryDisabled`, a relaunch with the hub taken), or Bob is (`moved` with an
 // asleep Bob). They assert Alice's HONEST row: Delivered only if Bob's app shows it, Stored for
-// pickup only if the node accepted it, Not sent only if Bob does not have it; and for an asleep
-// Bob, who is woken when Alice's row decides, that he shows it once if Alice was still sending
-// then, and never twice. Bob's half of an `off` NODE cell is n/a (he never comes back).
+// pickup only once the node had accepted a copy (judged at the moment her row first says it),
+// Not sent only if Bob does not have it; and for an asleep Bob, who is woken when Alice's row
+// decides, that he shows it once if Alice was still sending then, and never twice. Bob's half of
+// an `off` NODE cell is n/a (he never comes back): "Not sent only while Bob does not have it" and
+// "never twice" would hold by construction there, so they are not checked. Each honest clause is
+// shown to bite by a mutation that makes the app's row lie (`T8A_LIE_ROW`, fix round 2 report).
 //
 // COST GUARD (every cell), read from what each app wrote (`AppWorld.pathRequests`,
 // `fullAnnounces`), from the fault to the END of the cell (90 s after Delivered for an online cell;
@@ -125,12 +136,15 @@ import ReTiCATransport
 // spacing.
 //
 // N/A CELLS (legend below the table). NOMEDIUM: app BLE and radios have no AppWorld medium; the gap
-// is published in the docs by Task 10 of the stale-route plan.
+// will be published in the docs by Task 10 of the stale-route plan.
 //
 // WHAT THE HARNESS DOES NOT MODEL HERE (beyond AppWorld's header): the hub's own end of a phone's
 // TCP connection is never told it died, so the hub keeps routing into a silent phone's slot and
-// answering path requests for him from its cache; a backgrounded app keeps running its timers (a
-// suspended iOS app runs nothing); the push hub is a ReTiCA relay (no standbys, no 10 s
+// answering path requests for him from its cache (except for the push rule: a socket Bob closes
+// while silenced on the hub, as in the `bobChangesNetwork` asleep cells, is pushed for only once
+// the hub's end would have died by RNS's own TCP timeouts, review fix round 2, ruling S22; before
+// that the harness pushed at once and those 6 cells passed on that model); a backgrounded app
+// keeps running its timers (a suspended iOS app runs nothing); the push hub is a ReTiCA relay (no standbys, no 10 s
 // re-pinning); one listener per world, every dial reaching the named phone; a TCP death counted
 // from the cut, not from the first retransmission; `changeNetwork` as the slow death only; the live
 // listener's stop when its stream's consumer goes.
@@ -265,7 +279,7 @@ import ReTiCATransport
 //   n/a:RELAUNCH: the relaunch rows cross online and off (the brief); asleep recipients are crossed by the `take` rows, whose first half the relaunch rows share.
 //   n/a:UNANN: the suppression variant isolates Alice's recovery at the send, which only an online Bob shows; an asleep or off Bob ends at the node hand-off, crossed by the unsuppressed rows.
 //   n/a:WAKE: bobWakesMidSend needs an asleep Bob: online he is awake, off he never wakes.
-//   n/a:NOMEDIUM: no AppWorld medium (BLE, Meshtastic, MeshCore, RNode are off by default in the app and AppWorld has no driver for them); the library tier covers it (InterfaceTransitionMatrixTests); the gap is published in the docs (stale-route plan Task 10).
+//   n/a:NOMEDIUM: no AppWorld medium (BLE, Meshtastic, MeshCore, RNode are off by default in the app and AppWorld has no driver for them); the library tier covers it (InterfaceTransitionMatrixTests); the gap will be published in the docs (stale-route plan Task 10).
 // MATRIX-END
 
 // MARK: - The matrix
@@ -428,7 +442,7 @@ enum AppNotApplicable: String, CaseIterable, Sendable {
         case .noMedium:
             "no AppWorld medium (BLE, Meshtastic, MeshCore, RNode are off by default in the app and " +
             "AppWorld has no driver for them); the library tier covers it (InterfaceTransitionMatrixTests); " +
-            "the gap is published in the docs (stale-route plan Task 10)."
+            "the gap will be published in the docs (stale-route plan Task 10)."
         }
     }
 }
@@ -479,7 +493,12 @@ enum AppTransitionMatrix {
         if cell.transition == .bobWakesMidSend { return .woken }
         switch cell.recipient {
         case .online: return .online
-        case .asleepRegistered where cell.size == .tiny: return .pushed
+        // Bob changed network before he slept: his socket's FIN never reached the hub, whose end
+        // lingers until its own keepalive gives up (24 or 29 s after the cut, `AppWorld.recordPush`),
+        // so the node hand-off (third attempt, about 20 s after the send) comes first and the hub's
+        // "propagated" push wakes him (fix round 1's pushes at 20 s were the harness's): a stored
+        // cell, as the 431 and 2000 B ones (review fix round 2, item 3; ruling S22).
+        case .asleepRegistered where cell.size == .tiny && cell.transition != .bobChangesNetwork: return .pushed
         default: return .stored
         }
     }
@@ -671,6 +690,9 @@ struct AppTransitionTimers {
 
     /// bobChangesNetwork: Bob is out of reach until his hub socket, idle, dies by its keepalive
     /// (29 s) and his app redials over cellular 5 s later; from then, the stale-route worst case.
+    /// Asleep, his app closed the socket while it rode the Wi-Fi he left, so the hub learns of it
+    /// only when its own end dies (24 or 29 s after the cut, `AppWorld.recordPush`) and pushes from
+    /// then on: within the same 29 + 5 s.
     func bobChangesNetwork(_ size: AppSize) -> Double {
         Double(AppWorldTCP.keepaliveGivesUp + 5) + stale(size)
     }
@@ -1085,6 +1107,15 @@ enum AppTransitionScenario {
             // What the launched process holds: its rows loaded (a path on an interface that is not
             // up is not kept), and whatever Bob's reconnect announced since.
             let relaunched = appMedium(await alice.routeMedium(to: bob))
+            // `boundary` is the ONLY clause that carries the app's GRDB `removePaths` (the culled
+            // route's row leaving the database). It is defence in depth, invisible to the person in
+            // this harness: with it disabled (`T8A_NO_REMOVEPATHS`), alone, with the library's
+            // per-attempt path check undone (`T8_UNDO_TASK2`), or with Tasks 1 and 2 undone, every
+            // relaunch cell still shows Delivered / Stored for pickup within its bound, by the
+            // second medium (fix round 2: 48 of 72 cells broken, each on `boundary` only; the
+            // Task 2 undo alone breaks none). The relaunched app does hold the culled route at
+            // launch, but a newer path to Bob replaces it before the chat is open and the send goes
+            // (the RELAUNCH line prints both; which packet replaces it is not traced).
             if first != .hub {
                 check(relaunched != first, .boundary, description,
                       "the relaunched app's route to bob is not on the culled \(first.rawValue): \(relaunched?.rawValue ?? "none")")
@@ -1137,6 +1168,9 @@ enum AppTransitionScenario {
         // (a collected copy is purged from it).
         var mostHeld = 0
         var accepted: Set<String> = []
+        // When Alice's row first said Stored for pickup while the node had accepted nothing for Bob
+        // (the node is read first: its accept comes before the proof that changes her row).
+        var storedBeforeAccepted: Duration?
         func note() async throws {
             if let node {
                 let entries = node.store.state.pn.store.entries(forDestination: bob.address)
@@ -1145,6 +1179,9 @@ enum AppTransitionScenario {
             }
             let status = try await alice.status(of: hash)
             if status == MessageStatus.failed { failedSeen = true }
+            if status == MessageStatus.propagated, accepted.isEmpty, storedBeforeAccepted == nil {
+                storedBeforeAccepted = world.elapsed
+            }
             if storedAt == nil, status == MessageStatus.propagated { storedAt = world.elapsed }
             if pushedAt == nil, cell.recipient == .asleepRegistered, !world.pushesWaiting(for: bob).isEmpty {
                 pushedAt = world.elapsed
@@ -1235,7 +1272,11 @@ enum AppTransitionScenario {
         func trace() -> String {
             let announces = world.fullAnnounceTimes(by: bob, since: bobControl)
                 .map { "\($0.medium.rawValue)@\(Int(seconds($0.at - start)))" }
-            return "routeAtSend \(routeAtSend?.rawValue ?? "none") bobFull [\(announces.joined(separator: " "))] suppressed \(world.suppressedAnnounces(of: bob))"
+            // Each announce frame of Bob's the suppression lost: quiet (PATH_RESPONSE) or full, its
+            // medium, and when, in seconds from the send (negative: before it).
+            let suppressed = world.suppressedAnnounceFrames(of: bob)
+                .map { "\($0.quiet ? "quiet" : "full") \($0.medium.rawValue)@\(Int(seconds($0.at - start).rounded(.down)))" }
+            return "routeAtSend \(routeAtSend?.rawValue ?? "none") bobFull [\(announces.joined(separator: " "))] suppressed \(suppressed.count) [\(suppressed.joined(separator: ", "))]"
         }
         let attemptsAllowance = LXMFDelivery.opportunisticAttemptLimit
 
@@ -1377,11 +1418,15 @@ enum AppTransitionScenario {
             print("CELL \(description) decided \(decisionTook.map { String(format: "%.1f", $0) } ?? "never") at \(label(atDecision)) row \(label(status)) failedSeen \(failedSeen) storedSeen \(storedAt != nil) accepted \(accepted.count) rows \(rows) media \(media.map(\.rawValue).sorted()) \(trace())")
             check(status != MessageStatus.delivered || rows == 1, .honest, description,
                   "alice's row says Delivered only if bob's chat shows it: \(label(status)), bob shows \(rows)")
-            check(storedAt == nil || !accepted.isEmpty, .honest, description,
-                  "alice's row said Stored for pickup only if the node accepted it: accepted \(accepted.count)")
-            check(!(failedSeen && rows > 0), .honest, description,
-                  "alice's row said Not sent only while bob does not have it: bob shows \(rows)")
-            check(rows <= 1, .inbox, description, "bob's chat never shows it twice: \(rows)")
+            check(storedBeforeAccepted == nil, .honest, description,
+                  "alice's row said Stored for pickup only once the node had accepted it: said it at \(storedBeforeAccepted.map { String(format: "%.0f", seconds($0 - start)) } ?? "-") s with nothing accepted, accepted \(accepted.count) in all")
+            // Bob off: he never comes back, so his chat is never read (`rows` is 0) and these two
+            // would hold by construction; they are checked only where he wakes.
+            if cell.recipient != .off {
+                check(!(failedSeen && rows > 0), .honest, description,
+                      "alice's row said Not sent only while bob does not have it: bob shows \(rows)")
+                check(rows <= 1, .inbox, description, "bob's chat never shows it twice: \(rows)")
+            }
             if cell.recipient.asleep, atDecision != MessageStatus.failed, atDecision != MessageStatus.propagated {
                 check(rows == 1, .reached, description,
                       "alice was still sending when bob woke (\(label(atDecision))), so he shows it once: \(rows)")
@@ -1477,7 +1522,8 @@ enum AppTransitionScenario {
     }
 }
 
-// MARK: - Suites (separate processes, split by pair so that each stays under 20 minutes; see the report)
+// MARK: - Suites (split by pair and family so that each runs as its own process, in parallel; see the
+// report for the measured times: no uncontended run has shown each under 20 minutes yet)
 
 /// The world's faults, hub → listener.
 @MainActor @Suite(.serialized) struct AppTransitionsHubToListener {

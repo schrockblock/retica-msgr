@@ -203,14 +203,19 @@ import ReTiCAMsgrPushService
 // listener stop carrying for good, the hub socket until it dies by its keepalive, after which the
 // app's own redial (5 s later) connects over cellular; a hub dial made earlier (the app closed the
 // old socket itself, as a backgrounded iPhone does) goes over cellular at once. `suppressFull-
-// Announces(of:on:)`: the phone's full announces of its own destination on a medium are lost (its
-// path responses still go), so a cell can keep the recipient from moving the sender's route.
+// Announces(of:on:quietToo:)`: the phone's full announces of its own destination on a medium are
+// lost (its path responses still go), and with `quietToo` its quiet ones too until
+// `allowPathResponses(of:on:)`, so a cell can keep the recipient from moving the sender's route;
+// every frame lost is recorded with its time and kind (`suppressedAnnounceFrames(of:)`).
 // Two TCP approximations: a death is counted from the cut (the silence), not from the first
 // unacknowledged retransmission; and `changeNetwork` models only the slow death (the keepalive or
 // user timeout), never an immediate reset by the old network.
 // What these do not model: the HUB's end of a phone's connection is never told it died (ReTiCA's
 // `MessagingWorld` does the same), so the hub keeps its slot for the phone and goes on routing
-// into it and answering path requests from its cache; SYN retry timing within the connect
+// into it and answering path requests from its cache. One exception, for the push rule only: a
+// phone that closes its socket while silenced on the hub (an iPhone backgrounded after it left the
+// Wi-Fi) is pushed for only once the hub's own end would have died, 24 or 29 s after the cut
+// (`recordPush`); before that what the hub writes for it is lost. SYN retry timing within the connect
 // timeout; a dial into a silent network that the far end later answers late; the app's
 // Wi-Fi-avoiding redial (`DialRoute`).
 //
@@ -345,12 +350,17 @@ private final class WorldSocket: Sendable {
         down.setValue(true)
     }
 
-    /// The owner closed it. The hub is never told (it sees a dormant interface); a listener is told
-    /// when the FIN can reach it (`AppWorld.carryListenerDials`).
+    /// When its owner last closed it (world clock); nil before the first close.
+    let closedAt = LockIsolated<TestClock<Duration>.Instant?>(nil)
+
+    /// The owner closed it. The hub sees a dormant interface once the FIN reaches it, or, when the
+    /// owner was silenced on the hub at the close, once its own end dies (`AppWorld.recordPush`); a
+    /// listener is told when the FIN can reach it (`AppWorld.carryListenerDials`).
     func close() {
         down.setValue(true)
         pendingSince.setValue(nil)
         generation.withValue { $0 += 1 }
+        closedAt.setValue(clock.now)
     }
 
     /// The world answers the dial waiting on this socket: connected (it carries from now on), or
@@ -598,8 +608,9 @@ final class WorldPort {
     fileprivate var announcesSuppressed: Set<AppMedium> = []
     /// Media on which its quiet announces (context PATH_RESPONSE) are lost too.
     fileprivate var quietSuppressed: Set<AppMedium> = []
-    /// How many frames or datagrams were lost that way.
-    fileprivate(set) var suppressedAnnounces = 0
+    /// The frames or datagrams lost that way, oldest first: when (time since the world began), on
+    /// which medium, and whether the announce in it was quiet (context PATH_RESPONSE).
+    fileprivate(set) var suppressedFrames: [(at: Duration, medium: AppMedium, quiet: Bool)] = []
     /// DATA and LINKREQUEST packets that reached this phone's app, with their destination and the
     /// medium they came by, in order (`AppWorld.arrivalMedia`).
     fileprivate(set) var arrivals: [(destination: Data, medium: AppMedium)] = []
@@ -1625,21 +1636,29 @@ final class AppWorld {
     }
 
     /// Frames and datagrams `suppressFullAnnounces` lost for `phone`.
-    func suppressedAnnounces(of phone: Phone) -> Int { phone.port.suppressedAnnounces }
+    func suppressedAnnounces(of phone: Phone) -> Int { phone.port.suppressedFrames.count }
+
+    /// The frames and datagrams `suppressFullAnnounces` lost for `phone`, oldest first: when each
+    /// was carried (time since the world began), its medium, and whether its announce was quiet
+    /// (context PATH_RESPONSE: a governed re-announce or an answer to a path request) or full.
+    func suppressedAnnounceFrames(of phone: Phone) -> [(at: Duration, medium: AppMedium, quiet: Bool)] {
+        phone.port.suppressedFrames
+    }
 
     /// Whether `frame` (written by `sender` on `medium`) holds a full announce of the sender's own
     /// delivery destination that `suppressFullAnnounces` loses (or a quiet one, while those are
-    /// suppressed too); counts it.
+    /// suppressed too); records it.
     private func suppressesAnnounce(_ frame: Data, by sender: WorldPort, on medium: AppMedium,
                                     framed: Bool = true) -> Bool {
         guard sender.announcesSuppressed.contains(medium),
               let phone = phones.first(where: { $0.port === sender }) else { return false }
         let quiet = sender.quietSuppressed.contains(medium)
-        let holds = AppWorld.packets(in: frame, framed: framed).contains {
+        let lost = AppWorld.packets(in: frame, framed: framed).filter {
             $0.packetType == .announce && $0.destinationHash == phone.address && (quiet || $0.context != .pathResponse)
         }
-        if holds { sender.suppressedAnnounces += 1 }
-        return holds
+        guard !lost.isEmpty else { return false }
+        sender.suppressedFrames.append((sinceStart(clock.now), medium, lost.allSatisfy { $0.context == .pathResponse }))
+        return true
     }
 
     // MARK: Reading what each medium carried
@@ -1827,14 +1846,24 @@ final class AppWorld {
     /// killed, a dial refused) is pushed, if it is a DATA or LINKREQUEST packet to the phone's
     /// delivery destination; anything else is dropped, as the dead socket would have. A phone
     /// merely out of range (`loseSocket`, socket still open) gets no push: the hub still believes
-    /// the socket is live and writes into it, and the frame is lost. A socket the phone closes
-    /// while out of range is push-waiting: once the socket is gone the hub cannot tell a dormant
-    /// client from an unreachable one. A phone without a push registration gets nothing pushed.
+    /// the socket is live and writes into it, and the frame is lost. A phone without a push
+    /// registration gets nothing pushed.
+    ///
+    /// A socket the phone closes while SILENCED on the hub (`silence`, `changeNetwork`): its FIN
+    /// never reaches the hub, so the hub's end lingers and what the hub writes into it is lost,
+    /// until that end dies by its own keepalive, counted from the cut as every death here is: 24 s
+    /// if the hub wrote into it since, else 29 s (`hubEndLingers`). Only then does it go dormant and
+    /// push. The real hub: a spawned connection runs RNS's TCP timeouts (TCP_USER_TIMEOUT 24 s,
+    /// keepalive after 5 s idle, 12 probes 2 s apart; RNS TCPInterface.py:84-87, :138-147,
+    /// :181-187, Linux), its read loop ends only on a close or a socket error, and only then does
+    /// rns-push's `teardown` make a bound interface dormant (rns_push/interface.py:161-171,
+    /// `_go_dormant` :176-202); `process_outgoing` pushes only while dormant (:217-226).
     private func recordPush(_ frame: Data, writtenTo socket: WorldSocket) {
         guard case let .downlink(client) = socket.role,
               let phone = phones.first(where: { $0.name == client }),
               phone.pushRegistered,
-              phone.port.uplink?.down.value == true
+              let uplink = phone.port.uplink, uplink.down.value,
+              !hubEndLingers(phone, uplink: uplink)
         else { return }
         var deframer = HDLCDeframer()
         for raw in deframer.ingest(frame) {
@@ -1844,6 +1873,16 @@ final class AppWorld {
             else { continue }
             pushes[client, default: []].append(raw)
         }
+    }
+
+    /// The phone closed its hub socket while silenced on the hub, and the hub's end of it has not
+    /// died yet (see `recordPush`): 24 s after the cut if the hub wrote into it since, else 29 s.
+    private func hubEndLingers(_ phone: Phone, uplink: WorldSocket) -> Bool {
+        let port = phone.port
+        guard port.silenced.contains(.hub), let cut = port.cutSince[.hub],
+              let closed = uplink.closedAt.value, closed >= cut else { return false }
+        let wrote = hubDownlink(for: phone)?.out.value.contains { $0.writtenAt >= cut } ?? false
+        return clock.now < cut.advanced(by: .seconds(wrote ? AppWorldTCP.userTimeout : AppWorldTCP.keepaliveGivesUp))
     }
 
     /// A frame the hub wrote reached the phone's open socket: remember each DATA packet in it for
