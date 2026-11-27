@@ -3240,10 +3240,15 @@ private func pickAndLand(_ store: TestStoreOf<AppFeature>, _ clock: TestClock<Du
 
 @Test func attachSendSizeNotesAndFormatting() {
     #expect(AttachmentSizeNote.note(for: 100) == nil)
+    // A message over 256 KB is stored by a node now, so there is no note until 1 MB.
     #expect(AttachmentSizeNote.note(for: 256_000) == nil)
-    #expect(AttachmentSizeNote.note(for: 256_001) == AttachmentSizeNote.overPropagation)
-    #expect(AttachmentSizeNote.note(for: 1_000_000) == AttachmentSizeNote.overPropagation)
+    #expect(AttachmentSizeNote.note(for: 256_001) == nil)
+    #expect(AttachmentSizeNote.note(for: 1_000_000) == nil)
     #expect(AttachmentSizeNote.note(for: 1_000_001) == AttachmentSizeNote.overDelivery)
+    #expect(AttachmentSizeNote.note(for: 10_240_000) == AttachmentSizeNote.overDelivery)
+    #expect(AttachmentSizeNote.note(for: 10_240_001) == AttachmentSizeNote.overNode)
+    #expect(AttachmentSizeNote.overDelivery == "Over 1 MB: most recipients refuse it, ReTiCAMsgr included")
+    #expect(AttachmentSizeNote.overNode == "Too large for the node to hold, and most recipients refuse it")
     #expect(AttachmentSizeNote.formattedSize(900) == "900 B")
     #expect(AttachmentSizeNote.formattedSize(34_211) == "34 KB")
     #expect(AttachmentSizeNote.formattedSize(1_234_567) == "1.2 MB")
@@ -3657,24 +3662,6 @@ private func progress(_ hex: String, _ fraction: Double) -> AppFeature.Action {
     #expect(rows["\(rejected)/out"]?.failureReason == FailureReason.rejected)
     #expect(rows["\(failed)/out"]?.status == MessageStatus.failed)
     #expect(rows["\(failed)/out"]?.failureReason == nil)
-}
-
-@MainActor @Test func attachTransferPropagationRefusedRecordsTheReason() async {
-    let db = try! AppDatabase.makeInMemory()
-    let h = String(repeating: "86", count: 16)
-    try! await seed(db, [
-        msg(1, peerA, "big", 1000, status: MessageStatus.sending, hash: h),
-        msg(2, peerA, "in", 1000, outgoing: false, status: MessageStatus.received, hash: h),
-    ])
-    let store = makeStore(db, identity: Identity()) { s in s.openPeerHex = peerA }
-    await sendAndSettle(store, .node(.client(.delegate(.propagationRefused(messageHash: hashData(h), reason: .tooLargeForNode)))))
-    await store.skipReceivedActions(strict: false)
-    let rows = await rowsByHashAndDirection(db)
-    #expect(rows["\(h)/out"]?.propagationRefused == PropagationRefusal.tooLargeForNode)
-    #expect(rows["\(h)/out"]?.status == MessageStatus.sending)   // the direct copy is still going
-    #expect(rows["\(h)/in"]?.propagationRefused == nil)
-    // The open thread reloaded so the Info sheet sees it.
-    #expect(store.state.threadMessages.first { $0.isOutgoing }?.propagationRefused == PropagationRefusal.tooLargeForNode)
 }
 
 @MainActor @Test func attachTransferCancelSendsCancelOutbound() async {

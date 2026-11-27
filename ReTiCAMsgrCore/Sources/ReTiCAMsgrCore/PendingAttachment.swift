@@ -48,17 +48,18 @@ public struct PendingAttachment: Equatable, Sendable {
 }
 
 /// The size notes the composer shows (spec: informational, never blocking). The limits are the
-/// reference LXMF defaults: a propagation node accepts 256 KB per message and a receiving router
-/// 1 000 KB (neither is announced per peer, so these are the safe assumptions).
+/// reference LXMF defaults: a receiving router refuses a direct delivery over 1 000 KB, and a
+/// propagation node refuses an upload over its per-sync limit of 10 240 KB (neither is announced
+/// per peer, so these are the safe assumptions).
 public enum AttachmentSizeNote {
-    public static let propagationLimitBytes = 256_000
     public static let deliveryLimitBytes = 1_000_000
-    public static let overPropagation = "Over 256 KB — direct only, won't be stored at the propagation node"
-    public static let overDelivery = "Over 1 MB — may be refused by other clients"
+    public static let nodeLimitBytes = 10_240_000
+    public static let overDelivery = "Over 1 MB: most recipients refuse it, ReTiCAMsgr included"
+    public static let overNode = "Too large for the node to hold, and most recipients refuse it"
 
     public static func note(for size: Int) -> String? {
+        if size > nodeLimitBytes { return overNode }
         if size > deliveryLimitBytes { return overDelivery }
-        if size > propagationLimitBytes { return overPropagation }
         return nil
     }
 

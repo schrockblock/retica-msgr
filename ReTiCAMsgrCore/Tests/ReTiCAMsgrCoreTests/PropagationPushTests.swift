@@ -185,17 +185,6 @@ private func firstRow(_ db: any DatabaseWriter) async throws -> Message {
     #expect(store.state.inFlightSends.isEmpty)
 }
 
-/// A refused propagated copy is not a terminal outcome: the direct copy still decides.
-/// Mutation: remove the hash on `propagationRefused` → the set is empty.
-@MainActor @Test func propagationRefusedKeepsTheHashInFlight() async throws {
-    let store = sendingStore(try AppDatabase.makeInMemory(), propagationNode: pnHex)
-    let (hash, _) = await sendHi(store)
-    await store.send(.node(.client(.delegate(.propagationRefused(messageHash: hash, reason: .tooLargeForNode)))))
-    await store.finish()
-    await store.skipReceivedActions(strict: false)
-    #expect(store.state.inFlightSends == [hash])
-}
-
 // MARK: - Background time for in-flight sends (amendments A3, A4)
 
 /// The margin before the time left, never below zero, at most the cap. `.nan` is there because

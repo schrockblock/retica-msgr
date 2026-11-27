@@ -180,8 +180,9 @@ public enum FailureReason {
     public static let cancelled = "cancelled"
 }
 
-/// Why the propagated copy was never sent (`Message.propagationRefused`), from ReTiCA's
-/// `LXMFRouter.RefusalReason`.
+/// Why the propagated copy was never sent (`Message.propagationRefused`). Nothing writes it any
+/// more (the library no longer refuses a node copy by size); it stays so the Info sheet still
+/// labels rows saved by older versions.
 public enum PropagationRefusal {
     public static let tooLargeForNode = "too large for node"
 }
