@@ -3,6 +3,7 @@ import Foundation
 import ComposableArchitecture
 import GRDB
 import ReTiCA
+import ReTiCAInterfaces
 @testable import ReTiCAMsgrCore
 
 // The harness tests for AppWorld's media and their faults (`AppMedium`: the hub, a phone's TCP
@@ -184,6 +185,37 @@ struct AppWorldMediaTests {
             world.restore(bob, on: medium)
             let up = await world.advance(upTo: 25) { !bob.connectedInterfaces(on: medium).isEmpty }
             #expect(up, "bob's redial did not connect on \(medium) after the restore")
+            await world.shutDown()
+        }
+    }
+
+    /// A dial of a phone whose app is not running is refused at once (ruling S31): its OS closed
+    /// the listening port, so the SYN gets a reset, not silence. Alice's app is killed; for 30 s
+    /// every redial of Bob's to her listener is refused when he makes it, none waits the connect
+    /// timeout, and they come exactly `TCPClientInterface.reconnectDelay` (5 s) apart, his slot's
+    /// own backoff (ReTiCA TCPClientInterface.swift:25-26, :207-221). The steps are 6 s long, so a
+    /// refusal left for the world's next pass would come later than 5 s. Relaunched, she is
+    /// reached by his next redial, within one backoff.
+    @Test func aDialOfAPhoneWhoseAppIsNotRunningIsRefusedAtOnce() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await Self.pair(on: .listener)
+            let mark = world.listenerDials(of: bob).count
+            await alice.kill()
+            await world.advance(seconds: 30, step: 6)
+            let dials = Array(world.listenerDials(of: bob).dropFirst(mark))
+            #expect(dials.count >= 5, "bob made \(dials.count) answered dials of alice's listener in 30 s while her app was not running")
+            #expect(dials.allSatisfy { !$0.accepted }, "a dial of alice's listener connected while her app was not running")
+            #expect(world.dialTimeouts(of: bob, on: .listener).isEmpty,
+                    "a dial of a phone whose app is not running waited out the connect timeout: \(world.dialTimeouts(of: bob, on: .listener))")
+            let gaps = zip(dials.dropFirst(), dials).map { $0.at - $1.at }
+            #expect(!gaps.isEmpty && gaps.allSatisfy { $0 == TCPClientInterface.reconnectDelay },
+                    "bob's refused dials are not \(TCPClientInterface.reconnectDelay) apart: \(gaps)")
+            #expect(bob.connectedInterfaces(on: .listener).isEmpty, "bob is up on alice's listener while her app is not running")
+
+            alice.startNewProcess()
+            await alice.open()
+            let up = await world.advance(upTo: 6) { !bob.connectedInterfaces(on: .listener).isEmpty }
+            #expect(up, "bob's redial did not reach alice's relaunched listener within one backoff")
             await world.shutDown()
         }
     }

@@ -31,7 +31,8 @@ import ReTiCAMsgrPushService
 // executor, quiet judged by what the world sees (actions, driver calls, sleeps, commits) and never
 // by real time, stamp searches and every phone's database work waited for, and the clock moved from
 // one pending deadline to the next. Where the world walks a Dictionary and the order decides what a
-// store is told first (the hub's connections coming up, a phone's two waiting dials, a listener's
+// store is told first (the hub's connections coming up, a phone's two dials awaiting the world's
+// answer, a listener's
 // connections dying), it walks a sorted order. So a run repeats (AppWorldDeterminismTests).
 //
 // Tests drive the actions the app's views send (open a chat, type, tap Send) and read what the
@@ -198,9 +199,14 @@ import ReTiCAMsgrPushService
 // dials it as a TCP client slot. Each dial is answered by the world (`carryDials`), as ReTiCA's
 // `MessagingWorld` does for its `.tcpServer` medium: accepted (the listener gets `.accepted`, the
 // dialer `.connected`) when the listener listens and neither phone is silenced or off; refused at
-// once when the listening phone carries but does not listen (stopped, taken off); left waiting,
-// then failed after the connect timeout (15 s), when either phone is silenced or the listening one
-// is not running. A dialer's close or redial ends its old connection at the listener, at once if
+// once, when the app dials (`WorldSocket.refusedAtFarEnd`), when the listening phone's app is not
+// running or it does not listen (stopped, killed, taken off, another port): its OS closed the
+// port, which answers the SYN with a reset (ECONNREFUSED), and the dialer redials on its own
+// backoff, 5 s after the failure (ReTiCA TCPClientInterface.swift:25-26, :207-221; ruling S31,
+// Task 11e fix round 1: before it a dial into a phone whose app was not running waited and
+// connected the instant the app listened again); left waiting, then failed after the connect
+// timeout (15 s), only when either phone is silenced on the listener (a SYN with no route back).
+// A dialer's close or redial ends its old connection at the listener, at once if
 // the FIN can reach it, else when the listener's end dies of its keepalive; a listener's close or
 // stop does the same the other way. The listening phone's routes are on spawned `tcpserver:<n>`
 // interfaces; the dialer's on its `tcp:<host>:4242` slot. One listener per world is dialed; the
@@ -281,8 +287,28 @@ private final class WorldSocket: Sendable {
     let dials = LockIsolated<[(at: TestClock<Duration>.Instant, accepted: Bool)]>([])
     /// While set, a hub dial is not answered at once: it waits for the world (`AppWorld.carryDials`),
     /// as a SYN into a network that does not carry (the phone silenced on the hub). A listener dial
-    /// always waits for the world's answer.
+    /// waits for the world's answer unless its far end refuses it at once (`refusedAtFarEnd`).
     let dialsWait = LockIsolated(false)
+    /// A listener dial's two ends, as `refusedAtFarEnd` reads them when the app dials: the dialing
+    /// phone's and the listening phone's `ListenerPath`, and the listening phone's mock listener (nil
+    /// when it has none). Set by the world (`AppWorld.wireListenerPaths`); nil for any other socket.
+    let farEnd = LockIsolated<(dialer: ListenerPath, listener: ListenerPath, wiring: ListenerWiring?)?>(nil)
+
+    /// A listener dial the far end refuses at once (ruling S31): the network between the two phones
+    /// carries, and the listening phone's app is not running (its process ended, so the OS closed
+    /// the listening socket), or it is off the listener (`take`), or its listener is not listening
+    /// on 4242 (stopped, killed, or moved with `listenPort`). A closed port answers a SYN with a
+    /// reset, so the dial fails at once ("connection refused", ECONNREFUSED) and the app redials on
+    /// its own backoff: 5 s after the failure (ReTiCA TCPClientInterface.swift:25-26, `reconnectDelay`;
+    /// armed by `.disconnected`, :207-221). Into a network that does not carry (either phone silenced
+    /// on the listener) the SYN gets no answer, so the dial waits for the world (`carryDials`).
+    var refusedAtFarEnd: Bool {
+        guard let far = farEnd.value else { return false }
+        guard far.dialer.online.value, !far.dialer.silenced.value, !far.listener.silenced.value else { return false }
+        if !far.listener.online.value || far.listener.taken.value { return true }
+        guard let wiring = far.wiring else { return true }
+        return !wiring.live.value || wiring.port.value != WorldSocket.port
+    }
     /// When the dial now waiting for the world's answer was made; nil when none waits.
     let pendingSince = LockIsolated<TestClock<Duration>.Instant?>(nil)
     /// Counts every open and close: a connection the world tied to this socket ended when it changes.
@@ -312,14 +338,15 @@ private final class WorldSocket: Sendable {
     /// The store dials. The first dial gets the stream the world has fed since the socket was made
     /// (it is told `.connected` when its owner comes online); every later dial is a fresh
     /// connection, up as soon as it opens, so a stale stream can never be read again. While the
-    /// far end refuses, a dial fails at once (`.disconnected`, then the stream ends) and the
-    /// socket stays down.
+    /// far end refuses (`refusedUntil`, or a listener dial's `refusedAtFarEnd`), a dial fails at
+    /// once (`.disconnected`, then the stream ends) and the socket stays down.
     func open() -> AsyncStream<TCPEvent> {
         let now = clock.now
         generation.withValue { $0 += 1 }
+        let refusedByFarEnd = refusedAtFarEnd
         return channel.withValue { channel in
             channel.opens += 1
-            if let until = refusedUntil.value, now < until {
+            if refusedByFarEnd || refusedUntil.value.map({ now < $0 }) == true {
                 let (stream, input) = AsyncStream<TCPEvent>.makeStream()
                 input.yield(.disconnected(reason: "connection refused"))
                 input.finish()
@@ -339,8 +366,9 @@ private final class WorldSocket: Sendable {
                 dials.withValue { $0.append((now, false)) }
                 return stream
             }
-            // A listener dial, or a hub dial into a network that does not carry: no answer yet.
-            // The world answers it (`AppWorld.carryDials`): connected, refused, or timed out.
+            // A listener dial its far end does not refuse, or a hub dial into a network that does
+            // not carry: no answer yet. The world answers it (`AppWorld.carryDials`): connected,
+            // refused, or timed out.
             let isListenerDial: Bool = if case .listenerDial = role { true } else { false }
             if isListenerDial || dialsWait.value {
                 let (stream, input) = AsyncStream<TCPEvent>.makeStream()
@@ -590,6 +618,15 @@ private final class ListenerWiring: Sendable {
     }
 }
 
+/// What a listener dial needs to know of one phone when the app dials (`WorldSocket.refusedAtFarEnd`),
+/// outside the main actor: a copy of its port's `online`, and of whether `silenced` and `taken`
+/// hold `.listener`, kept current by the port on every change.
+private final class ListenerPath: Sendable {
+    let online = LockIsolated(false)
+    let silenced = LockIsolated(false)
+    let taken = LockIsolated(false)
+}
+
 /// A medium the world carries for a phone (`AppWorld.take`, `silence`, `routeMedium`, …).
 enum AppMedium: String, CaseIterable, Hashable, Sendable, CustomTestStringConvertible {
     /// The phone's TCP client slot to the world's hub (`Phone.hubEntry`).
@@ -622,7 +659,9 @@ final class WorldPort {
     fileprivate let wiring: Wiring
     fileprivate var carried: [String: Int] = [:]
     /// The owner's process is running and has dialed.
-    fileprivate var online = false
+    fileprivate var online = false { didSet { let now = online; listenerPath.online.setValue(now) } }
+    /// `online`, `silenced` and `taken` as a listener dial reads them (`WorldSocket.refusedAtFarEnd`).
+    fileprivate let listenerPath = ListenerPath()
     /// Within reach of the hub. A phone out of range keeps its socket open but nothing moves.
     fileprivate var plugged = true
     /// Frames this store writes to the hub that are lost on the way, next first (`loseNextFrames`).
@@ -654,13 +693,13 @@ final class WorldPort {
     /// Media on which nothing this phone writes arrives and nothing reaches it, its interfaces
     /// staying up (`AppWorld.silence`), with when each began (`cutSince`): each connection dies by
     /// its own keepalive (`AppWorld.carryDeaths`).
-    fileprivate var silenced: Set<AppMedium> = []
+    fileprivate var silenced: Set<AppMedium> = [] { didSet { let now = silenced.contains(.listener); listenerPath.silenced.setValue(now) } }
     fileprivate var cutSince: [AppMedium: TestClock<Duration>.Instant] = [:]
     /// Silences that end when the medium's socket dies (`AppWorld.changeNetwork`: the hub socket
     /// redials over cellular).
     fileprivate var silenceEndsWhenSocketDies: Set<AppMedium> = []
     /// Media the phone is off (`AppWorld.take`): its interface went down and every dial fails.
-    fileprivate var taken: Set<AppMedium> = []
+    fileprivate var taken: Set<AppMedium> = [] { didSet { let now = taken.contains(.listener); listenerPath.taken.setValue(now) } }
     /// What the phone's listener wrote, closed and stopped that the world has carried.
     fileprivate var listenerSendsCarried = 0
     fileprivate var listenerClosesCarried = 0
@@ -686,6 +725,9 @@ final class WorldPort {
     /// one came up (`AppWorld.interfaceUps`).
     fileprivate var lastConnected: Set<InterfaceID> = []
     fileprivate(set) var interfaceUps = 0
+    /// Each of those comings up, in order, with when the world saw it (time since the world began;
+    /// `AppWorld.interfaceUpLog`). Two seen at one pass share the instant.
+    fileprivate(set) var interfaceUpLog: [(id: InterfaceID, at: Duration)] = []
     /// Frames and datagrams delivered to this store, by medium (`AppWorld.heard(by:on:)`).
     fileprivate var heardCount: [AppMedium: Int] = [:]
 
@@ -1066,6 +1108,7 @@ final class AppWorld {
     /// refusal for every such phone.
     fileprivate func connect(_ port: WorldPort) {
         port.online = true
+        wireListenerPaths()
         if port.isHub {
             for client in ports where client.refusedForAbsentHub {
                 client.refusedForAbsentHub = false
@@ -1148,6 +1191,7 @@ final class AppWorld {
     /// Carry everything written since the last pass. Returns whether anything moved.
     private func carry() async -> Bool {
         var moved = false
+        wireListenerPaths()
         noteNewConnections()
         if carryDeaths() { moved = true }
         if carryDials() { moved = true }
@@ -1314,12 +1358,25 @@ final class AppWorld {
 
     private func phonePort(_ name: String) -> WorldPort? { ports.first { $0.name == name && !$0.isHub } }
 
+    /// Hands each listener dial its two ends (`WorldSocket.farEnd`), so the dial reads, when the app
+    /// makes it, whether the far end refuses it at once (`refusedAtFarEnd`). Each `ListenerPath`
+    /// follows its port on every change; only the pairing is set here, at every launch and pass.
+    private func wireListenerPaths() {
+        for port in ports where !port.isHub {
+            guard let socket = port.listenerDial, case let .listenerDial(name) = socket.role,
+                  let target = phonePort(name) else { continue }
+            if socket.farEnd.value?.listener === target.listenerPath { continue }
+            socket.farEnd.setValue((port.listenerPath, target.listenerPath, target.wiring.listener))
+        }
+    }
+
     /// Answer every dial that waits (`WorldSocket.pendingSince`). A hub dial connects at the first
     /// pass once the phone carries on the hub again (a retried SYN gets through), else fails after
     /// `AppWorldTCP.connectTimeout`. A listener dial: into a network that does not carry (either
-    /// phone silenced there, or the listening phone not running) it waits the same way; to a phone
-    /// that carries but does not listen (stopped, or taken off the medium) it is refused at once;
-    /// else the listener accepts it (`.accepted`) and the dialer is connected.
+    /// phone silenced there) it waits the same way; to a phone whose app is not running, or that
+    /// does not listen (stopped, killed, taken off the medium, another port) it is refused (made
+    /// then, it was already refused when the app dialed: `WorldSocket.refusedAtFarEnd`); else the
+    /// listener accepts it (`.accepted`) and the dialer is connected.
     private func carryDials() -> Bool {
         var moved = false
         for port in ports where !port.isHub {
@@ -1355,7 +1412,11 @@ final class AppWorld {
                         moved = true
                         continue
                     }
-                    let silent = !port.online || port.silenced.contains(.listener) || !target.online
+                    // Into a network that does not carry the SYN gets no answer. The listening
+                    // phone's app not running is NOT that: its OS closed the port, which refuses
+                    // (below; ruling S31; `WorldSocket.refusedAtFarEnd` refuses such a dial when it
+                    // is made, so only a dial made while the network did not carry gets here).
+                    let silent = !port.online || port.silenced.contains(.listener)
                         || target.silenced.contains(.listener)
                     if silent {
                         if waited {
@@ -1367,7 +1428,7 @@ final class AppWorld {
                     moved = true
                     // Every dial is of port 4242 (`Phone.listenerEntry`); a listener moved to
                     // another port (`listenPort`) has nothing listening there.
-                    guard listener.live.value, listener.port.value == WorldSocket.port,
+                    guard target.online, listener.live.value, listener.port.value == WorldSocket.port,
                           !target.taken.contains(.listener) else {
                         socket.answerDial(connected: false)
                         continue
@@ -1617,7 +1678,9 @@ final class AppWorld {
                 continue
             }
             let now = state.connectedInterfaces
-            phone.port.interfaceUps += now.subtracting(phone.port.lastConnected).count
+            let new = now.subtracting(phone.port.lastConnected)
+            phone.port.interfaceUps += new.count
+            for id in new.sorted(by: { $0.rawValue < $1.rawValue }) { phone.port.interfaceUpLog.append((id, elapsed)) }
             phone.port.lastConnected = now
         }
     }
@@ -1863,6 +1926,13 @@ final class AppWorld {
     /// How many times an interface came up at `phone`'s app (sampled at every pass of the network).
     func interfaceUps(of phone: Phone) -> Int { phone.port.interfaceUps }
 
+    /// The interfaces that came up at `phone`'s app at or after `since` (time since the world
+    /// began), in the order the world saw them, each with that instant (sampled at every pass of
+    /// the network, so two seen at one pass share it).
+    func interfaceUpLog(of phone: Phone, since: Duration) -> [(id: InterfaceID, at: Duration)] {
+        phone.port.interfaceUpLog.filter { $0.at >= since }
+    }
+
     /// What reached `phone`'s app on `medium`, ever: frames from the hub or over a listener
     /// connection, LAN datagrams (discovery and data) from any phone.
     func heard(by phone: Phone, on medium: AppMedium) -> Int {
@@ -1874,6 +1944,13 @@ final class AppWorld {
     func dialTimeouts(of phone: Phone, on medium: AppMedium) -> [(dialedAt: Duration, failedAt: Duration)] {
         let socket = medium == .hub ? phone.port.uplink : phone.port.listenerDial
         return (socket?.timedOutDials.value ?? []).map { (sinceStart($0.dialedAt), sinceStart($0.failedAt)) }
+    }
+
+    /// Every answered dial of another phone's listener `phone` made, in order: when it was made (time
+    /// since the world began) and whether it connected. A dial still waiting for its answer is not
+    /// in it yet.
+    func listenerDials(of phone: Phone) -> [(at: Duration, accepted: Bool)] {
+        (phone.port.listenerDial?.dials.value ?? []).map { (sinceStart($0.at), $0.accepted) }
     }
 
     /// The listener connections `listening` holds open that `dialer` dialed (the listener's ends).

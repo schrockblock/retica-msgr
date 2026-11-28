@@ -95,8 +95,12 @@ import ReTiCATransport
 //    redials first and is `tcpserver:1` in the new process (ids are numbered per process), so the
 //    restored route to Bob named Carol's connection. Before the IS-30 fix the tiny orphan was
 //    handed to Carol (`misdelivered`) and reached Bob only by the rediscovery. A link-size orphan
-//    was handed to her too when her redial landed before Alice's other interface was up, a phase
-//    this row does not control; `orphanKilledCarolFirst` fixes it (fix round 7): Alice's second
+//    was handed to her too when her redial landed before Alice's other interface was up. This row
+//    pins the other order (ruling S31, a `premise`): Bob reconnects first, Alice's second medium
+//    up after the relaunch strictly before Carol's redial of her listener (with dials to a phone
+//    whose app is not running refused, Carol's redial comes round on her 5 s backoff, after the
+//    hub at +0 s and the LAN at +2 s; before S31 the world held her dial waiting and connected it
+//    at the relaunch instant). `orphanKilledCarolFirst` covers Carol first (fix round 7): Alice's second
 //    medium carries nothing until Carol's connection is up, and the bound counts from when it does
 //    (`lostFirstRequest`: the resend's first path request cannot be answered then). There every
 //    size went to Carol, and toward the hub the 431 B and 2000 B orphans ended Not sent (the hub's
@@ -777,6 +781,7 @@ struct AppTransitionTimers {
     ///    `ANNOUNCE_INTERVAL`): both ends announce, and Bob's next one is heard;
     ///  - the listener: when Bob's dial of it next comes round, 5 s (reference TCPInterface.py:80
     ///    `RECONNECT_WAIT`): his slot redials every 5 s, refused while her app was down.
+    /// (AppWorld refuses such a dial when it is made since ruling S31, so this holds in the world.)
     /// NOT CONTROLLED: the phase of Bob's redial against Alice's relaunch. The term assumes he
     /// redials every 5 s whatever happened before, with no backoff after repeated refusals (ReTiCA's
     /// slot has none, TCPClientInterface.swift:207-221); observed 2-5 s.
@@ -1949,6 +1954,18 @@ enum AppTransitionScenario {
             return status == goal || status == MessageStatus.delivered || status == MessageStatus.failed
         })
         _ = try await sample()
+        if carol != nil, !carolFirst {
+            // The order this row covers (ruling S31): Bob reconnects first. Alice's interface on the
+            // second medium, Bob's, is up after the relaunch strictly before Carol's redial of her
+            // listener (Bob is silent there, so any listener connection is Carol's), or Carol's is
+            // not up by the end. The Carol-first order is `orphanKilledCarolFirst`.
+            let ups = world.interfaceUpLog(of: alice, since: launchedAt)
+            let secondUp = ups.first { alice.medium(of: $0.id) == second }?.at
+            let carolUp = ups.first { alice.medium(of: $0.id) == .listener }?.at
+            func at(_ d: Duration?) -> String { d.map { String(format: "%.0f", sinceLaunch($0)) } ?? "never" }
+            check(secondUp.map { s in carolUp.map { s < $0 } ?? true } ?? false, .premise, description,
+                  "premise: bob reconnects first: alice's \(second.rawValue) is up after the relaunch before carol's redial of her listener: \(second.rawValue) at +\(at(secondUp)) s, carol at +\(at(carolUp)) s")
+        }
         let resentHash = try await row()?.messageHash
         let changes = alice.statusChanges(of: hash) + (resentHash.map { alice.statusChanges(of: $0) } ?? [])
         let reachedAt = changes.first { $0.status == goal && $0.at >= launchedAt }?.at
