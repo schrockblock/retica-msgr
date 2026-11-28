@@ -4,6 +4,7 @@ import CryptoKit
 import ComposableArchitecture
 import Sharing
 import SQLiteData
+import GRDB
 import ReTiCA
 import ReTiCAKeychain
 import ReTiCAInterfaces
@@ -416,15 +417,18 @@ private enum LANDatagram: Sendable {
 /// The mock AutoInterface driver of one phone on the LAN (see "The LAN" at the top of this file).
 private final class LANWiring: Sendable {
     let nic: AutoNIC
-    /// What the driver sent, oldest first, while a session was live.
-    let out = LockIsolated<[LANDatagram]>([])
+    private let clock: TestClock<Duration>
+    /// What the driver sent, oldest first, while a session was live, each with the instant of the
+    /// world clock it was sent (the cost readers stamp what the app wrote with it).
+    let out = LockIsolated<[(datagram: LANDatagram, writtenAt: TestClock<Duration>.Instant)]>([])
     /// Each session's event stream, oldest first; the last is current.
     let sessions = LockIsolated<[AsyncStream<AutoSocketEvent>.Continuation]>([])
     /// A session is running: between `run` and `stop` (or the next `run`).
     let live = LockIsolated(false)
 
-    init(linkLocal: String) {
+    init(linkLocal: String, clock: TestClock<Duration>) {
         nic = AutoNIC(name: "en0", index: 4, linkLocals: [linkLocal])
+        self.clock = clock
     }
 
     var linkLocal: String { nic.linkLocals[0] }
@@ -449,16 +453,18 @@ private final class LANWiring: Sendable {
                 return session.stream
             },
             rebind: { _ in }, unbind: { _ in },
-            sendMulticast: { [out, live] _, token, _ in
+            sendMulticast: { [out, live, clock] _, token, _ in
                 // The live driver fails with ENXIO for a NIC that is not bound (no session).
                 guard live.value else { return .failed(errno: ENXIO) }
-                out.withValue { $0.append(.multicast(token: token)) }
+                let now = clock.now
+                out.withValue { $0.append((.multicast(token: token), now)) }
                 return .sent
             },
-            sendUnicast: { [out, live] addr, _, port, datagram in
+            sendUnicast: { [out, live, clock] addr, _, port, datagram in
                 // The live driver fails with ENXIO outside a session.
                 guard live.value else { return .failed(errno: ENXIO) }
-                out.withValue { $0.append(.unicast(addr: addr, port: port, datagram: datagram)) }
+                let now = clock.now
+                out.withValue { $0.append((.unicast(addr: addr, port: port, datagram: datagram), now)) }
                 return .sent
             },
             stop: { [sessions, live] in
@@ -614,6 +620,8 @@ final class WorldPort {
     /// DATA and LINKREQUEST packets that reached this phone's app, with their destination and the
     /// medium they came by, in order (`AppWorld.arrivalMedia`).
     fileprivate(set) var arrivals: [(destination: Data, medium: AppMedium)] = []
+    /// Announces that reached this phone's app (`AppWorld.announcesHeard`).
+    fileprivate(set) var announcesHeard: [(destination: Data, medium: AppMedium, quiet: Bool, at: Duration)] = []
     /// Announces and path requests this phone's app wrote, one entry per interface it went on, in
     /// order (`AppWorld.pathRequests`, `fullAnnounces`).
     fileprivate(set) var control: [AppWorld.ControlPacket] = []
@@ -817,7 +825,7 @@ final class AppWorld {
                deliveryLimitKB: UInt64 = AppDeliveryLimit.kilobytes, onHub: Bool = true,
                listens: Bool = false, dialsListenerOf listenerHost: String? = nil) -> Phone {
         precondition(hubs.isEmpty, "make every phone before the hub: the hub gets a connection per client")
-        let lan: LANWiring? = onLAN ? LANWiring(linkLocal: newLinkLocal()) : nil
+        let lan: LANWiring? = onLAN ? LANWiring(linkLocal: newLinkLocal(), clock: clock) : nil
         var sockets: [WorldSocket] = []
         if onHub { sockets.append(WorldSocket(role: .uplink, host: AppWorld.hubHost, clock: clock)) }
         if let listenerHost {
@@ -1059,7 +1067,7 @@ final class AppWorld {
                     sender.carried[socket.key, default: 0] += 1
                     moved = true
                     // What the app handed this interface, whether or not it arrives.
-                    if socket.role == .uplink { noteControl(written, by: sender, on: .hub) }
+                    if socket.role == .uplink { noteControl(written, by: sender, on: .hub, writtenAt: writtenAt) }
                     guard sender.reachable, !socket.down.value else { continue }
                     if socket.role == .uplink, sender.framesToLose > 0 {
                         sender.framesToLose -= 1
@@ -1116,12 +1124,12 @@ final class AppWorld {
         var moved = false
         let datagrams = lan.out.value
         while sender.lanCarried < datagrams.count {
-            let datagram = datagrams[sender.lanCarried]
+            let (datagram, writtenAt) = datagrams[sender.lanCarried]
             sender.lanCarried += 1
             moved = true
             guard sender.online else { continue }
             if case let .unicast(_, port, payload) = datagram, port == AutoInterfaceWire.defaultDataPort {
-                noteControl(payload, by: sender, on: .lan, framed: false)
+                noteControl(payload, by: sender, on: .lan, framed: false, writtenAt: writtenAt)
             }
             let source = lan.linkLocal
             // The sender's own multicast comes back to it (the echo), on the LAN or not: the
@@ -1331,10 +1339,10 @@ final class AppWorld {
         }
         let frames = socket.out.value
         while sender.carried[socket.key, default: 0] < frames.count {
-            let frame = frames[sender.carried[socket.key, default: 0]].frame
+            let (frame, writtenAt) = frames[sender.carried[socket.key, default: 0]]
             sender.carried[socket.key, default: 0] += 1
             moved = true
-            noteControl(frame, by: sender, on: .listener)
+            noteControl(frame, by: sender, on: .listener, writtenAt: writtenAt)
             guard !socket.down.value, let end = dialerEnds[id], end.generation == socket.generation.value,
                   listenerEnds[name]?[end.conn] != nil, listenerCarries(sender, target) else { continue }
             if suppressesAnnounce(frame, by: sender, on: .listener) { continue }
@@ -1352,10 +1360,10 @@ final class AppWorld {
         var moved = false
         let sends = listener.sends.value
         while sender.listenerSendsCarried < sends.count {
-            let (conn, frame, _) = sends[sender.listenerSendsCarried]
+            let (conn, frame, writtenAt) = sends[sender.listenerSendsCarried]
             sender.listenerSendsCarried += 1
             moved = true
-            noteControl(frame, by: sender, on: .listener)
+            noteControl(frame, by: sender, on: .listener, writtenAt: writtenAt)
             guard let end = listenerEnds[sender.name]?[conn.rawValue],
                   dialerEnds[ObjectIdentifier(end.socket)]?.conn == conn.rawValue,
                   listenerCarries(sender, end.dialer) else { continue }
@@ -1430,18 +1438,23 @@ final class AppWorld {
         return deframer.ingest(frame).compactMap(Packet.init(raw:))
     }
 
-    /// Records the announces of its own destination and the path requests in what a phone wrote.
-    private func noteControl(_ frame: Data, by sender: WorldPort, on medium: AppMedium, framed: Bool = true) {
+    /// Records the announces of its own destination and the path requests in what a phone wrote,
+    /// each stamped with when the app WROTE it (`writtenAt`, world clock), not when a pass of the
+    /// network carried it: a coarse step (5 s) would otherwise move every stamp to the step's end
+    /// and make the spacing clause fail falsely or miss a real violation (review fix round 3, A).
+    private func noteControl(_ frame: Data, by sender: WorldPort, on medium: AppMedium, framed: Bool = true,
+                             writtenAt: TestClock<Duration>.Instant) {
         guard let phone = phones.first(where: { $0.port === sender }) else { return }
+        let at = sinceStart(writtenAt)
         for packet in AppWorld.packets(in: frame, framed: framed) {
             if packet.packetType == .announce, packet.destinationHash == phone.address, packet.context != .pathResponse {
-                sender.control.append(ControlPacket(fullAnnounce: true, medium: medium, at: elapsed))
+                sender.control.append(ControlPacket(fullAnnounce: true, medium: medium, at: at))
             } else if packet.destinationHash == AppWorld.pathRequestDestination, packet.payload.count >= 32 {
                 let payload = packet.payload
                 // Destination + tag (32 bytes, a pre-1.6 leaf), else destination + transport id + tag.
                 let tag = payload.count == 32 ? Data(payload.dropFirst(16).prefix(16)) : Data(payload.dropFirst(32).prefix(16))
                 sender.control.append(ControlPacket(fullAnnounce: false, requested: Data(payload.prefix(16)), tag: tag,
-                                                    medium: medium, at: elapsed))
+                                                    medium: medium, at: at))
             }
         }
     }
@@ -1449,10 +1462,21 @@ final class AppWorld {
     /// Records the DATA and LINKREQUEST packets in what reached a phone's app.
     private func noteArrival(_ frame: Data, at receiver: WorldPort, on medium: AppMedium, framed: Bool = true) {
         receiver.heardCount[medium, default: 0] += 1
-        for packet in AppWorld.packets(in: frame, framed: framed)
-        where packet.packetType == .data || packet.packetType == .linkRequest {
-            receiver.arrivals.append((packet.destinationHash, medium))
+        for packet in AppWorld.packets(in: frame, framed: framed) {
+            if packet.packetType == .data || packet.packetType == .linkRequest {
+                receiver.arrivals.append((packet.destinationHash, medium))
+            } else if packet.packetType == .announce {
+                receiver.announcesHeard.append((packet.destinationHash, medium, packet.context == .pathResponse, elapsed))
+            }
         }
+    }
+
+    /// The announces of `destination` that reached `phone`'s app, oldest first: the medium, whether
+    /// it was quiet (context PATH_RESPONSE: a path response, from the destination or a transport
+    /// node's cache, or a governed re-announce) and when it arrived (time since the world began).
+    func announcesHeard(by phone: Phone, of destination: Data, since: Duration = .zero)
+        -> [(medium: AppMedium, quiet: Bool, at: Duration)] {
+        phone.port.announcesHeard.filter { $0.destination == destination && $0.at >= since }.map { ($0.medium, $0.quiet, $0.at) }
     }
 
     /// Counts the interfaces each running app reported coming up since the world last looked.
@@ -1875,6 +1899,18 @@ final class AppWorld {
         }
     }
 
+    /// The earliest time (since the world began) the hub could push for `phone`, whose app closed
+    /// its hub socket: when the close happened, if the FIN reached the hub; else the earliest death
+    /// of the hub's end, 24 s after the cut (`hubEndLingers`). Nil while its socket is open.
+    func earliestPush(for phone: Phone) -> Duration? {
+        guard let uplink = phone.port.uplink, uplink.down.value, let closed = uplink.closedAt.value else { return nil }
+        let port = phone.port
+        if port.silenced.contains(.hub), let cut = port.cutSince[.hub], closed >= cut {
+            return sinceStart(cut.advanced(by: .seconds(AppWorldTCP.userTimeout)))
+        }
+        return sinceStart(closed)
+    }
+
     /// The phone closed its hub socket while silenced on the hub, and the hub's end of it has not
     /// died yet (see `recordPush`): 24 s after the cut if the hub wrote into it since, else 29 s.
     private func hubEndLingers(_ phone: Phone, uplink: WorldSocket) -> Bool {
@@ -1951,6 +1987,23 @@ final class AppWorld {
 
     /// Transient ids the propagation node held for each phone (by name) when the world last looked.
     private var storedSeen: [String: Set<Data>] = [:]
+
+    /// When the propagation node first accepted a copy for each phone (by name): the entry's own
+    /// `receivedAt`, seen at every pass of the network, so a copy collected and purged within one
+    /// step is still counted.
+    private var firstAccepts: [String: Date] = [:]
+
+    private func noteNodeAccepts() {
+        guard let node = nodeHosts.first else { return }
+        for phone in phones {
+            guard let earliest = node.store.state.pn.store.entries(forDestination: phone.address).map(\.receivedAt).min()
+            else { continue }
+            firstAccepts[phone.name] = min(firstAccepts[phone.name] ?? earliest, earliest)
+        }
+    }
+
+    /// When the world's propagation node first accepted a copy for `phone`, nil if it never did.
+    func firstNodeAccept(for phone: Phone) -> Date? { firstAccepts[phone.name] }
     /// The hub's store watcher sends a "propagated" push for this push-registered phone: set false
     /// to switch the hub's watcher off for the whole world.
     var propagatedPushesEnabled = true
@@ -1989,6 +2042,7 @@ final class AppWorld {
             let carried = await carry()
             await drain()
             noteInterfaceUps()
+            noteNodeAccepts()
             let pushed = await pushStoredArrivals()
             var reEnabled = false
             for host in nodeHosts where await host.reEnableNodeModeIfReconnected() { reEnabled = true }
@@ -2619,6 +2673,54 @@ final class Correspondent {
     func knows(_ phone: Phone) -> Bool { store.state.endpoint.recall(destinationHash: phone.address) != nil }
 }
 
+// MARK: - Watching the message rows
+
+/// Records every status a message row takes, as the app commits it, with the world time of that
+/// commit (the app's writes run inside effects on the world's clock, so `clock.now` at the commit
+/// is when the write happened, not the end of the step that ran it). A row is read back by rowid
+/// after each commit that touched the messages table; a status equal to the row's last recorded
+/// one is not recorded again.
+final class StatusWatcher: TransactionObserver, @unchecked Sendable {
+    let changes = LockIsolated<[(hash: String, status: String, at: Duration)]>([])
+    private let clock: TestClock<Duration>
+    private let epoch: TestClock<Duration>.Instant
+    private var touched: Set<Int64> = []
+    private var last: [Int64: String] = [:]
+
+    init(clock: TestClock<Duration>, epoch: TestClock<Duration>.Instant) {
+        self.clock = clock
+        self.epoch = epoch
+    }
+
+    func observes(eventsOfKind eventKind: DatabaseEventKind) -> Bool {
+        eventKind.tableName == Message.tableName
+    }
+
+    func databaseDidChange(with event: DatabaseEvent) {
+        touched.insert(event.rowID)
+    }
+
+    func databaseDidCommit(_ db: Database) {
+        guard !touched.isEmpty else { return }
+        let ids = touched.sorted()
+        touched = []
+        let at = epoch.duration(to: clock.now)
+        let list = ids.map(String.init).joined(separator: ",")
+        guard let rows = try? Row.fetchAll(db, sql: "SELECT rowid, messageHash, status FROM \(Message.tableName) WHERE rowid IN (\(list)) ORDER BY rowid")
+        else { return }
+        for row in rows {
+            let id: Int64 = row[0]
+            let hash: String = row[1]
+            let status: String = row[2]
+            guard last[id] != status else { continue }
+            last[id] = status
+            changes.withValue { $0.append((hash, status, at)) }
+        }
+    }
+
+    func databaseDidRollback(_ db: Database) { touched = [] }
+}
+
 // MARK: - A phone
 
 /// One person's phone with the app installed. What survives the app's process (the database, the
@@ -2747,7 +2849,19 @@ final class Phone {
         self.port = port
         self.wiring = wiring
         self.world = world
+        self.statusWatcher = StatusWatcher(clock: world.clock, epoch: world.epochInstant)
+        database.add(transactionObserver: statusWatcher, extent: .databaseLifetime)
         self.current = makeStore()
+    }
+
+    /// Every status a message row took, in order, with when (`statusChanges(of:)`).
+    private let statusWatcher: StatusWatcher
+
+    /// The statuses the row with this message hash took, oldest first, each with the world time
+    /// (since the world began) of the transaction that wrote it: recorded as the app commits each
+    /// write, not sampled between steps, so a status held for less than a step is still seen.
+    func statusChanges(of messageHash: String) -> [(status: String, at: Duration)] {
+        statusWatcher.changes.value.filter { $0.hash == messageHash }.map { ($0.status, $0.at) }
     }
 
     /// The app's process: a new `AppFeature` store over everything this phone keeps. The State is

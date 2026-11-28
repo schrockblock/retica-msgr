@@ -260,6 +260,85 @@ struct AppWorldMediaTests {
         }
     }
 
+    /// `Phone.statusChanges` records each status a row takes as it is committed, with that instant:
+    /// a row that says Stored for pickup from 2 s to 3 s inside one 5 s step is recorded at 2 s and
+    /// back at 3 s, though a read after the step sees only the status it ended on.
+    @Test func theStatusWatcherSeesAStatusHeldForLessThanAStep() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await Self.pair(on: .hub)
+            await alice.openChat(with: bob)
+            world.silence(bob, on: .hub)
+            let hash = try await alice.send("watched", to: bob)
+            await world.advance(seconds: 1)
+            let start = world.elapsed
+            let database = alice.database
+            let clock = world.clock
+            // Synchronous writes, so each commits at the clock instant its sleep woke at.
+            func write(_ status: String) throws {
+                try database.write { db in
+                    try Message.where { $0.messageHash.eq(hash) }.update { $0.status = status }.execute(db)
+                }
+            }
+            let flip = Task { @MainActor in
+                try await clock.sleep(for: .seconds(2))
+                try write(MessageStatus.propagated)
+                try await clock.sleep(for: .seconds(1))
+                try write(MessageStatus.sending)
+            }
+            await Task.megaYield()
+            await world.advance(seconds: 5, step: 5)
+            try await flip.value
+            #expect(try await alice.status(of: hash) == MessageStatus.sending, "premise: the row ends the step sending")
+            let changes = alice.statusChanges(of: hash).filter { $0.at >= start }
+            let stored = changes.first { $0.status == MessageStatus.propagated }
+            #expect(stored.map { $0.at - start } == .seconds(2), "Stored recorded at \(String(describing: stored.map { $0.at - start })), not 2 s: \(changes)")
+            #expect(changes.last?.status == MessageStatus.sending && changes.last.map { $0.at - start } == .seconds(3),
+                    "the return to sending recorded as \(changes)")
+            await world.shutDown()
+        }
+    }
+
+    /// The cost readers stamp what the app wrote with when it wrote it, whatever the step: the same
+    /// scenario (Bob silenced on the medium 2 s before Alice sends him a short message, then 70 s)
+    /// stepped 1 s at a time and 5 s at a time records the same path request and full announce times.
+    /// Stamped with the carry time instead, the 5 s run would move each to the end of its step.
+    @Test(arguments: AppMedium.allCases)
+    func theCostReadersStampWhatTheAppWroteWithItsWriteTime(on medium: AppMedium) async throws {
+        try await withMainSerialExecutor {
+            @MainActor func run(step: Int) async throws -> (requests: [Duration], announces: [Duration], grid: Duration) {
+                let (world, alice, bob) = await Self.pair(on: medium)
+                await alice.openChat(with: bob)
+                await world.advance(seconds: 5)
+                let mark = world.controlMark(of: alice)
+                world.silence(bob, on: medium)
+                await world.advance(seconds: 2)
+                _ = try await alice.send("stamped", to: bob)
+                // 2 s fine first, so the coarse steps' ends (send + 2 + 5k) miss the app's timers,
+                // which run on whole retry waits from the send.
+                await world.advance(seconds: 2)
+                let grid = world.elapsed
+                await world.advance(seconds: 70, step: step)
+                let requests = world.pathRequests(by: alice, for: bob.address, since: mark)
+                let announces = world.fullAnnounceTimes(by: alice, since: mark).map(\.at)
+                await world.shutDown()
+                return (requests, announces, grid)
+            }
+            let fine = try await run(step: 1)
+            let coarse = try await run(step: 5)
+            print("STAMPS \(medium) requests fine \(fine.requests) coarse \(coarse.requests) announces fine \(fine.announces) coarse \(coarse.announces)")
+            #expect(!fine.requests.isEmpty, "premise: alice asked for no path to bob on \(medium)")
+            // The test can tell write time from carry time only if some request falls inside a step.
+            let insideAStep = fine.requests.contains { at in
+                at > coarse.grid && (at - coarse.grid).components.seconds % 5 != 0
+            }
+            #expect(insideAStep, "premise: every request fell on a 5 s step's end: \(fine.requests), grid from \(coarse.grid)")
+            #expect(coarse.requests == fine.requests,
+                    "path requests stamped \(coarse.requests) in 5 s steps, \(fine.requests) in 1 s steps on \(medium)")
+            #expect(coarse.announces == fine.announces,
+                    "full announces stamped \(coarse.announces) in 5 s steps, \(fine.announces) in 1 s steps on \(medium)")
+        }
+    }
+
     // MARK: The listener's port and a new listen
 
     /// The listener moved to port 4343: Bob's entry dials 4242, so his dials are refused and he
