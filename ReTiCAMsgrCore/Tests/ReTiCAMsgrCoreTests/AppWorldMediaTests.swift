@@ -386,6 +386,68 @@ struct AppWorldMediaTests {
         }
     }
 
+    // MARK: How a process ends
+
+    /// Alice has the chat with Bob open (so her Transport holds his route: he is a peer of
+    /// interest), and past the destination store's flush her database holds it on `medium`. A
+    /// graceful `quit()` culls a route on a spawned interface (the LAN, the listener) and its row is
+    /// gone when the quit returns; a `kill()` culls nothing, so the row survives (the hub's route, on
+    /// a TCP client slot, survives either way). Either way the OS closes her sockets: her hub socket
+    /// is closed, Bob's dial of her listener goes down by the FIN, and her LAN peer at Bob goes by
+    /// his peering timeout, as she sends no more datagrams.
+    @Test(arguments: AppMedium.allCases, [false, true])
+    func aKilledAppCullsNothingAndItsPeersSeeTheClose(on medium: AppMedium, killed: Bool) async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await Self.pair(on: medium)
+            await alice.openChat(with: bob)
+            await world.advance(seconds: 12)
+            #expect(await alice.storedRouteMedium(to: bob) == .some(medium),
+                    "premise: alice's database holds her route to bob on \(medium)")
+            #expect(alice.routeLearnedAt(to: bob) != nil, "premise: alice's Transport holds her route to bob")
+            if killed { await alice.kill() } else { await alice.quit() }
+            let stored = await alice.storedRouteMedium(to: bob)
+            await world.advance(seconds: 5, step: 5)
+            if killed || medium == .hub {
+                #expect(stored == .some(medium), "the row on \(medium) is gone after \(killed ? "a kill" : "a quit"): \(String(describing: stored))")
+            } else {
+                #expect(stored != .some(medium), "a graceful quit left the culled \(medium) row: \(String(describing: stored))")
+            }
+            switch medium {
+            case .hub:
+                #expect(!alice.hubSocketOpen, "alice's hub socket is still open after \(killed ? "the kill" : "the quit")")
+            case .listener:
+                // 5 s after, well before his keepalive (29 s), so only the FIN ends it; his redials
+                // are refused while her app is down.
+                #expect(bob.connectedInterfaces(on: .listener).isEmpty,
+                        "bob's dial of alice's listener stayed up after \(killed ? "the kill" : "the quit")")
+            case .lan:
+                let gone = await world.advance(upTo: 30) { bob.lanPeerCount == 0 }
+                #expect(gone, "alice is still bob's LAN peer 30 s after \(killed ? "the kill" : "the quit")")
+            }
+            await world.shutDown()
+        }
+    }
+
+    /// A listening app's accepted connections are numbered from 1 in each process, as the live
+    /// listener's are (ReTiCA TCPListener.swift:140, :219-220): Bob's dial is `tcpserver:1`, and
+    /// after Alice's app is killed and relaunched his redial is `tcpserver:1` again.
+    @Test func aRelaunchedListenerNumbersItsConnectionsFromOne() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await Self.pair(on: .listener)
+            #expect(alice.connectedInterfaces(on: .listener).map(\.rawValue) == ["tcpserver:1"],
+                    "premise: bob's dial is alice's first accepted connection")
+            await alice.kill()
+            await world.advance(seconds: 5, step: 5)
+            alice.startNewProcess()
+            await alice.open()
+            let up = await world.advance(upTo: 15) { !alice.connectedInterfaces(on: .listener).isEmpty }
+            #expect(up, "bob's redial did not reach alice's relaunched listener")
+            #expect(alice.connectedInterfaces(on: .listener).map(\.rawValue) == ["tcpserver:1"],
+                    "the relaunched listener numbered bob's connection \(alice.connectedInterfaces(on: .listener).map(\.rawValue))")
+            await world.shutDown()
+        }
+    }
+
     // MARK: Suppressed announces
 
     /// Bob's announces on a medium are suppressed, quiet ones too: they never reach Alice (her route

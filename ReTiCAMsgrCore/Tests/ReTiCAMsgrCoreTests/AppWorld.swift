@@ -65,6 +65,15 @@ import ReTiCAMsgrPushService
 //    This holds only for a user's force-quit, which is all `quit()` models: an app iOS itself
 //    terminated is relaunched in the background for a `content-available` push (`pushWake` →
 //    build → launch → connect → sync); not modelled.
+//
+// How a process ends. `quit()` is GRACEFUL: the endpoint's `.stop` runs first, so Transport culls
+// the routes it holds on spawned interfaces and the app's GRDB `removePaths` deletes their rows
+// before the process goes. `kill()` is not: a force quit, a crash, a power loss. No action reaches the store
+// (its effects are cancelled), nothing is culled or flushed, and the OS closes its sockets
+// (`closeSockets(ofKilled:)`), which its peers see as any close. Before fix round 5 every relaunch
+// in this harness was graceful. A listening phone's accepted connections are numbered from 1 in
+// each process, as the live listener's are (`processStarted`), so a relaunched app's `tcpserver:1`
+// is whoever dialed it first in the new process.
 // Push registration gates BOTH kinds of push, as one registry does on the real hub: a phone made
 // with `pushRegistered: false` gets neither the packet pushes of the dormant-interface rule
 // (`recordPush`, `pushesWaiting`) nor "propagated" pushes.
@@ -472,6 +481,12 @@ private final class LANWiring: Sendable {
                 sessions.value.last?.finish()
             })
     }
+
+    /// The process was killed: its sockets are gone, so nothing more is sent or heard.
+    func processKilled() {
+        live.setValue(false)
+        sessions.value.last?.finish()
+    }
 }
 
 /// The mock TCP listener of a phone that listens (see "The TCP listener" at the top of this file):
@@ -530,6 +545,15 @@ private final class ListenerWiring: Sendable {
                 stops.withValue { $0 += 1 }
                 sessions.value.last?.finish()
             })
+    }
+
+    /// The process that listened was killed: the OS closes the listening socket and every accepted
+    /// connection, as a `stop` would, with no call from the app.
+    func processKilled() {
+        guard live.value else { return }
+        live.setValue(false)
+        stops.withValue { $0 += 1 }
+        sessions.value.last?.finish()
     }
 }
 
@@ -1186,7 +1210,29 @@ final class AppWorld {
         var generation: Int
         var orphanedAt: TestClock<Duration>.Instant?
     }
-    private var connsIssued: UInt64 = 0
+    /// The last connection id each listening phone's process issued, by its name. Numbered from 1 in
+    /// every process, as the live listener does (ReTiCA TCPListener.swift:140, :219-220: `nextID`
+    /// is the listener's own counter), so a relaunched app's first accepted connection is
+    /// `tcpserver:1` again, whoever dialed it (`processStarted`).
+    private var connsIssued: [String: UInt64] = [:]
+
+    /// A new process of `phone` starts: its listener numbers its connections from 1 again.
+    func processStarted(_ phone: Phone) { connsIssued[phone.name] = nil }
+
+    /// `phone`'s process was killed (`Phone.kill`): the OS closes what it held, with no word from
+    /// the app. Its hub socket and its dial of a listener close (a FIN, carried as any close is);
+    /// its listener and every connection it accepted close; its AutoInterface socket goes, so it
+    /// sends and hears no more datagrams.
+    fileprivate func closeSockets(ofKilled phone: Phone) {
+        let port = phone.port
+        for socket in [port.uplink, port.listenerDial].compactMap({ $0 })
+        where !socket.down.value || socket.pendingSince.value != nil {
+            socket.close()
+        }
+        port.wiring.listener?.processKilled()
+        port.wiring.lan?.processKilled()
+    }
+
     /// By listening phone's name, then connection id.
     private var listenerEnds: [String: [UInt64: ListenerEnd]] = [:]
     /// By the dialer's socket.
@@ -1247,8 +1293,8 @@ final class AppWorld {
                         socket.answerDial(connected: false)
                         continue
                     }
-                    connsIssued += 1
-                    let conn = connsIssued
+                    let conn = (connsIssued[name] ?? 0) + 1
+                    connsIssued[name] = conn
                     listenerEnds[name, default: [:]][conn] = ListenerEnd(dialer: port, socket: socket,
                                                                          listenGeneration: listener.listens.value)
                     dialerEnds[ObjectIdentifier(socket)] = DialerEnd(listener: name, conn: conn,
@@ -1328,7 +1374,9 @@ final class AppWorld {
         if let end = dialerEnds[id], end.generation != socket.generation.value {
             moved = true
             dialerEnds[id] = nil
-            if listenerEnds[name]?[end.conn] != nil {
+            // The listener's end of THIS socket's connection: a later process may have issued the
+            // same id to another dialer.
+            if listenerEnds[name]?[end.conn]?.socket === socket {
                 if listenerCarries(sender, target) {
                     listenerEnds[name]?[end.conn] = nil
                     target.wiring.listener?.deliver(.closed(TCPConnID(end.conn), reason: nil))
@@ -1344,7 +1392,7 @@ final class AppWorld {
             moved = true
             noteControl(frame, by: sender, on: .listener, writtenAt: writtenAt)
             guard !socket.down.value, let end = dialerEnds[id], end.generation == socket.generation.value,
-                  listenerEnds[name]?[end.conn] != nil, listenerCarries(sender, target) else { continue }
+                  listenerEnds[name]?[end.conn]?.socket === socket, listenerCarries(sender, target) else { continue }
             if suppressesAnnounce(frame, by: sender, on: .listener) { continue }
             target.wiring.listener?.deliver(.data(TCPConnID(end.conn), frame))
             noteArrival(frame, at: target, on: .listener)
@@ -1694,6 +1742,13 @@ final class AppWorld {
     /// its app since `mark`.
     func arrivalMedia(of phone: Phone, since mark: Int) -> Set<AppMedium> {
         Set(phone.port.arrivals.dropFirst(mark).filter { $0.destination == phone.address }.map(\.medium))
+    }
+
+    /// DATA and LINKREQUEST packets addressed to `destination` that reached `phone`'s app since
+    /// `mark` (an `arrivalMark` of `phone`), by any medium: for a phone that is not `destination`,
+    /// packets handed to the wrong peer.
+    func packets(for destination: Data, reaching phone: Phone, since mark: Int) -> Int {
+        phone.port.arrivals.dropFirst(mark).filter { $0.destination == destination }.count
     }
 
     /// A mark for `pathRequests` and `fullAnnounces`.
@@ -3066,6 +3121,12 @@ final class Phone {
     /// told. The database, settings, Keychain, push storage and folders survive.
     /// Proves the old process is gone: the old store must be deallocated, or its effects would keep
     /// writing to the database the relaunched store shares.
+    ///
+    /// GRACEFUL: the endpoint's `.stop` runs, so Transport culls the routes it holds on spawned
+    /// interfaces (LAN peers, accepted listener connections), and the app's GRDB `removePaths`
+    /// deletes their rows before this returns (`aKilledAppCullsNothingAndItsPeersSeeTheClose`). A
+    /// row Transport does not hold (a peer not of interest in the working set) is not culled. A
+    /// process that ends without the stop (a force quit, a crash, a power loss) is `kill()`.
     func quit() async {
         weak var released: TestStoreOf<AppFeature>?
         do {
@@ -3087,10 +3148,38 @@ final class Phone {
         #expect(released == nil, "\(name)'s old app process is still alive after quit()")
     }
 
+    /// The app's process is KILLED: it ends with nothing of its own way out (a force quit, a crash, a
+    /// power loss, iOS ending a suspended app). No action reaches the store: its in-flight effects
+    /// are cancelled without running anything, so there is no endpoint `.stop`, Transport culls
+    /// nothing, the app's GRDB `removePaths` never runs, and destination rows still buffered are
+    /// lost. The OS closes its sockets (`AppWorld.closeSockets(ofKilled:)`): its peers see the
+    /// close as they would a quit's. The database, settings, Keychain, push storage and folders
+    /// survive, as with `quit()`, and the old store must be deallocated.
+    func kill() async {
+        weak var released: TestStoreOf<AppFeature>?
+        do {
+            guard let old = current else {
+                Issue.record("\(name)'s app is not running")
+                return
+            }
+            await old.skipInFlightEffects(strict: false)
+            released = old
+        }
+        for task in backgroundExpiries.withValue({ tasks in defer { tasks = [] }; return tasks }) { task.cancel() }
+        world.closeSockets(ofKilled: self)
+        current = nil
+        await world.settle()
+        port.online = false
+        await Task.megaYield()
+        uncheckedUseMainSerialExecutor = true
+        #expect(released == nil, "\(name)'s killed app process is still alive")
+    }
+
     /// A new process over everything the phone keeps, not yet launched: a fresh `AppFeature` store
     /// with fresh process memory (`\.defaultInMemoryStorage`). `relaunch()` is this plus `launch()`.
     func startNewProcess() {
         precondition(current == nil, "quit \(name)'s app first")
+        world.processStarted(self)
         current = makeStore()
         uncheckedUseMainSerialExecutor = true
     }
