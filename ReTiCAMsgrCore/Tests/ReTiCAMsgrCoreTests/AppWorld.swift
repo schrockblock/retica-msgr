@@ -27,6 +27,13 @@ import ReTiCAMsgrPushService
 // connection is carried by the world to the store at the other end. Time is one `TestClock`, and
 // `\.date` / `\.transportDate` follow it.
 //
+// A step ends only on quiet (AppWorldQuiet.swift, Task 11e): every job on the main serial
+// executor, quiet judged by what the world sees (actions, driver calls, sleeps, commits) and never
+// by real time, stamp searches and every phone's database work waited for, and the clock moved from
+// one pending deadline to the next. Where the world walks a Dictionary and the order decides what a
+// store is told first (the hub's connections coming up, a phone's two waiting dials, a listener's
+// connections dying), it walks a sorted order. So a run repeats (AppWorldDeterminismTests).
+//
 // Tests drive the actions the app's views send (open a chat, type, tap Send) and read what the
 // person sees: rows of the `messages` table.
 //
@@ -501,7 +508,8 @@ private final class LANWiring: Sendable {
 struct ProcessClock: Clock {
     typealias Duration = Swift.Duration
     typealias Instant = TestClock<Swift.Duration>.Instant
-    let base: TestClock<Swift.Duration>
+    /// The world's clock, which keeps every pending sleep's deadline (AppWorldQuiet.swift).
+    let base: WorldClock
     let killed: LockIsolated<Bool>
 
     var now: Instant { base.now }
@@ -688,8 +696,11 @@ final class WorldPort {
     }
 
     fileprivate var reachable: Bool { online && plugged }
+    /// Its hub connection, nil for a store not on the hub. A store has at most one (`makePort`
+    /// checks it), so `.first` over the Dictionary cannot pick between two.
     fileprivate var uplink: WorldSocket? { wiring.sockets.values.first { $0.role == .uplink } }
-    /// The phone's dial of another phone's listener, nil when it dials none.
+    /// The phone's dial of another phone's listener, nil when it dials none. At most one per phone
+    /// (`makePort` checks it): a phone names at most one listener (`phone(dialsListenerOf:)`).
     fileprivate var listenerDial: WorldSocket? {
         wiring.sockets.values.first { if case .listenerDial = $0.role { true } else { false } }
     }
@@ -714,6 +725,8 @@ private struct Wiring: Sendable {
     let epoch: TestClock<Duration>.Instant
     /// Draws made so far by every store of the world, for `randomBytes`.
     let draws: LockIsolated<UInt64>
+    /// `clock` as the stores sleep on it (AppWorldQuiet.swift).
+    let worldClock: WorldClock
     /// The phone's AutoInterface driver, nil for a store not on the LAN.
     var lan: LANWiring? = nil
     /// The phone's TCP listener, nil for a store that does not listen in the world.
@@ -739,9 +752,15 @@ private struct Wiring: Sendable {
             let d = epoch.duration(to: clock.now).components
             return AppWorld.base.addingTimeInterval(Double(d.seconds) + Double(d.attoseconds) / 1e18)
         }
-        values.continuousClock = clock
+        values.continuousClock = worldClock
         values.date = now
         values.transportDate = now
+        // Stamp searches run in real time; the world waits for each to end before a step does
+        // (AppWorldQuiet.swift), so a search takes no virtual time.
+        let activity = worldClock.activity
+        values.lxmfStampGenerator = WorldActivity.counting(values.lxmfStampGenerator, activity)
+        values.pathRequestStampGenerator = WorldActivity.counting(values.pathRequestStampGenerator, activity)
+        values.destinationStampGenerator = WorldActivity.counting(values.destinationStampGenerator, activity)
         values.withRandomNumberGenerator = WithRandomNumberGenerator(SystemRandomNumberGenerator())
         // The test default is a fixed ramp, which gives every path request the same tag, and a hub
         // drops a request whose (destination, tag) it has already seen: a second request for a
@@ -805,7 +824,18 @@ final class AppWorld {
     /// each.
     private var floodedToObserver: [Data: Set<Data>] = [:]
 
-    init() { epoch = clock.now }
+    /// What the world sees its stores do, and when that has stopped (AppWorldQuiet.swift).
+    let activity = WorldActivity()
+    /// `clock` as the stores sleep on it (see `WorldClock`).
+    let worldClock: WorldClock
+
+    init() {
+        epoch = clock.now
+        worldClock = WorldClock(base: clock, activity: activity)
+        // Before any store exists: each `TestStore` keeps the executor setting it found and puts it
+        // back when released (AppWorldQuiet.swift).
+        MainSerial.keep()
+    }
 
     /// Virtual time since the world began.
     var elapsed: Duration { epoch.duration(to: clock.now) }
@@ -839,8 +869,14 @@ final class AppWorld {
 
     private func makePort(_ name: String, sockets: [WorldSocket], isHub: Bool = false,
                           lan: LANWiring? = nil, listener: ListenerWiring? = nil) -> WorldPort {
+        // A store has at most one hub connection and one dial of a listener: `WorldPort.uplink` and
+        // `listenerDial` (`.first`) rely on it (Task 11e, F-3).
+        precondition(sockets.filter { $0.role == .uplink }.count <= 1, "\(name): more than one hub uplink")
+        precondition(sockets.filter { if case .listenerDial = $0.role { true } else { false } }.count <= 1,
+                     "\(name): more than one listener dial")
         let wiring = Wiring(sockets: Dictionary(uniqueKeysWithValues: sockets.map { ($0.key, $0) }),
-                            clock: clock, epoch: epoch, draws: draws, lan: lan, listener: listener)
+                            clock: clock, epoch: epoch, draws: draws, worldClock: worldClock, lan: lan,
+                            listener: listener)
         let port = WorldPort(name: name, isHub: isHub, wiring: wiring)
         ports.append(port)
         return port
@@ -925,8 +961,9 @@ final class AppWorld {
             TCPEndpoint.State(host: $0, port: WorldSocket.port, reconnectOnDrop: false,
                               interfaceID: InterfaceID("tcp:\($0)"))
         })
+        let activity = activity
         let store = TestStore(initialState: TransportEndpoint.State(tcpClients: slots)) {
-            TransportEndpoint()
+            Noting(base: TransportEndpoint(), activity: activity)
         } withDependencies: {
             wiring.apply(&$0)
             $0.uuid = .incrementing
@@ -951,9 +988,9 @@ final class AppWorld {
         }
         let (store, port) = makeHubProcess()
         hub.replaceProcess(store: store, port: port)
-        await Task.megaYield()
+        await quiet()
         // Each TestStore restores the executor flag it found when it is released (B.8).
-        uncheckedUseMainSerialExecutor = true
+        MainSerial.keep()
         #expect(released == nil, "the hub's old process is still alive after its restart")
         await hub.start()
     }
@@ -981,9 +1018,10 @@ final class AppWorld {
             TCPEndpoint.State(host: AppWorld.hubHost, port: WorldSocket.port, reconnectOnDrop: true,
                               interfaceID: InterfaceID("tcp:\(AppWorld.hubHost)")),
         ])
+        let activity = activity
         let store = TestStore(initialState: LXMFServiceNode.State(identity: identity, endpoint: endpoint,
                                                                    targetStampCost: 1)) {
-            LXMFServiceNode()
+            Noting(base: LXMFServiceNode(), activity: activity)
         } withDependencies: {
             wiring.apply(&$0)
             $0.uuid = .incrementing
@@ -1008,8 +1046,9 @@ final class AppWorld {
             TCPEndpoint.State(host: AppWorld.hubHost, port: WorldSocket.port, reconnectOnDrop: true,
                               interfaceID: InterfaceID("tcp:\(AppWorld.hubHost)")),
         ])
+        let activity = activity
         let store = TestStore(initialState: LXMFNode.State(identity: identity, endpoint: endpoint)) {
-            LXMFNode()
+            Noting(base: LXMFNode(), activity: activity)
         } withDependencies: {
             wiring.apply(&$0)
             $0.uuid = .incrementing
@@ -1037,13 +1076,23 @@ final class AppWorld {
             port.uplink?.refusedUntil.setValue(clock.now.advanced(by: .seconds(365 * 24 * 3600)))
             return
         }
-        for socket in port.wiring.sockets.values {
+        // By key: the hub's downlinks come up in a fixed order, not the Dictionary's hash-seeded one
+        // (Task 11e, F-3; the same as MessagingWorld's `socketsInOrder`).
+        for socket in port.wiring.sockets.values.sorted(by: { $0.key < $1.key }) {
             // A listener dial is answered by the world when the app makes it (`carryDials`).
             if case .listenerDial = socket.role { continue }
             socket.connectedAt.setValue(clock.now)
             socket.input.yield(.connected)
+            connectOrder[port.name, default: []].append(socket.key)
         }
     }
+
+    /// The order in which the world told each store's connections they were up (`connect`), the
+    /// order it answered each store's waiting dials (`carryDials`), and the order in which each
+    /// listener's accepted connections died (`carryDeaths`): what AppWorldDeterminismTests checks.
+    private(set) var connectOrder: [String: [String]] = [:]
+    private(set) var dialAnswerOrder: [String: [String]] = [:]
+    private(set) var listenerDeathOrder: [String: [UInt64]] = [:]
 
     /// The next `count` frames `phone` writes to the hub are lost on the way (a burst of radio
     /// noise): the app believes it sent them, the hub never reads them. Frames written while the
@@ -1156,7 +1205,7 @@ final class AppWorld {
                             noteArrival(frame, at: phone, on: .hub)
                         }
                     }
-                    await Task.megaYield()
+                    await quiet()
                 }
             }
             if await carryLAN(from: sender) { moved = true }
@@ -1210,7 +1259,7 @@ final class AppWorld {
                 receiver.lanHeardFrom[sender.name, default: 0] += 1
                 theirs.deliver(event)
             }
-            await Task.megaYield()
+            await quiet()
         }
         return moved
     }
@@ -1274,8 +1323,13 @@ final class AppWorld {
     private func carryDials() -> Bool {
         var moved = false
         for port in ports where !port.isHub {
-            for socket in port.wiring.sockets.values {
+            // By key: a phone's hub dial and its listener dial are answered in a fixed order (Task
+            // 11e, F-3), so the app hears the two answers in the same order on every run.
+            for socket in port.wiring.sockets.values.sorted(by: { $0.key < $1.key }) {
                 guard let since = socket.pendingSince.value else { continue }
+                defer {
+                    if socket.pendingSince.value == nil { dialAnswerOrder[port.name, default: []].append(socket.key) }
+                }
                 let waited = clock.now >= since.advanced(by: .seconds(AppWorldTCP.connectTimeout))
                 switch socket.role {
                 case .uplink:
@@ -1367,10 +1421,12 @@ final class AppWorld {
                 }
             }
         }
-        for (name, ends) in listenerEnds {
+        // By listener name, then connection id: the order the listeners are told of their deaths
+        // (Task 11e, F-3).
+        for (name, ends) in listenerEnds.sorted(by: { $0.key < $1.key }) {
             guard let listenerPort = phonePort(name), listenerPort.online, let listener = listenerPort.wiring.listener
             else { continue }
-            for (conn, end) in ends {
+            for (conn, end) in ends.sorted(by: { $0.key < $1.key }) {
                 let cuts = [listenerPort.cutSince[.listener], end.dialer.cutSince[.listener], end.orphanedAt]
                 guard let cut = cuts.compactMap({ $0 }).min() else { continue }
                 let wrote = listener.sends.value.contains { $0.conn.rawValue == conn && $0.writtenAt >= cut }
@@ -1378,6 +1434,7 @@ final class AppWorld {
                 moved = true
                 listenerEnds[name]?[conn] = nil
                 listener.deliver(.closed(TCPConnID(conn), reason: "keepalive gave up"))
+                listenerDeathOrder[name, default: []].append(conn)
             }
         }
         return moved
@@ -1421,7 +1478,7 @@ final class AppWorld {
             if suppressesAnnounce(frame, by: sender, on: .listener) { continue }
             target.wiring.listener?.deliver(.data(TCPConnID(end.conn), frame))
             noteArrival(frame, at: target, on: .listener)
-            await Task.megaYield()
+            await quiet()
         }
         return moved
     }
@@ -1443,7 +1500,7 @@ final class AppWorld {
             if suppressesAnnounce(frame, by: sender, on: .listener) { continue }
             end.socket.input.yield(.data(frame))
             noteArrival(frame, at: end.dialer, on: .listener)
-            await Task.megaYield()
+            await quiet()
         }
         func endDialerSide(_ conn: UInt64, reason: String) {
             guard let end = listenerEnds[sender.name]?.removeValue(forKey: conn) else { return }
@@ -2123,11 +2180,14 @@ final class AppWorld {
         for hub in hubs { await hub.store.skipReceivedActions(strict: false) }
     }
 
-    /// Run the network until nothing has moved for a while. Virtual time does not pass.
+    /// Run the network until it is quiet (`quiet()`, AppWorldQuiet.swift): nothing the stores are
+    /// doing is still going, nothing written is left to carry, and the hub and the node hosts have
+    /// nothing left to do. Virtual time does not pass. Before Task 11e a step ended after four idle
+    /// passes 300 µs apart in real time, and what was still in flight then ran after the clock had
+    /// moved on (review F-1, the same defect as in ReTiCA's `MessagingWorld`).
     func settle() async {
-        var idle = 0
-        while idle < 4 {
-            await Task.megaYield()
+        while true {
+            await quiet()
             let carried = await carry()
             await drain()
             noteInterfaceUps()
@@ -2135,14 +2195,44 @@ final class AppWorld {
             let pushed = await pushStoredArrivals()
             var reEnabled = false
             for host in nodeHosts where await host.reEnableNodeModeIfReconnected() { reEnabled = true }
-            if carried || pushed || reEnabled {
-                idle = 0
-            } else {
-                idle += 1
-                try? await Task.sleep(for: .microseconds(300))
-            }
+            if !(carried || pushed || reEnabled) { break }
         }
         notePeriodicSyncTimers()
+    }
+
+    /// Returns when nothing in the world is still going (see AppWorldQuiet.swift): no store has done
+    /// anything the world sees for `WorldActivity.idleTurns` turns, no stamp search runs, and every
+    /// phone's database has finished what it was asked (a barrier write on each, then quiet again,
+    /// until a round in which nothing changed).
+    func quiet() async {
+        while true {
+            await activity.quiet(seen: { self.driverFingerprint() })
+            let mark = driverFingerprint()
+            let before = activity.count
+            for phone in phones { _ = try? await phone.database.barrierWriteWithoutTransaction { _ in } }
+            await activity.quiet(seen: { self.driverFingerprint() })
+            if driverFingerprint() == mark, activity.count == before { return }
+        }
+    }
+
+    /// A number that changes whenever a driver of the world is called or a phone's database takes a
+    /// commit: what each store wrote, dialed, closed, sent on the LAN or its listener.
+    private func driverFingerprint() -> UInt64 {
+        var total: UInt64 = 0
+        for port in ports {
+            for socket in port.wiring.sockets.values {
+                total &+= UInt64(socket.out.value.count) &+ UInt64(socket.generation.value) &+ UInt64(socket.dials.value.count)
+            }
+            if let lan = port.wiring.lan {
+                total &+= UInt64(lan.out.value.count) &+ UInt64(lan.sessions.value.count)
+            }
+            if let listener = port.wiring.listener {
+                total &+= UInt64(listener.sends.value.count) &+ UInt64(listener.closes.value.count)
+                    &+ UInt64(listener.stops.value) &+ UInt64(listener.listens.value)
+            }
+        }
+        for phone in phones { total &+= UInt64(phone.commitCount) }
+        return total
     }
 
     /// When each phone's periodic sync timer was last started, as this world saw it (generation,
@@ -2179,17 +2269,13 @@ final class AppWorld {
         }
     }
 
-    /// Run the network, without virtual time passing, until `done` holds. False when it never did
-    /// within `timeout` of real time.
+    /// Run the network, without virtual time passing, until it is quiet; whether `done` then holds.
+    /// A quiet network does nothing more until time passes, so one settle decides it. `timeout` is
+    /// no longer used (it bounded a real-time wait before Task 11e).
     @discardableResult
     func run(until done: () async throws -> Bool, timeout: Duration = .seconds(20)) async rethrows -> Bool {
-        let deadline = ContinuousClock.now + timeout
-        while true {
-            await settle()
-            if try await done() { return true }
-            if ContinuousClock.now >= deadline { return false }
-            try? await Task.sleep(for: .milliseconds(2))
-        }
+        await settle()
+        return try await done()
     }
 
     // MARK: Stepping virtual time
@@ -2303,7 +2389,7 @@ final class AppWorld {
         while left > 0 {
             let now = probeAware(min(safeStep(step), left))
             checkStep(now)
-            await clock.advance(by: .seconds(now))
+            await moveClock(by: .seconds(now))
             await settle()
             left -= now
         }
@@ -2332,21 +2418,28 @@ final class AppWorld {
     }
 
     /// Let up to `seconds` of virtual time pass, `step` seconds at a time (capped inside the probe
-    /// window, see "Stepping virtual time"), stopping as soon as `done` holds. At each step the
-    /// stores get a moment of real time for work they do off the main actor and for database
-    /// writes. A step larger than 1 s suits a long wait whose bound is coarse anyway.
+    /// window, see "Stepping virtual time"), stopping as soon as `done` holds. After each step the
+    /// network runs to quiet (`settle`), stamp searches and database work included. A step larger
+    /// than 1 s suits a long wait whose bound is coarse anyway.
     @discardableResult
     func advance(upTo seconds: Int, step: Int = 1, until done: () async throws -> Bool) async rethrows -> Bool {
-        if try await run(until: done, timeout: .milliseconds(50)) { return true }
+        if try await run(until: done) { return true }
         var passed = 0
         while passed < seconds {
             let now = probeAware(min(safeStep(step), seconds - passed))
             checkStep(now)
-            await clock.advance(by: .seconds(now))
+            await moveClock(by: .seconds(now))
             passed += now
-            if try await run(until: done, timeout: .milliseconds(50)) { return true }
+            if try await run(until: done) { return true }
         }
         return false
+    }
+
+    /// Move the clock on by `duration`, one pending deadline at a time, with the world run to quiet
+    /// at each (`WorldClock.advance`): what one deadline's sleepers start ends before the clock
+    /// reaches the next. Carrying still waits for the step's end.
+    private func moveClock(by duration: Duration) async {
+        await worldClock.advance(to: clock.now.advanced(by: duration), quiet: { await self.quiet() })
     }
 
     /// Stop every store's endpoint (phones, propagation node, hub) and remove what the phones left on
@@ -2890,6 +2983,9 @@ final class Phone {
     /// How many commits the database had when the last process ended; nil while one runs.
     private var commitsAtProcessEnd: Int?
 
+    /// Commits to this phone's database so far (`AppWorld.quiet` watches it change).
+    var commitCount: Int { commitCounter.commits.value.count }
+
     /// Commits to this phone's database since its last process ended, with the tables each touched;
     /// nil while a process runs. A dead process writes nothing, so this stays empty.
     var commitsSinceProcessEnded: [[String]]? {
@@ -3031,14 +3127,14 @@ final class Phone {
         let killed = LockIsolated(false)
         processKilled = killed
         let destinations = DestinationStore.database(
-            database, clock: ProcessClock(base: world.clock, killed: killed))
+            database, clock: ProcessClock(base: world.worldClock, killed: killed))
         let store = TestStore(initialState: Phone.initialState(identity: identity, pushStorage: pushStorage,
                                                                periodicSync: periodicSync,
                                                                unreachableNode: unreachableNode,
                                                                onLAN: onLAN, platform: platform,
                                                                deliveryLimitKB: deliveryLimitKB,
                                                                onHub: onHub, listenerEntry: listenerEntry)) {
-            AppFeature()
+            Noting(base: AppFeature(), activity: wiring.worldClock.activity)
         } withDependencies: {
             wiring.apply(&$0)
             $0.defaultAppStorage = appStorage
@@ -3120,7 +3216,7 @@ final class Phone {
         let granted = backgroundTimeGranted
         let begun = backgroundTasksBegun
         let ended = backgroundTasksEnded
-        let clock = world.clock
+        let clock = world.worldClock
         let expiries = backgroundExpiries
         return BackgroundTaskClient(
             begin: { onExpire in
@@ -3250,8 +3346,8 @@ final class Phone {
         }
         await world.settle()
         port.online = false
-        await Task.megaYield()
-        uncheckedUseMainSerialExecutor = true
+        await world.quiet()
+        MainSerial.keep()
         #expect(released == nil, "\(name)'s killed app process is still alive")
     }
 
