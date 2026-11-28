@@ -3197,7 +3197,7 @@ final class Phone {
     ///    backgrounded first (`.backgrounded`: its flush, the closed TCP clients, AutoInterface
     ///    stopped) and then iOS ends it (`kill()`).
     /// Before fix round 7 this sent `.endpoint(.stop)`, a quit kinder than the product's, which
-    /// culled the spawned routes and hid IS-30 from the ordinary quit.
+    /// culled the spawned routes and hid IS-30 (fixed in ReTiCA 842a968) from the ordinary quit.
     func quit() async {
         guard current != nil else {
             Issue.record("\(name)'s app is not running")
@@ -3235,19 +3235,29 @@ final class Phone {
             }
             // First: from this instant the dead process's destination store writes nothing more.
             processKilled.setValue(true)
+            // The process has ended here, so the guard counts from here: a commit during the
+            // teardown and settle below is a dead process's write (review of fix round 7, minor 1).
+            commitsAtProcessEnd = commitCounter.commits.value.count
             await old.skipInFlightEffects(strict: false)
             released = old
         }
         for task in backgroundExpiries.withValue({ tasks in defer { tasks = [] }; return tasks }) { task.cancel() }
         world.closeSockets(ofKilled: self)
         current = nil
+        if let duringKillSettle {
+            self.duringKillSettle = nil
+            await duringKillSettle()
+        }
         await world.settle()
         port.online = false
         await Task.megaYield()
         uncheckedUseMainSerialExecutor = true
         #expect(released == nil, "\(name)'s killed app process is still alive")
-        commitsAtProcessEnd = commitCounter.commits.value.count
     }
+
+    /// Harness-test seam: run once inside the next `kill()`, after the process ended and before
+    /// its settle, standing for a dead process's leaked work (`aWriteAfterTheProcessEndedIsSeen`).
+    var duringKillSettle: (@MainActor () async -> Void)?
 
     /// A new process over everything the phone keeps, not yet launched: a fresh `AppFeature` store
     /// with fresh process memory (`\.defaultInMemoryStorage`). `relaunch()` is this plus `launch()`.

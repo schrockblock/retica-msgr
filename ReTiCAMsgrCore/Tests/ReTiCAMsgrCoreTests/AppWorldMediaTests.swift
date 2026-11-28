@@ -474,9 +474,11 @@ struct AppWorldMediaTests {
     }
 
     /// The guard behind every relaunch (`Phone.startNewProcess` checks `commitsSinceProcessEnded`):
-    /// a write that reaches a phone's database after its process ended is seen. After a kill with a
-    /// save still buffered nothing is counted; a write made then on purpose, standing for a dead
-    /// process's leaked work, is (review of fix round 6, finding 3).
+    /// a write that reaches a phone's database after its process ended is seen, from the instant it
+    /// ended, the kill's own teardown and settle included. After a kill with a save still buffered
+    /// nothing is counted. A write made on purpose inside the kill's settle, standing for a dead
+    /// process's leaked work, is counted (review of fix round 6, finding 3; the mark's place, review
+    /// of fix round 7, minor 1), and so is one made after the kill.
     @Test func aWriteAfterTheProcessEndedIsSeen() async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob) = await Self.pair(on: .lan)
@@ -487,14 +489,20 @@ struct AppWorldMediaTests {
                 await bob.store.send(.node(.client(.announceDeliveryFullOnInterface(id))))
             }
             await world.settle()
+            let database = alice.database
+            alice.duringKillSettle = {
+                try? await database.write { db in
+                    try db.execute(sql: "UPDATE \(LearnedDestinationRow.tableName) SET learnedAt = learnedAt")
+                }
+            }
             await alice.kill()
             await world.advance(seconds: 5, step: 1)
-            #expect(alice.commitsSinceProcessEnded == [],
-                    "the dead process wrote: \(String(describing: alice.commitsSinceProcessEnded))")
+            #expect(alice.commitsSinceProcessEnded?.count == 1,
+                    "a write inside the kill's settle was not seen: \(String(describing: alice.commitsSinceProcessEnded))")
             try await alice.database.write { db in
                 try db.execute(sql: "UPDATE \(LearnedDestinationRow.tableName) SET learnedAt = learnedAt")
             }
-            #expect(alice.commitsSinceProcessEnded?.count == 1,
+            #expect(alice.commitsSinceProcessEnded?.count == 2,
                     "a write after the process ended was not seen: \(String(describing: alice.commitsSinceProcessEnded))")
             await world.shutDown()
         }

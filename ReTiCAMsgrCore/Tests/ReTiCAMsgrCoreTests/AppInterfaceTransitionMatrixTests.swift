@@ -86,27 +86,30 @@ import ReTiCATransport
 //    in listener → lan online tiny and 431 the older LAN row, which is live, so those cells pass;
 //    in listener → lan online 2000 B the listener row 4 s older; and with Bob off and the listener
 //    first, no row (his quit culled it before the send). Reference drops a loaded entry whose
-//    interface is absent (RNS 1.6.0 Transport.py:534-581). ReTiCA restores it
-//    (Transport.swift:2804-2840), the orphan goes on it, and every online tiny cell that loads a
-//    dead route is late: KNOWN ISSUE IS-30, wrapped per clause (`bound`, and `boundary` for the
-//    relaunched route).
+//    interface is absent (RNS 1.6.0 Transport.py:534-581). ReTiCA restored it, the orphan went on
+//    it, and every online tiny cell that loaded a dead route was late: IS-30, wrapped per clause
+//    (`bound`, and `boundary` for the relaunched route) until it was FIXED in ReTiCA 842a968
+//    (`Transport.restoredRouteUsable`: such a route is dropped at load). Every cell passes unwrapped.
 //    `orphanKilledReusedConn` (listener → hub, listener → lan; online): Carol's app dials Alice's
 //    listener after Bob, so Bob is `tcpserver:1` and Carol `tcpserver:2`; after the kill Carol
 //    redials first and is `tcpserver:1` in the new process (ids are numbered per process), so the
-//    restored route to Bob names Carol's connection. The tiny orphan is handed to Carol
-//    (`misdelivered`, IS-30) and reaches Bob only by the rediscovery. A link-size orphan is handed
-//    to her too when her redial lands before Alice's other interface is up, a phase this row does
-//    not control; `orphanKilledCarolFirst` fixes it (fix round 7): Alice's second medium carries
-//    nothing until Carol's connection is up, and the bound counts from when it does
+//    restored route to Bob named Carol's connection. Before the IS-30 fix the tiny orphan was
+//    handed to Carol (`misdelivered`) and reached Bob only by the rediscovery. A link-size orphan
+//    was handed to her too when her redial landed before Alice's other interface was up, a phase
+//    this row does not control; `orphanKilledCarolFirst` fixes it (fix round 7): Alice's second
+//    medium carries nothing until Carol's connection is up, and the bound counts from when it does
 //    (`lostFirstRequest`: the resend's first path request cannot be answered then). There every
-//    size goes to Carol (IS-30), and toward the hub the 431 B and 2000 B orphans end Not sent.
+//    size went to Carol, and toward the hub the 431 B and 2000 B orphans ended Not sent (the hub's
+//    older emission lost the recency rule against the restored route). With the fix (ReTiCA
+//    842a968) the route is dropped at load, nothing reaches Carol, and every size is Delivered.
 //    `orphanQuitBeforeFlush` / `AfterFlush` (fix round 7): the kill rows' scenario with Alice's
 //    ordinary quit. `Phone.quit()` is the app target's quit: on the Mac `.terminating` (the
 //    store's flush, drafts, ratchet ring; at most 2 s), then the process ends, with no endpoint
 //    stop (AppDelegate.swift:142-148, AppRuntime.swift:300-309, AppFeature.swift:1843-1851; the
 //    only `.endpoint(.stop)` is the person's Disconnect, AppFeature.swift:1944). Before fix round 7
 //    `quit()` sent that stop, which culled the spawned routes: a quit kinder than the product's.
-//    So IS-30 follows ANY Mac quit, as the same cells show (wrapped). The graceful relaunch and
+//    So IS-30 followed ANY Mac quit, as the same cells showed (wrapped until the fix in ReTiCA
+//    842a968; they pass unwrapped now). The graceful relaunch and
 //    orphan rows above take the first medium before the quit, which culls it in the process, and
 //    pass as before.
 //  - recovery at the send (review I2): `silentLongAgoUnannounced` and `movedUnannounced` are those
@@ -891,92 +894,10 @@ enum AppTransitionClause: String, Sendable {
 
 enum AppTransitionKnownIssues {
     /// (clause|cell description) → known issue id and whether it is intermittent. Filled from the
-    /// matrix runs; progress.md has the ledger.
-    static let table: [String: (id: String, intermittent: Bool)] = [
-        "boundary|lan→hub orphanKilledAfterFlush off tiny": ("IS-30", false),
-        "boundary|lan→hub orphanKilledAfterFlush online tiny": ("IS-30", false),
-        "boundary|lan→hub orphanKilledBeforeFlush off tiny": ("IS-30", false),
-        "boundary|lan→hub orphanKilledBeforeFlush online tiny": ("IS-30", false),
-        "boundary|lan→hub orphanQuitAfterFlush off tiny": ("IS-30", false),
-        "boundary|lan→hub orphanQuitAfterFlush online tiny": ("IS-30", false),
-        "boundary|lan→hub orphanQuitBeforeFlush off tiny": ("IS-30", false),
-        "boundary|lan→hub orphanQuitBeforeFlush online tiny": ("IS-30", false),
-        "boundary|lan→listener orphanKilledAfterFlush off tiny": ("IS-30", false),
-        "boundary|lan→listener orphanKilledAfterFlush online 2000": ("IS-30", false),
-        "boundary|lan→listener orphanKilledAfterFlush online 431": ("IS-30", false),
-        "boundary|lan→listener orphanKilledAfterFlush online tiny": ("IS-30", false),
-        "boundary|lan→listener orphanKilledBeforeFlush off tiny": ("IS-30", false),
-        "boundary|lan→listener orphanKilledBeforeFlush online 2000": ("IS-30", false),
-        "boundary|lan→listener orphanKilledBeforeFlush online 431": ("IS-30", false),
-        "boundary|lan→listener orphanKilledBeforeFlush online tiny": ("IS-30", false),
-        "boundary|lan→listener orphanQuitAfterFlush off tiny": ("IS-30", false),
-        "boundary|lan→listener orphanQuitAfterFlush online 2000": ("IS-30", false),
-        "boundary|lan→listener orphanQuitAfterFlush online 431": ("IS-30", false),
-        "boundary|lan→listener orphanQuitAfterFlush online tiny": ("IS-30", false),
-        "boundary|lan→listener orphanQuitBeforeFlush off tiny": ("IS-30", false),
-        "boundary|lan→listener orphanQuitBeforeFlush online 2000": ("IS-30", false),
-        "boundary|lan→listener orphanQuitBeforeFlush online 431": ("IS-30", false),
-        "boundary|lan→listener orphanQuitBeforeFlush online tiny": ("IS-30", false),
-        "boundary|listener→hub orphanKilledAfterFlush online tiny": ("IS-30", false),
-        "boundary|listener→hub orphanKilledBeforeFlush online tiny": ("IS-30", false),
-        "boundary|listener→hub orphanKilledCarolFirst online 2000": ("IS-30", false),
-        "boundary|listener→hub orphanKilledCarolFirst online 431": ("IS-30", false),
-        "boundary|listener→hub orphanKilledCarolFirst online tiny": ("IS-30", false),
-        "boundary|listener→hub orphanKilledReusedConn online tiny": ("IS-30", false),
-        "boundary|listener→hub orphanQuitAfterFlush online tiny": ("IS-30", false),
-        "boundary|listener→hub orphanQuitBeforeFlush online tiny": ("IS-30", false),
-        "boundary|listener→lan orphanKilledAfterFlush online 2000": ("IS-30", false),
-        "boundary|listener→lan orphanKilledAfterFlush online 431": ("IS-30", false),
-        "boundary|listener→lan orphanKilledAfterFlush online tiny": ("IS-30", false),
-        "boundary|listener→lan orphanKilledBeforeFlush online 2000": ("IS-30", false),
-        "boundary|listener→lan orphanKilledCarolFirst online 2000": ("IS-30", false),
-        "boundary|listener→lan orphanKilledCarolFirst online 431": ("IS-30", false),
-        "boundary|listener→lan orphanKilledCarolFirst online tiny": ("IS-30", false),
-        "boundary|listener→lan orphanKilledReusedConn online 2000": ("IS-30", false),
-        "boundary|listener→lan orphanKilledReusedConn online 431": ("IS-30", false),
-        "boundary|listener→lan orphanKilledReusedConn online tiny": ("IS-30", false),
-        "boundary|listener→lan orphanQuitAfterFlush online 2000": ("IS-30", false),
-        "boundary|listener→lan orphanQuitAfterFlush online 431": ("IS-30", false),
-        "boundary|listener→lan orphanQuitAfterFlush online tiny": ("IS-30", false),
-        "boundary|listener→lan orphanQuitBeforeFlush online 2000": ("IS-30", false),
-        "boundary|listener→lan orphanQuitBeforeFlush online 431": ("IS-30", false),
-        "boundary|listener→lan orphanQuitBeforeFlush online tiny": ("IS-30", false),
-        "bound|lan→hub orphanKilledAfterFlush online tiny": ("IS-30", false),
-        "bound|lan→hub orphanKilledBeforeFlush online tiny": ("IS-30", false),
-        "bound|lan→hub orphanQuitAfterFlush online tiny": ("IS-30", false),
-        "bound|lan→hub orphanQuitBeforeFlush online tiny": ("IS-30", false),
-        "bound|lan→listener orphanKilledAfterFlush online tiny": ("IS-30", false),
-        "bound|lan→listener orphanKilledBeforeFlush online tiny": ("IS-30", false),
-        "bound|lan→listener orphanQuitAfterFlush online tiny": ("IS-30", false),
-        "bound|lan→listener orphanQuitBeforeFlush online tiny": ("IS-30", false),
-        "bound|listener→hub orphanKilledAfterFlush online tiny": ("IS-30", false),
-        "bound|listener→hub orphanKilledBeforeFlush online tiny": ("IS-30", false),
-        "bound|listener→hub orphanKilledCarolFirst online 2000": ("IS-30", false),
-        "bound|listener→hub orphanKilledCarolFirst online 431": ("IS-30", false),
-        "bound|listener→hub orphanKilledReusedConn online tiny": ("IS-30", false),
-        "bound|listener→hub orphanQuitAfterFlush online tiny": ("IS-30", false),
-        "bound|listener→hub orphanQuitBeforeFlush online tiny": ("IS-30", false),
-        "bound|listener→lan orphanKilledAfterFlush online tiny": ("IS-30", false),
-        "bound|listener→lan orphanKilledCarolFirst online 2000": ("IS-30", false),
-        "bound|listener→lan orphanKilledCarolFirst online 431": ("IS-30", false),
-        "bound|listener→lan orphanKilledReusedConn online tiny": ("IS-30", false),
-        "bound|listener→lan orphanQuitAfterFlush online tiny": ("IS-30", false),
-        "bound|listener→lan orphanQuitBeforeFlush online tiny": ("IS-30", false),
-        "inbox|listener→hub orphanKilledCarolFirst online 2000": ("IS-30", false),
-        "inbox|listener→hub orphanKilledCarolFirst online 431": ("IS-30", false),
-        "medium|listener→hub orphanKilledCarolFirst online 2000": ("IS-30", false),
-        "medium|listener→hub orphanKilledCarolFirst online 431": ("IS-30", false),
-        "misdelivered|listener→hub orphanKilledCarolFirst online 2000": ("IS-30", false),
-        "misdelivered|listener→hub orphanKilledCarolFirst online 431": ("IS-30", false),
-        "misdelivered|listener→hub orphanKilledCarolFirst online tiny": ("IS-30", false),
-        "misdelivered|listener→hub orphanKilledReusedConn online tiny": ("IS-30", false),
-        "misdelivered|listener→lan orphanKilledCarolFirst online 2000": ("IS-30", false),
-        "misdelivered|listener→lan orphanKilledCarolFirst online 431": ("IS-30", false),
-        "misdelivered|listener→lan orphanKilledCarolFirst online tiny": ("IS-30", false),
-        "misdelivered|listener→lan orphanKilledReusedConn online tiny": ("IS-30", false),
-        "outcome|listener→hub orphanKilledCarolFirst online 2000": ("IS-30", false),
-        "outcome|listener→hub orphanKilledCarolFirst online 431": ("IS-30", false),
-    ]
+    /// matrix runs; progress.md has the ledger. Empty: its only issue, IS-30 (83 clauses in the
+    /// kill, quit and Carol-first orphan rows), is fixed in ReTiCA 842a968, and every one of those
+    /// cells passes unwrapped (stale-route Task 11d). Its text is kept below as the record.
+    static let table: [String: (id: String, intermittent: Bool)] = [:]
 
     static func issue(_ description: String, _ clause: AppTransitionClause) -> (text: String, intermittent: Bool)? {
         guard let entry = table["\(clause.rawValue)|\(description)"] else { return nil }
@@ -984,7 +905,7 @@ enum AppTransitionKnownIssues {
     }
 
     static let texts: [String: String] = [
-        "IS-30": "IS-30: after ANY Mac quit (`.terminating`, AppFeature.swift:1843-1851: no endpoint stop) as after a kill, a crash or a power loss, nothing culls the routes on spawned interfaces and removePaths never runs (the only `.endpoint(.stop)` is the person's Disconnect, AppFeature.swift:1944), so the relaunched app restores a route on a spawned interface that no longer exists (an AutoInterface peer `auto:`, an accepted listener connection `tcpserver:N`): ReTiCA Transport.swift:2804-2840 (`.destinationsLoaded` -> `restoreLearned`, :2852-2863) drops only expired, future-dated and superseded rows, never one whose interface is absent. The launch resend of an orphan (AppFeature.swift:2017-2021, :4560-4596) then sends on it with no Send gate and no chat-open path request: a tiny opportunistic copy is rediscovered only at its third attempt (Delivered 17-23 s after the relaunch against a 4-9 s bound), and where the `tcpserver:` id was reissued in the new process to another peer (Carol), the copy is handed to that peer; when her connection is the relaunched app's first interface and the second medium is the hub, a link-size orphan is never delivered at all (Not sent: the restored 0-hop route on her live connection is not replaced by the hub's 1-hop path, as observed). Reference RNS 1.6.0 loads the path table only with transport enabled and drops an entry whose receiving interface is absent (Transport.py:534-581; :555, :565, :581), so it would ask at once. Fix (ruling S26, stale-route Task 11d): drop restored routes on spawned interfaces at load; these cells are unwrapped against the fixed snapshot.",
+        "IS-30": "IS-30 (FIXED in ReTiCA 842a968: a restored route on a spawned interface it was not learned on is dropped at load and deleted from the store, `Transport.restoredRouteUsable`; ruling S26): after ANY Mac quit (`.terminating`, AppFeature.swift:1843-1851: no endpoint stop) as after a kill, a crash or a power loss, nothing culls the routes on spawned interfaces and removePaths never runs (the only `.endpoint(.stop)` is the person's Disconnect, AppFeature.swift:1944), so the relaunched app restores a route on a spawned interface that no longer exists (an AutoInterface peer `auto:`, an accepted listener connection `tcpserver:N`): ReTiCA Transport.swift:2804-2840 (`.destinationsLoaded` -> `restoreLearned`, :2852-2863) drops only expired, future-dated and superseded rows, never one whose interface is absent. The launch resend of an orphan (AppFeature.swift:2017-2021, :4560-4596) then sends on it with no Send gate and no chat-open path request: a tiny opportunistic copy is rediscovered only at its third attempt (Delivered 17-23 s after the relaunch against a 4-9 s bound), and where the `tcpserver:` id was reissued in the new process to another peer (Carol), the copy is handed to that peer; when her connection is the relaunched app's first interface and the second medium is the hub, a link-size orphan is never delivered at all (Not sent: the restored route on her live `tcpserver:1` carries Bob's newer listener announce, the hub answers each path request with its cached OLDER emission of Bob's announce, and the recency rule, Transport.swift `shouldReplace`, rejects it; the interface is live, so the stranded-route rule does not apply. The cause is the emission's age, not the hop count. Reference behaves the same on such a route, Transport.py:2545-2575, which is why it must never be restored). Reference RNS 1.6.0 loads the path table only with transport enabled and drops an entry whose receiving interface is absent (Transport.py:534-581; :555, :565, :581), so it would ask at once. Fixed as ruling S26 asked (stale-route Task 11d): restored routes on spawned interfaces are dropped at load; these cells pass unwrapped against the fixed snapshot.",
     ]
 }
 
@@ -1970,11 +1891,12 @@ enum AppTransitionScenario {
             await alice.quit()
         }
         let storedText = stored.map { $0?.rawValue ?? "other" } ?? "none"
-        // 6 s, not 5: Bob's slot redials Alice's listener every 5 s after her close (refused while
-        // she is down), so a relaunch at 5 s would tie with his redial at the same virtual instant,
-        // and the order of the two was decided by scheduling (fix round 7: lan → listener cells
-        // flipped between runs). At 6 s his redial is refused at 5 s and lands at 10 s, 4 s after
-        // the relaunch, inside `upAfterLaunch(.listener)` (5 s), in every run.
+        // 6 s, in one step. What is known: in fix round 7, with the relaunch 5 s after the end, two
+        // lan → listener cells gave different results in two runs (`fr7-rel2`, `fr7-rel3`), and with
+        // 6 s they have given the same result in every run since. The cause given then, a tie with
+        // Bob's slot redialling Alice's listener every 5 s after her close, is NOT shown: the review
+        // of fix round 7 (verdict item c) found no tie at 5 s or at 8 s in 1 s steps, and found that
+        // 6 s hides no failure. So 6 s avoids an observed flip whose cause is not identified.
         await world.advance(seconds: 6, step: 6)
 
         // The relaunch. Nobody opens the chat.
