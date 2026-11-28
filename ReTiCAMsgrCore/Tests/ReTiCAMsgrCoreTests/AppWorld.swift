@@ -69,7 +69,8 @@ import ReTiCAMsgrPushService
 // How a process ends. `quit()` is GRACEFUL: the endpoint's `.stop` runs first, so Transport culls
 // the routes it holds on spawned interfaces and the app's GRDB `removePaths` deletes their rows
 // before the process goes. `kill()` is not: a force quit, a crash, a power loss. No action reaches the store
-// (its effects are cancelled), nothing is culled or flushed, and the OS closes its sockets
+// (its effects are cancelled), nothing is culled or flushed (its destination store's own clock,
+// `ProcessClock`, stops, so the store's pending flush never writes; fix round 6), and the OS closes its sockets
 // (`closeSockets(ofKilled:)`), which its peers see as any close. Before fix round 5 every relaunch
 // in this harness was graceful. A listening phone's accepted connections are numbered from 1 in
 // each process, as the live listener's are (`processStarted`), so a relaunched app's `tcpserver:1`
@@ -486,6 +487,26 @@ private final class LANWiring: Sendable {
     func processKilled() {
         live.setValue(false)
         sessions.value.last?.finish()
+    }
+}
+
+/// One process's view of the world clock, for the destination store it makes (`Phone.makeStore`).
+/// Once that process is killed (`killed` set), every sleep throws as it wakes, and one started after
+/// throws at once, so a timer of the dead process never acts again: the store's pending flush
+/// returns without writing (DestinationStoreDatabase.swift:304, `catch { return }`).
+struct ProcessClock: Clock {
+    typealias Duration = Swift.Duration
+    typealias Instant = TestClock<Swift.Duration>.Instant
+    let base: TestClock<Swift.Duration>
+    let killed: LockIsolated<Bool>
+
+    var now: Instant { base.now }
+    var minimumResolution: Swift.Duration { base.minimumResolution }
+
+    func sleep(until deadline: Instant, tolerance: Swift.Duration?) async throws {
+        if killed.value { throw CancellationError() }
+        try await base.sleep(until: deadline, tolerance: tolerance)
+        if killed.value { throw CancellationError() }
     }
 }
 
@@ -2832,6 +2853,8 @@ final class Phone {
     private let folder: URL
     private unowned let world: AppWorld
     private var current: TestStoreOf<AppFeature>?
+    /// Set when the current process is killed: its destination store's clock stops (`ProcessClock`).
+    private var processKilled = LockIsolated(false)
 
     /// The running app. Replaced on relaunch; there is none between `quit()` and `relaunch()`.
     var store: TestStoreOf<AppFeature> {
@@ -2959,8 +2982,15 @@ final class Phone {
         let onHub = onHub
         let listenerEntry = listenerEntry
         // A new destination store per process, on the world's clock: what one process has buffered
-        // and not flushed is gone when it quits, as in the app.
-        let destinations = DestinationStore.database(database, clock: world.clock)
+        // and not flushed is gone when it quits, as in the app. Its clock is this process's own
+        // view of the world clock (`ProcessClock`): once `kill()` ends the process every sleep
+        // throws, so the store's pending flush (an unstructured Task, DestinationStoreDatabase.swift
+        // :300-307, which no effect cancellation reaches) returns without writing and the buffer
+        // is lost, as with a SIGKILL. Before fix round 6 that flush still wrote after the "kill".
+        let killed = LockIsolated(false)
+        processKilled = killed
+        let destinations = DestinationStore.database(
+            database, clock: ProcessClock(base: world.clock, killed: killed))
         let store = TestStore(initialState: Phone.initialState(identity: identity, pushStorage: pushStorage,
                                                                periodicSync: periodicSync,
                                                                unreachableNode: unreachableNode,
@@ -3152,7 +3182,9 @@ final class Phone {
     /// power loss, iOS ending a suspended app). No action reaches the store: its in-flight effects
     /// are cancelled without running anything, so there is no endpoint `.stop`, Transport culls
     /// nothing, the app's GRDB `removePaths` never runs, and destination rows still buffered are
-    /// lost. The OS closes its sockets (`AppWorld.closeSockets(ofKilled:)`): its peers see the
+    /// lost: the process's destination store sleeps on its `ProcessClock`, stopped here first, so its
+    /// pending flush (an unstructured Task no effect cancellation reaches) never writes
+    /// (`aKilledAppLosesWhatItsDestinationStoreBuffered`). The OS closes its sockets (`AppWorld.closeSockets(ofKilled:)`): its peers see the
     /// close as they would a quit's. The database, settings, Keychain, push storage and folders
     /// survive, as with `quit()`, and the old store must be deallocated.
     func kill() async {
@@ -3162,6 +3194,8 @@ final class Phone {
                 Issue.record("\(name)'s app is not running")
                 return
             }
+            // First: from this instant the dead process's destination store writes nothing more.
+            processKilled.setValue(true)
             await old.skipInFlightEffects(strict: false)
             released = old
         }
@@ -3304,6 +3338,16 @@ final class Phone {
         }
         guard let id = row?.interfaceId else { return nil }
         return .some(medium(of: InterfaceID(id)))
+    }
+
+    /// When the route in the path row this phone's DATABASE holds for `other` was learned; nil with
+    /// no row. Against `routeLearnedAt`: an older stored date is a save still buffered.
+    func storedRouteLearnedAt(to other: Phone) async -> Date? {
+        let hex = other.address.hexString
+        let row = try? await database.read { db in
+            try LearnedDestinationRow.where { $0.destinationHashHex.eq(hex) }.fetchOne(db)
+        }
+        return row?.learnedAt
     }
 
     /// When the app's Transport learned the route to `other` it holds in state; nil with none.

@@ -428,6 +428,43 @@ struct AppWorldMediaTests {
         }
     }
 
+    /// A killed app loses what its destination store still buffered: past the flush Alice's
+    /// database holds her route to Bob; Bob announces again, so the newer route is in her
+    /// Transport and its save in the store's buffer (2 s flush); she is killed at once. 5 s later
+    /// the database still holds the older route, as after a SIGKILL. Under the old `kill()` the dead
+    /// process's flush timer wrote the newer one after the kill (review of fix round 5, finding 1).
+    @Test(arguments: AppMedium.allCases)
+    func aKilledAppLosesWhatItsDestinationStoreBuffered(on medium: AppMedium) async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await Self.pair(on: medium)
+            await alice.openChat(with: bob)
+            await world.advance(seconds: 12)
+            let older = await alice.storedRouteLearnedAt(to: bob)
+            #expect(older != nil, "premise: alice's database holds a route to bob")
+            await world.advance(seconds: 1)
+            for id in bob.interfaces(on: medium) where bob.store.state.connectedInterfaces.contains(id) {
+                await bob.store.send(.node(.client(.announceDeliveryFullOnInterface(id))))
+            }
+            // The hub passes an announce on after a short random wait: 1 s steps, so the save is
+            // at most 1 s old (inside the 2 s flush) when she is killed.
+            await world.advance(upTo: 5) {
+                guard let learned = alice.routeLearnedAt(to: bob), let older else { return false }
+                return learned.timeIntervalSince(older) > 0.5
+            }
+            let newer = alice.routeLearnedAt(to: bob)
+            let buffered = await alice.storedRouteLearnedAt(to: bob)
+            #expect(newer.map { n in older.map { n.timeIntervalSince($0) > 0.5 } ?? false } ?? false,
+                    "premise: alice learned a newer route to bob (\(String(describing: newer)) after \(String(describing: older)))")
+            #expect(buffered == older, "premise: the newer route's save is still buffered: stored \(String(describing: buffered))")
+            await alice.kill()
+            await world.advance(seconds: 5, step: 1)
+            let after = await alice.storedRouteLearnedAt(to: bob)
+            #expect(after == older,
+                    "the killed process's buffered save was written after the kill: stored \(String(describing: after)), was \(String(describing: older)), buffered \(String(describing: newer))")
+            await world.shutDown()
+        }
+    }
+
     /// A listening app's accepted connections are numbered from 1 in each process, as the live
     /// listener's are (ReTiCA TCPListener.swift:140, :219-220): Bob's dial is `tcpserver:1`, and
     /// after Alice's app is killed and relaunched his redial is `tcpserver:1` again.

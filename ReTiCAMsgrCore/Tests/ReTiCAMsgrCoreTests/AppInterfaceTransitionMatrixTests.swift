@@ -77,16 +77,26 @@ import ReTiCATransport
 //    `orphanKilledBeforeFlush` / `AfterFlush` (review fix round 4, G): the same orphan, but Alice's
 //    app is KILLED 1 s after the send (`Phone.kill`: no endpoint stop, so nothing is culled and
 //    removePaths never runs; `quit()` is graceful), with Bob silent on the first medium and Alice
-//    still on it. The route on the spawned interface Bob left is in the database (after the flush;
-//    before it, an older row on the same medium usually is), and reference drops such an entry at
-//    load because its interface is absent (RNS 1.6.0 Transport.py:534-581). ReTiCA restores it
-//    (Transport.swift:2804-2840), the orphan goes on it, and every online tiny cell is late:
-//    KNOWN ISSUE IS-30, wrapped per clause (`bound`, and `boundary` for the relaunched route).
+//    still on it. A kill loses what the destination store buffered (its flush never runs:
+//    `ProcessClock`, fix round 6). After the flush the database holds the route on the spawned
+//    interface Bob left (asserted, `premise`). Before it, the route Transport holds is still
+//    buffered and lost (asserted at the kill, `premise`), and the database holds an older row
+//    (fix round 6 runs): on the first medium in every lan-first cell (the LAN peer, 60 s older;
+//    4 s for 2000 B) and in the listener → hub online cells (the listener, 62 s; 4 s for 2000 B);
+//    in listener → lan online tiny and 431 the older LAN row, which is live, so those cells pass;
+//    in listener → lan online 2000 B the listener row 4 s older; and with Bob off and the listener
+//    first, no row (his quit culled it before the send). Reference drops a loaded entry whose
+//    interface is absent (RNS 1.6.0 Transport.py:534-581). ReTiCA restores it
+//    (Transport.swift:2804-2840), the orphan goes on it, and every online tiny cell that loads a
+//    dead route is late: KNOWN ISSUE IS-30, wrapped per clause (`bound`, and `boundary` for the
+//    relaunched route).
 //    `orphanKilledReusedConn` (listener → hub, listener → lan; online): Carol's app dials Alice's
 //    listener after Bob, so Bob is `tcpserver:1` and Carol `tcpserver:2`; after the kill Carol
 //    redials first and is `tcpserver:1` in the new process (ids are numbered per process), so the
 //    restored route to Bob names Carol's connection. The tiny orphan is handed to Carol
-//    (`misdelivered`, IS-30) and reaches Bob only by the rediscovery.
+//    (`misdelivered`, IS-30) and reaches Bob only by the rediscovery. A link-size orphan is handed
+//    to her too when her redial lands before Alice's other interface is up (seen once, 2000 B
+//    listener → lan, fix round 6): the phase of the redial is not controlled.
 //  - recovery at the send (review I2): `silentLongAgoUnannounced` and `movedUnannounced` are those
 //    two rows with every announce of Bob's on the second medium lost until the send, quiet ones
 //    too (`AppWorld.suppressFullAnnounces(quietToo:)`), and from the send on his full ones only
@@ -859,8 +869,6 @@ enum AppTransitionKnownIssues {
         "boundary|listener→lan orphanKilledAfterFlush online 431": ("IS-30", false),
         "boundary|listener→lan orphanKilledAfterFlush online tiny": ("IS-30", false),
         "boundary|listener→lan orphanKilledBeforeFlush online 2000": ("IS-30", false),
-        "boundary|listener→lan orphanKilledBeforeFlush online 431": ("IS-30", false),
-        "boundary|listener→lan orphanKilledBeforeFlush online tiny": ("IS-30", false),
         "boundary|listener→lan orphanKilledReusedConn online 2000": ("IS-30", false),
         "boundary|listener→lan orphanKilledReusedConn online 431": ("IS-30", false),
         "boundary|listener→lan orphanKilledReusedConn online tiny": ("IS-30", false),
@@ -872,7 +880,6 @@ enum AppTransitionKnownIssues {
         "bound|listener→hub orphanKilledBeforeFlush online tiny": ("IS-30", false),
         "bound|listener→hub orphanKilledReusedConn online tiny": ("IS-30", false),
         "bound|listener→lan orphanKilledAfterFlush online tiny": ("IS-30", false),
-        "bound|listener→lan orphanKilledBeforeFlush online tiny": ("IS-30", false),
         "bound|listener→lan orphanKilledReusedConn online tiny": ("IS-30", false),
         "misdelivered|listener→hub orphanKilledReusedConn online tiny": ("IS-30", false),
         "misdelivered|listener→lan orphanKilledReusedConn online tiny": ("IS-30", false),
@@ -1763,15 +1770,34 @@ enum AppTransitionScenario {
             check(bobsConn == "tcpserver:1", .premise, description,
                   "premise: alice's route to bob is on the first connection her listener accepted: \(bobsConn ?? "none")")
         }
+        // The 2000 B file first: picking it takes virtual time (`Phone.attach` waits in 1 s steps
+        // until it is ready), which would carry a before-flush cell past the flush. Before fix round 6
+        // it came after the age premise, so the 2000 B before-flush cells were past the flush at the
+        // cull or kill (seen by the kill premise below: the database already held the route).
+        let text = text(cell.size, from: alice, to: bob)
+        if cell.size == .resource {
+            await alice.attach(resourceAttachment(from: alice, to: bob, text: text), kind: AttachmentKind.file, name: "f.bin")
+            if !afterFlush {
+                // A fresh route on the first medium, as `build` ends: Bob announces there again,
+                // once the store's buffer has drained. Its flush timer starts when a record enters
+                // an EMPTY buffer (DestinationStoreDatabase.swift:123), so a save made during the
+                // pick would otherwise flush the new route with it in under 2 s.
+                await world.advance(seconds: Int(flush) + 1, step: 1)
+                let before = alice.routeLearnedAt(to: bob)
+                for id in bob.interfaces(on: first) where bob.store.state.connectedInterfaces.contains(id) {
+                    await bob.store.send(.node(.client(.announceDeliveryFullOnInterface(id))))
+                }
+                await wait(world, upTo: 15, until: {
+                    guard let learned = alice.routeLearnedAt(to: bob) else { return false }
+                    return before.map { learned > $0 } ?? true
+                })
+            }
+        }
         if afterFlush { await world.advance(seconds: Int(flush) + 8, step: 1) }
         // The cull comes 1 s after the send.
         let age = alice.routeLearnedAt(to: bob).map { world.now.timeIntervalSince($0) } ?? -1
         check(afterFlush ? age > flush : (age >= 0 && age + 1 < flush), .premise, description,
               "premise: alice's route was learned \(String(format: "%.1f", age)) s before the send, so the cull 1 s later is \(afterFlush ? "after" : "before") the \(flush) s flush")
-        let text = text(cell.size, from: alice, to: bob)
-        if cell.size == .resource {
-            await alice.attach(resourceAttachment(from: alice, to: bob, text: text), kind: AttachmentKind.file, name: "f.bin")
-        }
         if online {
             world.silence(bob, on: first)
         } else {
@@ -1804,10 +1830,21 @@ enum AppTransitionScenario {
             await world.advance(seconds: 1)
             stored = await alice.storedRouteMedium(to: bob)
             atQuit = try await row()?.status
-            if afterFlush, online {
-                check(stored == .some(first), .premise, description,
-                      "premise: at the kill alice's database holds the \(first.rawValue) route bob left: \(stored.map { $0?.rawValue ?? "other" } ?? "none")")
+            let live = alice.routeLearnedAt(to: bob)
+            let storedAt = await alice.storedRouteLearnedAt(to: bob)
+            let killStored = stored.map { $0?.rawValue ?? "other" } ?? "none"
+            if afterFlush {
+                if online {
+                    check(stored == .some(first), .premise, description,
+                          "premise: at the kill alice's database holds the \(first.rawValue) route bob left: \(killStored)")
+                }
+            } else if let live {
+                // The other side of the flush: the route Transport holds is still only buffered,
+                // so the kill loses it, and the database holds an older row (or none).
+                check(storedAt.map { live.timeIntervalSince($0) > 0.001 } ?? true, .premise, description,
+                      "premise: at the kill alice's database does not yet hold the route Transport holds (buffered): stored \(killStored), \(storedAt.map { String(format: "%.1f", live.timeIntervalSince($0)) } ?? "no row") s older")
             }
+            print("KILLED \(description) live \(alice.store.state.node.client.endpoint.transport.learned[bob.address]?.interfaceID.rawValue ?? "none") stored \(killStored) storedOlderBy \(live.flatMap { l in storedAt.map { String(format: "%.1f", l.timeIntervalSince($0)) } } ?? "n/a")")
             check(atQuit == MessageStatus.sending, .resent, description,
                   "premise: alice is killed before her row decides: \(label(atQuit))")
             await alice.kill()
