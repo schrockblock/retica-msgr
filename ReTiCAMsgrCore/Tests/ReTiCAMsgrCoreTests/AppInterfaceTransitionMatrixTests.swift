@@ -2,6 +2,7 @@ import Testing
 import Foundation
 import ComposableArchitecture
 import ReTiCA
+import ReTiCAInterfaces
 import ReTiCATransport
 @testable import ReTiCAMsgrCore
 
@@ -52,11 +53,28 @@ import ReTiCATransport
 //    What a stale database row does (traced, fix round 3): the relaunched app loads the culled
 //    route but it does not enable Send (its interface is not up), and on opening the chat a newer
 //    path replaces it at once: the answer to Alice's own chat-open path request (the hub's cache
-//    or Bob on the LAN) or Bob's quiet re-announce on his redial of her listener. So the app's GRDB
-//    `removePaths` is defence in depth, carried by the `boundary` checks only. With Bob's part
+//    or Bob on the LAN) or Bob's quiet re-announce on his redial of her listener. So for a send
+//    made from the chat the app's GRDB `removePaths` is defence in depth, carried by the `boundary`
+//    checks only (not so for the orphan resend, below). With Bob's part
 //    removed (the unannounced variant), Alice's chat-open path request is the one mechanism left,
-//    and no-removePaths, alone or with the library's Task 2 undone, still breaks only `boundary`
-//    (fix round 3). Untested: a send made without opening the chat first.
+//    asserted as `refresh` (one request at the chat opening, a quiet answer on the second within
+//    1 s, the route there), and no-removePaths, alone or with the library's Task 2 undone, still
+//    breaks only `boundary` (fix round 3).
+//    `orphanResentBeforeFlush` / `AfterFlush` (review fix round 3, B): the one send path that skips
+//    opening the chat, the launch resend of the previous run's "sending" rows (`resendOrphansEffect`,
+//    AppFeature.swift:2017-2021, :4560-4596: no chat opening, no chat-open path request, no Send
+//    gate, on whatever route the relaunched app loaded). Alice sends while the first medium (LAN or
+//    listener) is going (Bob silent on it, or quit; her interface on it goes 1 s later, culling the
+//    route before or after the flush), quits 3 s later with her row still Sending, relaunches, and
+//    never opens the chat; the orphan must be resent and end Delivered (Bob online: once, by the
+//    second, within the first interface's coming up plus `culled`, from the relaunch) or Stored
+//    (Bob off: once, honestly, within the stored bound). See `AppTransitionScenario.runOrphan`.
+//    Here removePaths is what the person sees (fix round 4): without it the relaunched app loads
+//    the culled route, the tiny orphan goes on it, and it is Delivered only by the stale-route
+//    rediscovery at the third attempt, 17-23 s after the relaunch against a 4-9 s bound (all 8
+//    online tiny cells; the link sizes ask at once and are unaffected). Without the library's
+//    Task 2 (ask at the send when no path is known) the same 8 cells end Not sent, or late
+//    (lan → listener), with removePaths working.
 //  - recovery at the send (review I2): `silentLongAgoUnannounced` and `movedUnannounced` are those
 //    two rows with every announce of Bob's on the second medium lost until the send, quiet ones
 //    too (`AppWorld.suppressFullAnnounces(quietToo:)`), and from the send on his full ones only
@@ -108,8 +126,10 @@ import ReTiCATransport
 // asserts that Alice's row says Delivered by that proof, with no virtual time passing. Off is
 // `Phone.quit()`. A pushed cell is judged as a stored one when, at the send, no push can come
 // before the node hand-off (`AppTransitionScenario.pushCanPrecedeHandoff`: Bob closed his socket
-// while silenced on the hub, so the hub's end lingers 24 s or more; the app hands off at its third
-// attempt, two retry waits). That outcome depends on the push hub running its store watcher
+// while silenced on the hub, so the hub's end lingers 24 s or more; the hand-off expected at the
+// third attempt, two reference retry waits of 10 s, taken from the cell's own constants and not the
+// product's), and such a cell then asserts the order it judged: the node's first accept before any
+// packet push (`order`, `AppWorld.firstPacketPush`). That outcome depends on the push hub running its store watcher
 // (`propagation_store`) beside a node on the hub, read from rns-push's source, not checked on the
 // deployment; reference LXMF has no automatic propagation fallback (LXMRouter.py:30), so a
 // reference client would reach him by push at about 30 s instead.
@@ -148,7 +168,8 @@ import ReTiCATransport
 // announces on every `interfaceConnected`), and Bob's the same with his; and the SPACING rule:
 // consecutive path requests for Bob at least that window apart (reference's rule is per window,
 // LXMRouter.py:1986-1999 and :3129; a rediscovery's window, `path_request_wait()`, is the same
-// value on these media). Burst cells have no no-fault count: requests ≤ ⌈took/window⌉ + 1, and the
+// value on these media), with no step tolerance (the stamps are exact; `stampEpsilon`). Burst cells
+// and orphan cells (from the relaunch) have no no-fault count: requests ≤ ⌈took/window⌉ + 1, and the
 // spacing.
 //
 // N/A CELLS (legend below the table). NOMEDIUM: app BLE and radios have no AppWorld medium; the gap
@@ -254,6 +275,14 @@ import ReTiCATransport
 // listener → lan        senderRelaunchesUnannounced | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:UNANN    n/a:UNANN    n/a:UNANN
 // lan → hub             senderRelaunchesUnannounced | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:UNANN    n/a:UNANN    n/a:UNANN
 // lan → listener        senderRelaunchesUnannounced | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:UNANN    n/a:UNANN    n/a:UNANN
+// listener → hub        orphanResentBeforeFlush     | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// listener → lan        orphanResentBeforeFlush     | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// lan → hub             orphanResentBeforeFlush     | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// lan → listener        orphanResentBeforeFlush     | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// listener → hub        orphanResentAfterFlush      | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// listener → lan        orphanResentAfterFlush      | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// lan → hub             orphanResentAfterFlush      | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// lan → listener        orphanResentAfterFlush      | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
 // hub → listener        silentLongAgoUnannounced    | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
 // hub → lan             silentLongAgoUnannounced    | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
 // listener → hub        silentLongAgoUnannounced    | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
@@ -289,14 +318,14 @@ import ReTiCATransport
 // lan → listener        take                        | run      run
 // lan → listener        silentRecently              | run      run
 //
-// cells: 1212, run: 720 (of which NODE 42), n/a: 492 (PUSH 126, AW 84, CN 24, CNOFF 6, RELAUNCH 96, UNANN 120, WAKE 36)
+// cells: 1308, run: 768 (of which NODE 42), n/a: 540 (PUSH 126, AW 84, CN 24, CNOFF 6, RELAUNCH 144, UNANN 120, WAKE 36)
 // legend:
 //   run:NODE: the node (on the hub) is out of Alice's reach, or of an asleep Bob's: Alice's row must be honest, an asleep Bob shows it once if Alice was still sending when he woke; Bob's half of an off NODE cell is n/a (he never comes back).
 //   n/a:PUSH: asleep and registered is crossed only where the SECOND medium is the hub: an asleep iPhone app closes every TCP client socket on `.backgrounded` (`closeHubSockets`, AppFeature.swift:4412-4416), so the hub's slot for it goes dormant and the push hub pushes what it writes for it (`AppWorld.recordPush`); the LAN and the listener have no hub socket to go dormant, so only a route that moves onto the hub can end in a push.
 //   n/a:AW: peer-side comesBack/flapping with the recipient asleep or off: his app is in the background or quit, so his first medium cannot come back to him mid-send; an asleep recipient waking mid-send is its own row (`bobWakesMidSend`), an off one never wakes. The sender-side variants are cells for every recipient.
 //   n/a:CN: `AppWorld.changeNetwork` silences the LAN and the listener for good (and the first medium is one of them), so neither can be the medium that still reaches the recipient.
 //   n/a:CNOFF: bobChangesNetwork with Bob off: his app quit before the send, so nothing of his rides either network; the off column of `changeNetwork` (Alice's) covers a message stored for him.
-//   n/a:RELAUNCH: the relaunch rows cross online and off (the brief); asleep recipients are crossed by the `take` rows, whose first half the relaunch rows share.
+//   n/a:RELAUNCH: the relaunch rows and the orphan rows cross online and off (the brief; review fix round 3, B); asleep recipients are crossed by the `take` rows, whose fault they share.
 //   n/a:UNANN: the suppression variant isolates Alice's recovery at the send, which only an online Bob shows; an asleep or off Bob ends at the node hand-off, crossed by the unsuppressed rows.
 //   n/a:WAKE: bobWakesMidSend needs an asleep Bob: online he is awake, off he never wakes.
 //   n/a:NOMEDIUM: no AppWorld medium (BLE, Meshtastic, MeshCore, RNode are off by default in the app and AppWorld has no driver for them); the library tier covers it (InterfaceTransitionMatrixTests); the gap will be published in the docs (stale-route plan Task 10).
@@ -309,10 +338,11 @@ enum AppTransition: String, CaseIterable, Sendable {
     case changeNetwork, bobChangesNetwork
     case listenerOff, listenerPortChanged, bobDisablesEntry, hubEntryDisabled, autoInterfaceOff
     case senderRelaunchesBeforeFlush, senderRelaunchesAfterFlush, senderRelaunchesUnannounced
+    case orphanResentBeforeFlush, orphanResentAfterFlush
     case silentLongAgoUnannounced, movedUnannounced, bobWakesMidSend
 
     /// Which suite runs it.
-    enum Family: Sendable { case world, network, settings, relaunch, recovery }
+    enum Family: Sendable { case world, network, settings, relaunch, orphan, recovery }
 
     var family: Family {
         switch self {
@@ -321,11 +351,13 @@ enum AppTransition: String, CaseIterable, Sendable {
         case .changeNetwork, .bobChangesNetwork: .network
         case .listenerOff, .listenerPortChanged, .bobDisablesEntry, .hubEntryDisabled, .autoInterfaceOff: .settings
         case .senderRelaunchesBeforeFlush, .senderRelaunchesAfterFlush, .senderRelaunchesUnannounced: .relaunch
+        case .orphanResentBeforeFlush, .orphanResentAfterFlush: .orphan
         case .silentLongAgoUnannounced, .movedUnannounced, .bobWakesMidSend: .recovery
         }
     }
 
-    var relaunches: Bool { family == .relaunch }
+    /// Alice quits and relaunches in the cell: before her send (`.relaunch`) or after it (`.orphan`).
+    var relaunches: Bool { family == .relaunch || family == .orphan }
 
     /// The (first, second) pairs it has rows for.
     var pairs: [AppPair] {
@@ -338,7 +370,7 @@ enum AppTransition: String, CaseIterable, Sendable {
         case .hubEntryDisabled: [AppPair(.hub, .listener), AppPair(.hub, .lan)]
         case .autoInterfaceOff: [AppPair(.lan, .hub), AppPair(.lan, .listener)]
         // Only a culled first medium has a stale database row for the variant to exercise.
-        case .senderRelaunchesUnannounced:
+        case .senderRelaunchesUnannounced, .orphanResentBeforeFlush, .orphanResentAfterFlush:
             [AppPair(.listener, .hub), AppPair(.listener, .lan), AppPair(.lan, .hub), AppPair(.lan, .listener)]
         default: AppPair.distinct
         }
@@ -455,8 +487,8 @@ enum AppNotApplicable: String, CaseIterable, Sendable {
             "bobChangesNetwork with Bob off: his app quit before the send, so nothing of his rides either " +
             "network; the off column of `changeNetwork` (Alice's) covers a message stored for him."
         case .relaunch:
-            "the relaunch rows cross online and off (the brief); asleep recipients are crossed by the " +
-            "`take` rows, whose first half the relaunch rows share."
+            "the relaunch rows and the orphan rows cross online and off (the brief; review fix round 3, B); " +
+            "asleep recipients are crossed by the `take` rows, whose fault they share."
         case .unannounced:
             "the suppression variant isolates Alice's recovery at the send, which only an online Bob shows; " +
             "an asleep or off Bob ends at the node hand-off, crossed by the unsuppressed rows."
@@ -646,6 +678,27 @@ struct AppTransitionTimers {
     static let pass = 4.0
     static let pathWait = Double(LXMFDelivery.pathRequestWaitSeconds)
 
+    /// The reference retry wait, `DELIVERY_RETRY_WAIT` = 10 s (LXMRouter.py), and the hand-off to
+    /// the node at the third attempt that the stale-route plan states: the cells' own expectation of
+    /// when a copy reaches the node, NOT read from the product (`LXMFDelivery`), so a change of the
+    /// app's fallback policy fails a cell instead of moving what it expects (review fix round 3, D).
+    static let referenceRetryWait = 10.0
+    static let referenceHandoffAttempt = 3
+
+    /// From Alice's relaunch (`.onLaunch`) to her first interface on `medium` being up, which is
+    /// when the app resends its orphans (AppFeature.swift:2017-2021): the hub at once (the app
+    /// dials at launch, and the world's hub accepts); the LAN within one AutoInterface announce
+    /// interval (`AutoInterfaceWire.announceInterval`, 1.6 s: both ends announce, Bob's next one is
+    /// heard); the listener when Bob's dial of it next comes round (`TCPClientInterface
+    /// .reconnectDelay`, 5 s: his slot redials every 5 s, refused while her app was down).
+    static func upAfterLaunch(_ medium: AppMedium) -> Double {
+        switch medium {
+        case .hub: 0
+        case .lan: AutoInterfaceWire.announceInterval
+        case .listener: Double(TCPClientInterface.reconnectDelay.components.seconds)
+        }
+    }
+
     /// From Alice holding a route on `medium` to her row saying Delivered: the path request and its
     /// answer, the next pass (4 s), and what the message needs on the wire. Every app medium is TCP
     /// or the LAN, whose airtime is 0, so this is the pass.
@@ -725,6 +778,14 @@ struct AppTransitionTimers {
 enum AppTransitionClause: String, Sendable {
     case outcome, inbox, medium, bound, requests, announces, bobAnnounces, spacing, pushed, pushProof, stored
     case storedOnce, collected, neverFailed, honest, reached, boundary, sendable
+    /// Orphan rows: the previous run's "sending" row was resent at launch (rebuilt, new hash), with
+    /// no chat open.
+    case resent
+    /// The unannounced relaunch variant: the route was replaced at the chat opening by Alice's one
+    /// path request and a quiet answer on the second medium.
+    case refresh
+    /// A cell judged stored by timing: the node accepted a copy before anything was pushed.
+    case order
 }
 
 enum AppTransitionKnownIssues {
@@ -758,6 +819,11 @@ enum AppTransitionScenario {
     }
 
     static var baselines: [String: Measured] = [:]
+
+    /// The spacing rule's tolerance. Path requests are stamped with the virtual time the app wrote
+    /// them (fix round 3, A), exact to the clock, so the old 1 s step tolerance would let a real gap
+    /// of 6.0-7.0 s pass against a 7 s window (review fix round 3, F); this only absorbs rounding.
+    static let stampEpsilon = 0.001
 
     static func check(_ condition: Bool, _ clause: AppTransitionClause, _ description: String,
                       _ comment: @autoclosure () -> String, sourceLocation: SourceLocation = #_sourceLocation) {
@@ -984,6 +1050,10 @@ enum AppTransitionScenario {
             // its routes are culled before the send.
             return timers.culled(cell.size)
         case .bobWakesMidSend: return timers.woken(cell.size)
+        case .orphanResentBeforeFlush, .orphanResentAfterFlush:
+            // Counted from the relaunch: the first interface up (the resend's trigger), then a send
+            // with no path (the cull deleted its row), which asks at once.
+            return AppTransitionTimers.upAfterLaunch(cell.second) + timers.culled(cell.size)
         }
     }
 
@@ -992,10 +1062,13 @@ enum AppTransitionScenario {
     ///  - the earliest push (`AppWorld.earliestPush`): at once when Bob's close reached the hub, else
     ///    when the hub's end of his socket can first die, 24 s after the cut (`recordPush`; the real
     ///    hub's end dies later still, the user timeout counting from its first unacknowledged write);
-    ///  - the earliest hand-off: the app's own policy hands the copy to the node at its third counted
-    ///    attempt (`LXMFDelivery.propagationFallbackAfterAttempts`), at least two retry waits of
-    ///    Alice's first medium after the send.
-    /// When no push can come first, the cell is judged as a stored cell. This depends on the push hub
+    ///  - the earliest hand-off: at the third attempt, two reference retry waits after the send
+    ///    (`AppTransitionTimers.referenceHandoffAttempt`, `referenceRetryWait`: the cell's own
+    ///    expectation, not the product's `LXMFDelivery` constants, so a change of the app's
+    ///    fallback policy fails the cell rather than moving its judgement).
+    /// When no push can come first, the cell is judged as a stored cell, and the judgement is checked
+    /// against what happened: the node's first accept must come before any packet push (`order`).
+    /// Both sides here are lower bounds, so the check is what makes the judgement safe. This depends on the push hub
     /// running its store watcher (`propagation_store` configured, rns-push interface.py:397-399,
     /// dispatcher.py:71-92) beside a node on the hub, read from source and not checked on the
     /// deployment; and reference LXMF has no automatic propagation fallback at all
@@ -1004,7 +1077,8 @@ enum AppTransitionScenario {
     static func pushCanPrecedeHandoff(_ world: AppWorld, _ bob: Phone, _ timers: AppTransitionTimers,
                                       sentAt: Duration) -> Bool {
         guard let push = world.earliestPush(for: bob) else { return true }
-        let handoff = sentAt + .seconds(Double(LXMFDelivery.propagationFallbackAfterAttempts - 1) * timers.retryFirst)
+        let handoff = sentAt + .seconds(Double(AppTransitionTimers.referenceHandoffAttempt - 1)
+                                         * AppTransitionTimers.referenceRetryWait)
         return push < handoff
     }
 
@@ -1082,15 +1156,21 @@ enum AppTransitionScenario {
             return Measured(series: series)
         }
 
+        if cell.transition.family == .orphan {
+            try await runOrphan(cell, net)
+            return nil
+        }
+
         // The 2000 B message's file, picked before the fault (the composer holds it); after the
         // relaunch for a relaunch row (a new process has an empty composer).
         let text = text(cell.size, from: alice, to: bob)
-        if cell.size == .resource, !cell.transition.relaunches {
+        if cell.size == .resource, cell.transition.family != .relaunch {
             await alice.attach(resourceAttachment(from: alice, to: bob, text: text), kind: AttachmentKind.file, name: "f.bin")
         }
 
         // The transition, up to the send.
         switch cell.transition {
+        case .orphanResentBeforeFlush, .orphanResentAfterFlush: break  // `runOrphan`, above
         case .changeNetwork: world.changeNetwork(alice)
         case .bobChangesNetwork: world.changeNetwork(bob)
         case .take: await world.take(alice, offOf: first)
@@ -1184,7 +1264,22 @@ enum AppTransitionScenario {
                 .map { String(format: "%.0f", seconds($0 - launchedAt)) }
             let heard = world.announcesHeard(by: alice, of: bob.address, since: launchedAt)
                 .map { "\($0.quiet ? "quiet" : "full") \($0.medium.rawValue)@\(String(format: "%.0f", seconds($0.at - launchedAt)))" }
-            print("RELAUNCH \(description) age \(String(format: "%.1f", age)) stored \(storedText) at launch \(relaunched?.rawValue ?? "none") sendable \(sendableAtLaunch) now \(appMedium(await alice.routeMedium(to: bob))?.rawValue ?? "none") after \(String(format: "%.0f", seconds(world.elapsed - launchedAt))) s; requests [\(relaunchRequests.joined(separator: " "))] heard [\(heard.joined(separator: ", "))]")
+            let routeNow = appMedium(await alice.routeMedium(to: bob))
+            print("RELAUNCH \(description) age \(String(format: "%.1f", age)) stored \(storedText) at launch \(relaunched?.rawValue ?? "none") sendable \(sendableAtLaunch) now \(routeNow?.rawValue ?? "none") after \(String(format: "%.0f", seconds(world.elapsed - launchedAt))) s; requests [\(relaunchRequests.joined(separator: " "))] heard [\(heard.joined(separator: ", "))]")
+            if unannounced {
+                // With Bob's own announces lost, the one mechanism left is Alice's: the chat opening
+                // asks for his path once (`pathRequestIfUnreachable`, AppFeature.swift:776-780), and
+                // the answer, a quiet announce on the second medium (from Bob, or from the hub's
+                // cache), puts the route there, with no time passing (traced in fix round 3; asserted
+                // since review fix round 3, B).
+                let requestOffsets = world.pathRequests(by: alice, for: bob.address, since: launchControl)
+                    .map { seconds($0 - launchedAt) }
+                let quietOnSecond = world.announcesHeard(by: alice, of: bob.address, since: launchedAt)
+                    .filter { $0.quiet && $0.medium == second }.map { seconds($0.at - launchedAt) }
+                check(requestOffsets.count == 1 && requestOffsets[0] < 1 && quietOnSecond.contains { $0 < 1 }
+                      && routeNow == second, .refresh, description,
+                      "the chat opening replaced the route: one path request at it (\(requestOffsets.map { String(format: "%.1f", $0) })), a quiet answer on the \(second.rawValue) within 1 s (\(quietOnSecond.map { String(format: "%.1f", $0) })), the route now on the \(second.rawValue) (\(routeNow?.rawValue ?? "none"))")
+            }
             if cell.size == .resource {
                 await alice.attach(resourceAttachment(from: alice, to: bob, text: text), kind: AttachmentKind.file, name: "f.bin")
             }
@@ -1215,10 +1310,13 @@ enum AppTransitionScenario {
         let mark = world.arrivalMark(of: bob)
         let start = world.elapsed
         let hash = try await alice.send(text, to: bob)
+        var storedByTiming = false
         if kind == .pushed, !pushCanPrecedeHandoff(world, bob, timers, sentAt: start) {
-            // Judged as a stored cell, as the 431 and 2000 B ones (review fix round 3, D).
+            // Judged as a stored cell, as the 431 and 2000 B ones (review fix round 3, D), and the
+            // judgement checked against the observed order below (`order`).
             print("KIND \(cell.testDescription) stored: no push can come before the node hand-off")
             kind = .stored
+            storedByTiming = true
         }
         let bound = bound(cell, timers)
         let storedBound = storedBound(cell, timers)
@@ -1328,7 +1426,7 @@ enum AppTransitionScenario {
                       "bob's full announces over \(Int(span)) s: \(bobFull) ≤ no-fault \(base.bobFull) + \(bobUps) of his interface ups")
             }
             let gaps = zip(requests.dropFirst(), requests).map { seconds($0 - $1) }
-            check(gaps.allSatisfy { $0 + resolution >= window }, .spacing, description,
+            check(gaps.allSatisfy { $0 + stampEpsilon >= window }, .spacing, description,
                   "consecutive path requests for bob at least \(String(format: "%.1f", window)) s apart: gaps \(gaps.map { Int($0) }) at \(requests.map { Int(since($0)) }) s")
         }
         func trace() -> String {
@@ -1468,6 +1566,16 @@ enum AppTransitionScenario {
                       "the node accepted one copy for bob (accepted or downloaded: \(copies.count)), at most one held at a time (\(mostHeld))")
             }
             checkStoredOnlyOnceAccepted()
+            if storedByTiming {
+                // The judgement's two sides are lower bounds: if a packet push in fact came first,
+                // the stored branch would never run the extension and the push path would go
+                // unexercised (review fix round 3, D). So the order is asserted as observed.
+                let accept = world.firstNodeAccept(for: bob)
+                let push = world.firstPacketPush(for: bob)
+                let pushDate = push.map { AppWorld.base.addingTimeInterval(seconds($0)) }
+                check(accept != nil && (pushDate == nil || accept! < pushDate!), .order, description,
+                      "judged stored by timing: the node accepted a copy before any packet was pushed: first accept at \(accept.map { String(format: "%.1f", $0.timeIntervalSince(AppWorld.base) - seconds(start)) } ?? "never") s, first push at \(push.map { String(format: "%.1f", seconds($0 - start)) } ?? "never") s")
+            }
             try await costGuard(took: took, attempts: attemptsAllowance)
             await world.shutDown()
             return nil
@@ -1510,6 +1618,176 @@ enum AppTransitionScenario {
             await world.shutDown()
             return nil
         }
+    }
+
+    /// An orphan row (review fix round 3, B): the one send path that skips opening the chat. Alice
+    /// sends while the first medium is going (Bob silent on it; 1 s later her interface on it goes,
+    /// which culls the route, before or after the destination store's flush), and quits before her
+    /// row decides, the cull's database work done (the flush interval + 1 s later). She relaunches
+    /// and does NOT open the chat: the app resends the previous run's "sending" row on its first
+    /// `interfaceConnected` (`resendOrphansEffect`, AppFeature.swift:2017-2021, :4560-4596), on
+    /// whatever route it loaded, with no chat-open path request and no Send gate.
+    ///
+    /// Bob stays reachable on the second medium throughout. The row is still Sending at the quit
+    /// (asserted): the cull only forgets the path (`pathsRemoved` clears `knownPaths`, ReTiCA
+    /// LXMFRouter.swift:1977-1982), and the next attempt, which would ask for it, is a retry wait
+    /// (10 s) after the send, past the quit at 4 s. Checked by a probe in fix round 4: with Bob also
+    /// silent on the second until the quit, every observation was the same. Bob off quit before the
+    /// send; the node on the hub would take the copy at its third attempt, about 20 s on.
+    ///
+    /// Asserts, through the app's outputs: the premise rows of the relaunch rows (the route's age
+    /// against the flush, the database without the culled row before the quit, the relaunched route
+    /// not on the culled medium: `boundary`); that the row was still Sending at the quit and was
+    /// resent (rebuilt under a new hash) with no chat open (`resent`); Bob online: Delivered, never
+    /// Not sent, his chat shows it once, by the second medium, within `upAfterLaunch(second)` +
+    /// `culled` of the relaunch; Bob off: Stored for pickup within the stored bound of the
+    /// relaunch, still so past the delivery copy's last attempt, never Not sent, the node accepted
+    /// one copy, and her row said Stored only once it had; and the cost guard from the relaunch:
+    /// path requests ≤ ⌈took/window⌉ + 1 (+ the opportunistic attempts where the copy ends on the
+    /// node) and the spacing.
+    static func runOrphan(_ cell: AppTransitionCell, _ net: Network) async throws {
+        let (world, alice, bob, timers) = (net.world, net.alice, net.bob, net.timers)
+        let first = cell.first, second = cell.second
+        let description = cell.testDescription
+        let online = cell.recipient == .online
+        let afterFlush = cell.transition == .orphanResentAfterFlush
+        let flush = seconds(DestinationStoreTuning().flushInterval)
+        if afterFlush { await world.advance(seconds: Int(flush) + 8, step: 1) }
+        // The cull comes 1 s after the send.
+        let age = alice.routeLearnedAt(to: bob).map { world.now.timeIntervalSince($0) } ?? -1
+        check(afterFlush ? age > flush : (age >= 0 && age + 1 < flush), .boundary, description,
+              "premise: alice's route was learned \(String(format: "%.1f", age)) s before the send, so the cull 1 s later is \(afterFlush ? "after" : "before") the \(flush) s flush")
+        let text = text(cell.size, from: alice, to: bob)
+        if cell.size == .resource {
+            await alice.attach(resourceAttachment(from: alice, to: bob, text: text), kind: AttachmentKind.file, name: "f.bin")
+        }
+        if online {
+            world.silence(bob, on: first)
+        } else {
+            await bob.quit()
+        }
+        let sendable = alice.store.state.reachablePeers.contains(bob.address.hexString)
+        check(sendable, .sendable, description, "alice's Send button is enabled for bob")
+        guard sendable else {
+            await world.shutDown()
+            return
+        }
+        let routeAtSend = appMedium(await alice.routeMedium(to: bob))
+        let mark = world.arrivalMark(of: bob)
+        let control = world.controlMark(of: alice)
+        let hash = try await alice.send(text, to: bob)
+        guard let rowID = try await alice.rows(with: bob).first(where: { $0.messageHash == hash })?.id else {
+            Issue.record("alice's app stored no row for the send")
+            await world.shutDown()
+            return
+        }
+        func row() async throws -> Message? { try await alice.rows(with: bob).first { $0.id == rowID } }
+
+        // The first medium goes at Alice; she quits once the cull's database work is done.
+        await world.advance(seconds: 1)
+        await world.take(alice, offOf: first)
+        await world.advance(seconds: Int(flush) + 1, step: 1)
+        let stored = await alice.storedRouteMedium(to: bob)
+        let storedText = stored.map { $0?.rawValue ?? "other" } ?? "none"
+        check(stored != .some(first), .boundary, description,
+              "before the quit alice's database no longer holds the culled \(first.rawValue) route: \(storedText)")
+        let atQuit = try await row()?.status
+        check(atQuit == MessageStatus.sending, .resent, description,
+              "premise: alice quits before her row decides: \(label(atQuit))")
+        await alice.quit()
+        await world.advance(seconds: 5, step: 5)
+
+        // The relaunch. Nobody opens the chat.
+        alice.startNewProcess()
+        let launchedAt = world.elapsed
+        let launchControl = world.controlMark(of: alice)
+        func sinceLaunch(_ d: Duration) -> Double { seconds(d - launchedAt) }
+        await alice.open()
+        await world.settle()
+        let relaunched = appMedium(await alice.routeMedium(to: bob))
+        check(relaunched != first, .boundary, description,
+              "the relaunched app's route to bob is not on the culled \(first.rawValue): \(relaunched?.rawValue ?? "none")")
+        let bound = online
+            ? bound(cell, timers)
+            : AppTransitionTimers.upAfterLaunch(.hub) + timers.stored(cell.size)
+        let waitCap = min(3600, Int(bound * 2) + 120)
+        var upAt: Duration?
+        var chatOpened = false
+        var accepted: Set<String> = []
+        var mostHeld = 0
+        func sample() async throws -> String? {
+            if upAt == nil, !alice.store.state.connectedInterfaces.isEmpty { upAt = world.elapsed }
+            if alice.store.state.openPeerHex != nil { chatOpened = true }
+            if let node = net.node {
+                let entries = node.store.state.pn.store.entries(forDestination: bob.address)
+                mostHeld = max(mostHeld, entries.count)
+                accepted.formUnion(entries.map(\.transientId.hexString))
+            }
+            return try await row()?.status
+        }
+        let goal = online ? MessageStatus.delivered : MessageStatus.propagated
+        try await wait(world, upTo: waitCap, step: 1, fineFor: Int(bound) + 3, until: {
+            let status = try await sample()
+            return status == goal || status == MessageStatus.delivered || status == MessageStatus.failed
+        })
+        _ = try await sample()
+        let resentHash = try await row()?.messageHash
+        let changes = alice.statusChanges(of: hash) + (resentHash.map { alice.statusChanges(of: $0) } ?? [])
+        let reachedAt = changes.first { $0.status == goal && $0.at >= launchedAt }?.at
+        let took = reachedAt.map(sinceLaunch)
+        let media = world.arrivalMedia(of: bob, since: mark)
+
+        if online {
+            for _ in 0..<18 { await world.advance(seconds: 5, step: 5) }
+        } else {
+            // Past the delivery copy's last attempt (six opportunistic attempts, five links).
+            let watch = Int(6 * (max(timers.retryFirst, timers.retrySecond) + max(timers.establishFirst, timers.establishSecond)
+                                 + AppTransitionTimers.pass)) + 60
+            await world.advance(seconds: watch, step: 5)
+        }
+        let status = try await sample()
+        let allChanges = alice.statusChanges(of: hash) + (resentHash.map { alice.statusChanges(of: $0) } ?? [])
+        let failedSeen = allChanges.contains { $0.status == MessageStatus.failed }
+        let rows = online ? try await bob.rows(withBody: text).count : 0
+        let requests = world.pathRequests(by: alice, for: bob.address, since: launchControl)
+        let before = world.pathRequests(by: alice, for: bob.address, since: control).filter { $0 < launchedAt }
+        print("ORPHAN \(description) age \(String(format: "%.1f", age)) routeAtSend \(routeAtSend?.rawValue ?? "none") stored \(storedText) atQuit \(label(atQuit)) at launch \(relaunched?.rawValue ?? "none") up \(upAt.map { String(format: "%.0f", sinceLaunch($0)) } ?? "never") resent \(resentHash.map { $0 != hash } ?? false) chatOpened \(chatOpened) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) row \(label(status)) failedSeen \(failedSeen) media \(media.map(\.rawValue).sorted()) rows \(rows) held \(mostHeld) accepted \(accepted.count) requests \(requests.map { Int(sinceLaunch($0)) }) before \(before.map { Int(sinceLaunch($0)) })")
+
+        check(resentHash != nil && resentHash != hash && !chatOpened, .resent, description,
+              "the app resent the orphan at launch (rebuilt under a new hash: \(resentHash.map { $0 != hash } ?? false)) with no chat open (\(chatOpened ? "opened" : "not opened"))")
+        if online {
+            check(status == MessageStatus.delivered && !failedSeen, .outcome, description,
+                  "alice's row says Delivered and never said Not sent: \(label(status)), Not sent seen \(failedSeen)")
+            check(rows == 1, .inbox, description, "bob's chat shows it once: \(rows)")
+            check(media == [second], .medium, description, "it reached bob's app by {\(second.rawValue)}: \(media.map(\.rawValue).sorted())")
+            check((took ?? .infinity) <= bound + stampEpsilon, .bound, description,
+                  "Delivered within \(String(format: "%.1f", bound)) s of the relaunch: \(took.map { String(format: "%.1f", $0) } ?? "never")")
+        } else {
+            let held = net.node!.store.state.pn.store.entries(forDestination: bob.address).count
+            check(took != nil, .stored, description, "alice's row says Stored for pickup: \(label(status))")
+            check((took ?? .infinity) <= bound + stampEpsilon, .bound, description,
+                  "stored within \(String(format: "%.1f", bound)) s of the relaunch: \(took.map { String(format: "%.1f", $0) } ?? "never")")
+            check(!failedSeen && status == MessageStatus.propagated, .neverFailed, description,
+                  "alice's row still says Stored for pickup and never said Not sent: \(label(status)), Not sent seen \(failedSeen)")
+            check(held == 1 && accepted.count == 1, .storedOnce, description,
+                  "the node accepted one copy for bob and holds it: accepted \(accepted.count), holds \(held)")
+            let firstStored = allChanges.first { $0.status == MessageStatus.propagated }?.at
+            let accept = world.firstNodeAccept(for: bob)
+            let early = firstStored.map { said in accept.map { AppWorld.base.addingTimeInterval(seconds(said)) < $0 } ?? true } ?? false
+            check(!early, .honest, description,
+                  "alice's row said Stored for pickup only once the node had accepted it: said at \(firstStored.map { String(format: "%.1f", sinceLaunch($0)) } ?? "never") s, first accept at \(accept.map { String(format: "%.1f", $0.timeIntervalSince(AppWorld.base) - seconds(launchedAt)) } ?? "never") s from the relaunch")
+        }
+        // The cost guard, from the relaunch (one process: the old one's debounce died with it).
+        let window = referenceWindow(cell)
+        if let took {
+            let allowed = Int((took / window).rounded(.up)) + 1 + (online ? 0 : LXMFDelivery.opportunisticAttemptLimit)
+            check(requests.count <= allowed, .requests, description,
+                  "path requests for bob since the relaunch: \(requests.count) ≤ ⌈\(String(format: "%.1f", took))/\(String(format: "%.1f", window))⌉ + 1\(online ? "" : " + \(LXMFDelivery.opportunisticAttemptLimit)") = \(allowed)")
+        }
+        let gaps = zip(requests.dropFirst(), requests).map { seconds($0 - $1) }
+        check(gaps.allSatisfy { $0 + stampEpsilon >= window }, .spacing, description,
+              "consecutive path requests for bob at least \(String(format: "%.1f", window)) s apart: gaps \(gaps.map { Int($0) }) at \(requests.map { Int(sinceLaunch($0)) }) s")
+        await world.shutDown()
     }
 
     /// A burst's bound: the largest single-message bound of its sizes, plus each further copy's own
@@ -1591,7 +1869,7 @@ enum AppTransitionScenario {
                   "path requests for bob \(requestTimes.count) ≤ ⌈\(String(format: "%.1f", took))/\(String(format: "%.1f", window))⌉ + 1 = \(allowed) (one per window, however many copies ask)")
         }
         let gaps = zip(requestTimes.dropFirst(), requestTimes).map { seconds($0 - $1) }
-        check(gaps.allSatisfy { $0 + resolution >= window }, .spacing, description,
+        check(gaps.allSatisfy { $0 + stampEpsilon >= window }, .spacing, description,
               "consecutive path requests for bob at least \(String(format: "%.1f", window)) s apart: gaps \(gaps.map { Int($0) }) at \(requestTimes.map { Int(seconds($0 - start)) }) s")
         await world.shutDown()
     }
@@ -1729,6 +2007,39 @@ enum AppTransitionScenario {
 /// The sender quits and relaunches between the cut of lan and the send (review I1).
 @MainActor @Suite(.serialized) struct AppTransitionsRelaunchFromLAN {
     @Test(arguments: AppTransitionMatrix.cells(.relaunch, first: .lan))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+}
+
+/// Alice's orphan resent at launch, the culled first medium the listener, before the flush
+/// (review fix round 3, B).
+@MainActor @Suite(.serialized) struct AppTransitionsOrphanFromListenerBeforeFlush {
+    @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .listener, only: [.orphanResentBeforeFlush]))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+}
+
+/// Alice's orphan resent at launch, the culled first medium the listener, after the flush.
+@MainActor @Suite(.serialized) struct AppTransitionsOrphanFromListenerAfterFlush {
+    @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .listener, only: [.orphanResentAfterFlush]))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+}
+
+/// Alice's orphan resent at launch, the culled first medium the LAN, before the flush.
+@MainActor @Suite(.serialized) struct AppTransitionsOrphanFromLANBeforeFlush {
+    @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .lan, only: [.orphanResentBeforeFlush]))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+}
+
+/// Alice's orphan resent at launch, the culled first medium the LAN, after the flush.
+@MainActor @Suite(.serialized) struct AppTransitionsOrphanFromLANAfterFlush {
+    @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .lan, only: [.orphanResentAfterFlush]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
     }

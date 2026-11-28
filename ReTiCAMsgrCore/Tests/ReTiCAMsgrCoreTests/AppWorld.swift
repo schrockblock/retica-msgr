@@ -1896,8 +1896,17 @@ final class AppWorld {
                   packet.destinationHash == phone.address
             else { continue }
             pushes[client, default: []].append(raw)
+            if firstPushes[client] == nil { firstPushes[client] = elapsed }
         }
     }
+
+    /// When the hub first pushed a packet for each phone (by name), since the world began.
+    private var firstPushes: [String: Duration] = [:]
+
+    /// When the hub first pushed a DATA or LINKREQUEST packet for `phone` (time since the world
+    /// began), whether or not a push has carried it since; nil if it never did. A "propagated" push
+    /// from the store watcher is not a packet push and is not counted.
+    func firstPacketPush(for phone: Phone) -> Duration? { firstPushes[phone.name] }
 
     /// The earliest time (since the world began) the hub could push for `phone`, whose app closed
     /// its hub socket: when the close happened, if the FIN reached the hub; else the earliest death
