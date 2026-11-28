@@ -62,17 +62,21 @@ import ReTiCAMsgrPushService
 // finely across them. A scenario that does not test the sync and takes larger steps makes the
 // phone with `periodicSync: false`.
 //  - App not running (`quit()`): the banner shows, nothing runs (the extension has no packets).
-//    This holds only for a user's force-quit, which is all `quit()` models: an app iOS itself
+//    This holds only for a user's quit from the app switcher, which is all `quit()` models: an app iOS itself
 //    terminated is relaunched in the background for a `content-available` push (`pushWake` →
 //    build → launch → connect → sync); not modelled.
 //
-// How a process ends. `quit()` is GRACEFUL: the endpoint's `.stop` runs first, so Transport culls
-// the routes it holds on spawned interfaces and the app's GRDB `removePaths` deletes their rows
-// before the process goes. `kill()` is not: a force quit, a crash, a power loss. No action reaches the store
-// (its effects are cancelled), nothing is culled or flushed (its destination store's own clock,
-// `ProcessClock`, stops, so the store's pending flush never writes; fix round 6), and the OS closes its sockets
-// (`closeSockets(ofKilled:)`), which its peers see as any close. Before fix round 5 every relaunch
-// in this harness was graceful. A listening phone's accepted connections are numbered from 1 in
+// How a process ends. `quit()` is the person's quit as the app target does it: on the Mac
+// `.terminating` (the destination store's flush, the drafts, the own ratchet ring; awaited at most
+// 2 s, AppRuntime.swift:300-309), on the iPhone `.backgrounded`; then the process ends (`kill()`).
+// Neither stops the endpoint, so nothing is culled and `removePaths` never runs at a quit: the only
+// `.endpoint(.stop)` in the app is the person's Disconnect (AppFeature.swift:1944). Before fix round
+// 7 `quit()` sent that stop, a quit kinder than the product's. `kill()` alone is a force quit, a
+// crash, a power loss. No action reaches the store (its effects are cancelled), nothing is culled
+// or flushed (its destination store's own clock, `ProcessClock`, stops, so the store's pending
+// flush never writes; fix round 6), and the OS closes its sockets (`closeSockets(ofKilled:)`),
+// which its peers see as any close. Nothing reaches the database after a process ends: the next
+// `startNewProcess()` checks it (`CommitCounter`, fix round 7). A listening phone's accepted connections are numbered from 1 in
 // each process, as the live listener's are (`processStarted`), so a relaunched app's `tcpserver:1`
 // is whoever dialed it first in the new process.
 // Push registration gates BOTH kinds of push, as one registry does on the real hub: a phone made
@@ -2758,6 +2762,32 @@ final class Correspondent {
     func knows(_ phone: Phone) -> Bool { store.state.endpoint.recall(destinationHash: phone.address) != nil }
 }
 
+// MARK: - Watching what reaches a phone's database
+
+/// Counts every committed transaction that changed a row of a phone's database, with the tables it
+/// touched, whoever wrote it. `Phone.kill()` reads the count when the process has ended, and the
+/// next `startNewProcess()` checks that nothing committed in between: a dead process writes
+/// nothing (review of fix round 6, finding 3). The guard covers any writer, not only the timers a
+/// `ProcessClock` stops.
+final class CommitCounter: TransactionObserver, @unchecked Sendable {
+    /// The tables each commit touched, oldest first.
+    let commits = LockIsolated<[[String]]>([])
+    private var touched: Set<String> = []
+
+    func observes(eventsOfKind eventKind: DatabaseEventKind) -> Bool { true }
+
+    func databaseDidChange(with event: DatabaseEvent) { touched.insert(event.tableName) }
+
+    func databaseDidCommit(_ db: Database) {
+        guard !touched.isEmpty else { return }
+        let tables = touched.sorted()
+        touched = []
+        commits.withValue { $0.append(tables) }
+    }
+
+    func databaseDidRollback(_ db: Database) { touched = [] }
+}
+
 // MARK: - Watching the message rows
 
 /// Records every status a message row takes, as the app commits it, with the world time of that
@@ -2855,6 +2885,16 @@ final class Phone {
     private var current: TestStoreOf<AppFeature>?
     /// Set when the current process is killed: its destination store's clock stops (`ProcessClock`).
     private var processKilled = LockIsolated(false)
+    /// Every write that reaches this phone's database (`CommitCounter`).
+    private let commitCounter = CommitCounter()
+    /// How many commits the database had when the last process ended; nil while one runs.
+    private var commitsAtProcessEnd: Int?
+
+    /// Commits to this phone's database since its last process ended, with the tables each touched;
+    /// nil while a process runs. A dead process writes nothing, so this stays empty.
+    var commitsSinceProcessEnded: [[String]]? {
+        commitsAtProcessEnd.map { Array(commitCounter.commits.value.dropFirst($0)) }
+    }
 
     /// The running app. Replaced on relaunch; there is none between `quit()` and `relaunch()`.
     var store: TestStoreOf<AppFeature> {
@@ -2938,6 +2978,7 @@ final class Phone {
         self.world = world
         self.statusWatcher = StatusWatcher(clock: world.clock, epoch: world.epochInstant)
         database.add(transactionObserver: statusWatcher, extent: .databaseLifetime)
+        database.add(transactionObserver: commitCounter, extent: .databaseLifetime)
         self.current = makeStore()
     }
 
@@ -3143,39 +3184,37 @@ final class Phone {
         return read(address) ?? []
     }
 
-    /// The app's process ends with no `.backgrounded` first: a macOS quit (the Mac app never sends
-    /// `.backgrounded`), a crash, or a kill that skips the background step. A real iOS user kill
-    /// normally passes through background first; model that as `background()` then `quit()`. So
-    /// nothing the app saves only on backgrounding (the destination rows still buffered, the
-    /// drafts) is written here. Its endpoint stops, as the process's sockets close with it; nothing else is
-    /// told. The database, settings, Keychain, push storage and folders survive.
-    /// Proves the old process is gone: the old store must be deallocated, or its effects would keep
-    /// writing to the database the relaunched store shares.
-    ///
-    /// GRACEFUL: the endpoint's `.stop` runs, so Transport culls the routes it holds on spawned
-    /// interfaces (LAN peers, accepted listener connections), and the app's GRDB `removePaths`
-    /// deletes their rows before this returns (`aKilledAppCullsNothingAndItsPeersSeeTheClose`). A
-    /// row Transport does not hold (a peer not of interest in the working set) is not culled. A
-    /// process that ends without the stop (a force quit, a crash, a power loss) is `kill()`.
+    /// The person quits the app, as the real app target does it on each platform (review of fix
+    /// round 6, finding 1). Neither path stops the endpoint: the only `.endpoint(.stop)` in the app
+    /// is the person's Disconnect (AppFeature.swift:1944). So Transport culls nothing and the
+    /// app's GRDB `removePaths` never runs at a quit.
+    ///  - The Mac app (`.mac`): `applicationShouldTerminate` → `AppRuntime.terminating()`
+    ///    (ReTiCAMsgr/AppDelegate.swift:142-148, AppRuntime.swift:300-309) sends `.terminating`,
+    ///    which flushes the destination store, saves the drafts and the own ratchet ring
+    ///    (AppFeature.swift:1843-1851), and waits for those effects for at most 2 s (wall time, as
+    ///    there); then the process ends (`kill()`).
+    ///  - The iPhone app (`.iOS`): the person swipes it away from the app switcher, so it is
+    ///    backgrounded first (`.backgrounded`: its flush, the closed TCP clients, AutoInterface
+    ///    stopped) and then iOS ends it (`kill()`).
+    /// Before fix round 7 this sent `.endpoint(.stop)`, a quit kinder than the product's, which
+    /// culled the spawned routes and hid IS-30 from the ordinary quit.
     func quit() async {
-        weak var released: TestStoreOf<AppFeature>?
-        do {
-            guard let old = current else {
-                Issue.record("\(name)'s app is not running")
-                return
-            }
-            await old.send(.node(.client(.endpoint(.stop))))
-            await world.settle()
-            released = old
+        guard current != nil else {
+            Issue.record("\(name)'s app is not running")
+            return
         }
-        // The process is gone, so iOS's background-time expiry for it never fires.
-        for task in backgroundExpiries.withValue({ tasks in defer { tasks = [] }; return tasks }) { task.cancel() }
-        port.online = false
-        current = nil
-        await Task.megaYield()
-        // Each TestStore restores the executor flag it found when it is released (B.8).
-        uncheckedUseMainSerialExecutor = true
-        #expect(released == nil, "\(name)'s old app process is still alive after quit()")
+        // No local reference to the store may outlive this switch: `kill()` proves it released.
+        switch platform {
+        case .mac:
+            let task = await store.send(.terminating)
+            // AppRuntime.terminating(limit: .seconds(2)): the writes or the limit, whichever first.
+            // Past the limit the real app ends anyway; here that is also reported as an issue,
+            // since a cell whose quit writes overran would not show what the app saved.
+            await task.finish(timeout: .seconds(2))
+        case .iOS:
+            await background()
+        }
+        await kill()
     }
 
     /// The app's process is KILLED: it ends with nothing of its own way out (a force quit, a crash, a
@@ -3207,12 +3246,19 @@ final class Phone {
         await Task.megaYield()
         uncheckedUseMainSerialExecutor = true
         #expect(released == nil, "\(name)'s killed app process is still alive")
+        commitsAtProcessEnd = commitCounter.commits.value.count
     }
 
     /// A new process over everything the phone keeps, not yet launched: a fresh `AppFeature` store
     /// with fresh process memory (`\.defaultInMemoryStorage`). `relaunch()` is this plus `launch()`.
+    /// Checks first that nothing reached the database since the last process ended
+    /// (`commitsSinceProcessEnded`): a dead process writes nothing.
     func startNewProcess() {
         precondition(current == nil, "quit \(name)'s app first")
+        if let late = commitsSinceProcessEnded {
+            #expect(late.isEmpty, "\(name)'s database took \(late.count) commits after its process ended (tables \(late)): a dead process wrote")
+        }
+        commitsAtProcessEnd = nil
         world.processStarted(self)
         current = makeStore()
         uncheckedUseMainSerialExecutor = true

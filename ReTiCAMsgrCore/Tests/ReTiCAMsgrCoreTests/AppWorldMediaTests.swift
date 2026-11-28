@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 import ComposableArchitecture
+import GRDB
 import ReTiCA
 @testable import ReTiCAMsgrCore
 
@@ -388,15 +389,15 @@ struct AppWorldMediaTests {
 
     // MARK: How a process ends
 
-    /// Alice has the chat with Bob open (so her Transport holds his route: he is a peer of
-    /// interest), and past the destination store's flush her database holds it on `medium`. A
-    /// graceful `quit()` culls a route on a spawned interface (the LAN, the listener) and its row is
-    /// gone when the quit returns; a `kill()` culls nothing, so the row survives (the hub's route, on
-    /// a TCP client slot, survives either way). Either way the OS closes her sockets: her hub socket
-    /// is closed, Bob's dial of her listener goes down by the FIN, and her LAN peer at Bob goes by
-    /// his peering timeout, as she sends no more datagrams.
+    /// Alice (the Mac app) has the chat with Bob open (so her Transport holds his route: he is a
+    /// peer of interest), and past the destination store's flush her database holds it on
+    /// `medium`. Neither her quit (`.terminating`, then the process ends, as the app target does
+    /// it) nor a kill stops the endpoint, so nothing is culled and the row survives on every
+    /// medium, the spawned ones too. Either way the OS closes her sockets: her hub socket is
+    /// closed, Bob's dial of her listener goes down by the FIN, and her LAN peer at Bob goes by his
+    /// peering timeout, as she sends no more datagrams.
     @Test(arguments: AppMedium.allCases, [false, true])
-    func aKilledAppCullsNothingAndItsPeersSeeTheClose(on medium: AppMedium, killed: Bool) async throws {
+    func neitherAQuitNorAKillCullsAndThePeersSeeTheClose(on medium: AppMedium, killed: Bool) async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob) = await Self.pair(on: medium)
             await alice.openChat(with: bob)
@@ -407,11 +408,8 @@ struct AppWorldMediaTests {
             if killed { await alice.kill() } else { await alice.quit() }
             let stored = await alice.storedRouteMedium(to: bob)
             await world.advance(seconds: 5, step: 5)
-            if killed || medium == .hub {
-                #expect(stored == .some(medium), "the row on \(medium) is gone after \(killed ? "a kill" : "a quit"): \(String(describing: stored))")
-            } else {
-                #expect(stored != .some(medium), "a graceful quit left the culled \(medium) row: \(String(describing: stored))")
-            }
+            #expect(stored == .some(medium),
+                    "the row on \(medium) is gone after \(killed ? "a kill" : "a quit"): \(String(describing: stored))")
             switch medium {
             case .hub:
                 #expect(!alice.hubSocketOpen, "alice's hub socket is still open after \(killed ? "the kill" : "the quit")")
@@ -428,13 +426,15 @@ struct AppWorldMediaTests {
         }
     }
 
-    /// A killed app loses what its destination store still buffered: past the flush Alice's
+    /// What the destination store still buffered when the process ends: past the flush Alice's
     /// database holds her route to Bob; Bob announces again, so the newer route is in her
-    /// Transport and its save in the store's buffer (2 s flush); she is killed at once. 5 s later
-    /// the database still holds the older route, as after a SIGKILL. Under the old `kill()` the dead
-    /// process's flush timer wrote the newer one after the kill (review of fix round 5, finding 1).
-    @Test(arguments: AppMedium.allCases)
-    func aKilledAppLosesWhatItsDestinationStoreBuffered(on medium: AppMedium) async throws {
+    /// Transport and its save in the store's buffer (2 s flush); she quits or is killed at once.
+    /// A kill loses it: 5 s later the database still holds the older route, as after a SIGKILL
+    /// (under the old `kill()` the dead process's flush timer wrote the newer one after the kill,
+    /// review of fix round 5, finding 1). Her Mac quit writes it: `.terminating` flushes the store
+    /// before the process ends (AppFeature.swift:1843-1851).
+    @Test(arguments: AppMedium.allCases, [false, true])
+    func aQuitWritesWhatTheStoreBufferedAndAKillLosesIt(on medium: AppMedium, killed: Bool) async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob) = await Self.pair(on: medium)
             await alice.openChat(with: bob)
@@ -456,11 +456,46 @@ struct AppWorldMediaTests {
             #expect(newer.map { n in older.map { n.timeIntervalSince($0) > 0.5 } ?? false } ?? false,
                     "premise: alice learned a newer route to bob (\(String(describing: newer)) after \(String(describing: older)))")
             #expect(buffered == older, "premise: the newer route's save is still buffered: stored \(String(describing: buffered))")
-            await alice.kill()
+            if killed { await alice.kill() } else { await alice.quit() }
             await world.advance(seconds: 5, step: 1)
             let after = await alice.storedRouteLearnedAt(to: bob)
-            #expect(after == older,
-                    "the killed process's buffered save was written after the kill: stored \(String(describing: after)), was \(String(describing: older)), buffered \(String(describing: newer))")
+            if killed {
+                #expect(after == older,
+                        "the killed process's buffered save was written after the kill: stored \(String(describing: after)), was \(String(describing: older)), buffered \(String(describing: newer))")
+            } else {
+                // The date column is stored to the millisecond.
+                #expect(after.map { a in newer.map { abs(a.timeIntervalSince($0)) < 0.002 } ?? false } ?? false,
+                        "the quit did not write the buffered save: stored \(String(describing: after)), buffered \(String(describing: newer))")
+            }
+            #expect(alice.commitsSinceProcessEnded == [],
+                    "the database took commits after the process ended: \(String(describing: alice.commitsSinceProcessEnded))")
+            await world.shutDown()
+        }
+    }
+
+    /// The guard behind every relaunch (`Phone.startNewProcess` checks `commitsSinceProcessEnded`):
+    /// a write that reaches a phone's database after its process ended is seen. After a kill with a
+    /// save still buffered nothing is counted; a write made then on purpose, standing for a dead
+    /// process's leaked work, is (review of fix round 6, finding 3).
+    @Test func aWriteAfterTheProcessEndedIsSeen() async throws {
+        try await withMainSerialExecutor {
+            let (world, alice, bob) = await Self.pair(on: .lan)
+            await alice.openChat(with: bob)
+            await world.advance(seconds: 12)
+            await world.advance(seconds: 1)
+            for id in bob.interfaces(on: .lan) where bob.store.state.connectedInterfaces.contains(id) {
+                await bob.store.send(.node(.client(.announceDeliveryFullOnInterface(id))))
+            }
+            await world.settle()
+            await alice.kill()
+            await world.advance(seconds: 5, step: 1)
+            #expect(alice.commitsSinceProcessEnded == [],
+                    "the dead process wrote: \(String(describing: alice.commitsSinceProcessEnded))")
+            try await alice.database.write { db in
+                try db.execute(sql: "UPDATE \(LearnedDestinationRow.tableName) SET learnedAt = learnedAt")
+            }
+            #expect(alice.commitsSinceProcessEnded?.count == 1,
+                    "a write after the process ended was not seen: \(String(describing: alice.commitsSinceProcessEnded))")
             await world.shutDown()
         }
     }

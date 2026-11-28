@@ -76,7 +76,7 @@ import ReTiCATransport
 //    (lan → listener), with removePaths working.
 //    `orphanKilledBeforeFlush` / `AfterFlush` (review fix round 4, G): the same orphan, but Alice's
 //    app is KILLED 1 s after the send (`Phone.kill`: no endpoint stop, so nothing is culled and
-//    removePaths never runs; `quit()` is graceful), with Bob silent on the first medium and Alice
+//    removePaths never runs), with Bob silent on the first medium and Alice
 //    still on it. A kill loses what the destination store buffered (its flush never runs:
 //    `ProcessClock`, fix round 6). After the flush the database holds the route on the spawned
 //    interface Bob left (asserted, `premise`). Before it, the route Transport holds is still
@@ -95,8 +95,20 @@ import ReTiCATransport
 //    redials first and is `tcpserver:1` in the new process (ids are numbered per process), so the
 //    restored route to Bob names Carol's connection. The tiny orphan is handed to Carol
 //    (`misdelivered`, IS-30) and reaches Bob only by the rediscovery. A link-size orphan is handed
-//    to her too when her redial lands before Alice's other interface is up (seen once, 2000 B
-//    listener → lan, fix round 6): the phase of the redial is not controlled.
+//    to her too when her redial lands before Alice's other interface is up, a phase this row does
+//    not control; `orphanKilledCarolFirst` fixes it (fix round 7): Alice's second medium carries
+//    nothing until Carol's connection is up, and the bound counts from when it does
+//    (`lostFirstRequest`: the resend's first path request cannot be answered then). There every
+//    size goes to Carol (IS-30), and toward the hub the 431 B and 2000 B orphans end Not sent.
+//    `orphanQuitBeforeFlush` / `AfterFlush` (fix round 7): the kill rows' scenario with Alice's
+//    ordinary quit. `Phone.quit()` is the app target's quit: on the Mac `.terminating` (the
+//    store's flush, drafts, ratchet ring; at most 2 s), then the process ends, with no endpoint
+//    stop (AppDelegate.swift:142-148, AppRuntime.swift:300-309, AppFeature.swift:1843-1851; the
+//    only `.endpoint(.stop)` is the person's Disconnect, AppFeature.swift:1944). Before fix round 7
+//    `quit()` sent that stop, which culled the spawned routes: a quit kinder than the product's.
+//    So IS-30 follows ANY Mac quit, as the same cells show (wrapped). The graceful relaunch and
+//    orphan rows above take the first medium before the quit, which culls it in the process, and
+//    pass as before.
 //  - recovery at the send (review I2): `silentLongAgoUnannounced` and `movedUnannounced` are those
 //    two rows with every announce of Bob's on the second medium lost until the send, quiet ones
 //    too (`AppWorld.suppressFullAnnounces(quietToo:)`), and from the send on his full ones only
@@ -315,6 +327,16 @@ import ReTiCATransport
 // lan → listener        orphanKilledAfterFlush      | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
 // listener → hub        orphanKilledReusedConn      | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:REUSE    n/a:REUSE    n/a:REUSE
 // listener → lan        orphanKilledReusedConn      | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:REUSE    n/a:REUSE    n/a:REUSE
+// listener → hub        orphanKilledCarolFirst      | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:REUSE    n/a:REUSE    n/a:REUSE
+// listener → lan        orphanKilledCarolFirst      | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:REUSE    n/a:REUSE    n/a:REUSE
+// listener → hub        orphanQuitBeforeFlush       | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// listener → lan        orphanQuitBeforeFlush       | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// lan → hub             orphanQuitBeforeFlush       | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// lan → listener        orphanQuitBeforeFlush       | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// listener → hub        orphanQuitAfterFlush        | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// listener → lan        orphanQuitAfterFlush        | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// lan → hub             orphanQuitAfterFlush        | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
+// lan → listener        orphanQuitAfterFlush        | run          run          run          | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | n/a:RELAUNCH n/a:RELAUNCH n/a:RELAUNCH | run          run          run
 // hub → listener        silentLongAgoUnannounced    | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
 // hub → lan             silentLongAgoUnannounced    | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
 // listener → hub        silentLongAgoUnannounced    | run          run          run          | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN    | n/a:UNANN    n/a:UNANN    n/a:UNANN
@@ -350,7 +372,7 @@ import ReTiCATransport
 // lan → listener        take                        | run      run
 // lan → listener        silentRecently              | run      run
 //
-// cells: 1428, run: 822 (of which NODE 42), n/a: 606 (PUSH 126, AW 84, CN 24, CNOFF 6, RELAUNCH 204, UNANN 120, WAKE 36, REUSE 6)
+// cells: 1548, run: 876 (of which NODE 42), n/a: 672 (PUSH 126, AW 84, CN 24, CNOFF 6, RELAUNCH 264, UNANN 120, WAKE 36, REUSE 12)
 // legend:
 //   run:NODE: the node (on the hub) is out of Alice's reach, or of an asleep Bob's: Alice's row must be honest, an asleep Bob shows it once if Alice was still sending when he woke; Bob's half of an off NODE cell is n/a (he never comes back).
 //   n/a:PUSH: asleep and registered is crossed only where the SECOND medium is the hub: an asleep iPhone app closes every TCP client socket on `.backgrounded` (`closeHubSockets`, AppFeature.swift:4412-4416), so the hub's slot for it goes dormant and the push hub pushes what it writes for it (`AppWorld.recordPush`); the LAN and the listener have no hub socket to go dormant, so only a route that moves onto the hub can end in a push.
@@ -372,7 +394,8 @@ enum AppTransition: String, CaseIterable, Sendable {
     case listenerOff, listenerPortChanged, bobDisablesEntry, hubEntryDisabled, autoInterfaceOff
     case senderRelaunchesBeforeFlush, senderRelaunchesAfterFlush, senderRelaunchesUnannounced
     case orphanResentBeforeFlush, orphanResentAfterFlush
-    case orphanKilledBeforeFlush, orphanKilledAfterFlush, orphanKilledReusedConn
+    case orphanKilledBeforeFlush, orphanKilledAfterFlush, orphanKilledReusedConn, orphanKilledCarolFirst
+    case orphanQuitBeforeFlush, orphanQuitAfterFlush
     case silentLongAgoUnannounced, movedUnannounced, bobWakesMidSend
 
     /// Which suite runs it.
@@ -386,7 +409,8 @@ enum AppTransition: String, CaseIterable, Sendable {
         case .listenerOff, .listenerPortChanged, .bobDisablesEntry, .hubEntryDisabled, .autoInterfaceOff: .settings
         case .senderRelaunchesBeforeFlush, .senderRelaunchesAfterFlush, .senderRelaunchesUnannounced: .relaunch
         case .orphanResentBeforeFlush, .orphanResentAfterFlush: .orphan
-        case .orphanKilledBeforeFlush, .orphanKilledAfterFlush, .orphanKilledReusedConn: .orphan
+        case .orphanKilledBeforeFlush, .orphanKilledAfterFlush, .orphanKilledReusedConn, .orphanKilledCarolFirst,
+             .orphanQuitBeforeFlush, .orphanQuitAfterFlush: .orphan
         case .silentLongAgoUnannounced, .movedUnannounced, .bobWakesMidSend: .recovery
         }
     }
@@ -394,8 +418,17 @@ enum AppTransition: String, CaseIterable, Sendable {
     /// Alice quits and relaunches in the cell: before her send (`.relaunch`) or after it (`.orphan`).
     var relaunches: Bool { family == .relaunch || family == .orphan }
 
-    /// Alice's process is killed (`Phone.kill`), not quit gracefully, in the cell.
-    var kills: Bool { [.orphanKilledBeforeFlush, .orphanKilledAfterFlush, .orphanKilledReusedConn].contains(self) }
+    /// Alice's process is killed (`Phone.kill`) in the cell.
+    var kills: Bool {
+        [.orphanKilledBeforeFlush, .orphanKilledAfterFlush, .orphanKilledReusedConn, .orphanKilledCarolFirst].contains(self)
+    }
+
+    /// Alice's process ends with the route Bob left still held: killed, or her ordinary quit, with
+    /// no take of the medium before it, so nothing culls the route in her process.
+    var endsHoldingTheRoute: Bool { kills || [.orphanQuitBeforeFlush, .orphanQuitAfterFlush].contains(self) }
+
+    /// A third phone (Carol) dials Alice's listener too.
+    var hasCarol: Bool { [.orphanKilledReusedConn, .orphanKilledCarolFirst].contains(self) }
 
     /// The (first, second) pairs it has rows for.
     var pairs: [AppPair] {
@@ -409,10 +442,10 @@ enum AppTransition: String, CaseIterable, Sendable {
         case .autoInterfaceOff: [AppPair(.lan, .hub), AppPair(.lan, .listener)]
         // Only a culled first medium has a stale database row for the variant to exercise.
         case .senderRelaunchesUnannounced, .orphanResentBeforeFlush, .orphanResentAfterFlush,
-             .orphanKilledBeforeFlush, .orphanKilledAfterFlush:
+             .orphanKilledBeforeFlush, .orphanKilledAfterFlush, .orphanQuitBeforeFlush, .orphanQuitAfterFlush:
             [AppPair(.listener, .hub), AppPair(.listener, .lan), AppPair(.lan, .hub), AppPair(.lan, .listener)]
         // A third phone dials Alice's listener: only the listener's ids can be reused.
-        case .orphanKilledReusedConn: [AppPair(.listener, .hub), AppPair(.listener, .lan)]
+        case .orphanKilledReusedConn, .orphanKilledCarolFirst: [AppPair(.listener, .hub), AppPair(.listener, .lan)]
         default: AppPair.distinct
         }
     }
@@ -572,7 +605,7 @@ enum AppTransitionMatrix {
         if t == .changeNetwork, [.lan, .listener].contains(cell.second) { return .changeNetworkCuts }
         if t == .bobChangesNetwork, cell.recipient == .off { return .recipientQuit }
         if t.relaunches, cell.recipient.asleep { return .relaunch }
-        if t == .orphanKilledReusedConn, cell.recipient != .online { return .reusedConn }
+        if t.hasCarol, cell.recipient != .online { return .reusedConn }
         if [.silentLongAgoUnannounced, .movedUnannounced, .senderRelaunchesUnannounced].contains(t),
            cell.recipient != .online { return .unannounced }
         if t == .bobWakesMidSend, !cell.recipient.asleep { return .wake }
@@ -771,6 +804,16 @@ struct AppTransitionTimers {
     /// and retries after W on the next pass, twice, then goes on the second medium.
     func stale(_ size: AppSize) -> Double { staleRecovery(size) + Self.deliver(second, size) }
 
+    /// No path, and the first path request was lost (nothing could answer it): reference's next
+    /// request comes a path wait later for a link-size message, and for an opportunistic one after
+    /// a path wait and a retry wait (its one pathless try in between); then the next pass.
+    func lostFirstRequest(_ size: AppSize) -> Double {
+        switch size {
+        case .tiny: Self.pathWait + Self.referenceRetryWait + Self.pass
+        case .linkPacket, .resource: Self.pathWait + Self.pass
+        }
+    }
+
     /// The route was culled before the send (a spawned interface that went: a LAN peer, an accepted
     /// listener connection; or an interface removed for good, a disabled hub entry): no path, so the
     /// send asks at once (LXMRouter.py:2105-2108).
@@ -854,6 +897,10 @@ enum AppTransitionKnownIssues {
         "boundary|lan→hub orphanKilledAfterFlush online tiny": ("IS-30", false),
         "boundary|lan→hub orphanKilledBeforeFlush off tiny": ("IS-30", false),
         "boundary|lan→hub orphanKilledBeforeFlush online tiny": ("IS-30", false),
+        "boundary|lan→hub orphanQuitAfterFlush off tiny": ("IS-30", false),
+        "boundary|lan→hub orphanQuitAfterFlush online tiny": ("IS-30", false),
+        "boundary|lan→hub orphanQuitBeforeFlush off tiny": ("IS-30", false),
+        "boundary|lan→hub orphanQuitBeforeFlush online tiny": ("IS-30", false),
         "boundary|lan→listener orphanKilledAfterFlush off tiny": ("IS-30", false),
         "boundary|lan→listener orphanKilledAfterFlush online 2000": ("IS-30", false),
         "boundary|lan→listener orphanKilledAfterFlush online 431": ("IS-30", false),
@@ -862,27 +909,73 @@ enum AppTransitionKnownIssues {
         "boundary|lan→listener orphanKilledBeforeFlush online 2000": ("IS-30", false),
         "boundary|lan→listener orphanKilledBeforeFlush online 431": ("IS-30", false),
         "boundary|lan→listener orphanKilledBeforeFlush online tiny": ("IS-30", false),
+        "boundary|lan→listener orphanQuitAfterFlush off tiny": ("IS-30", false),
+        "boundary|lan→listener orphanQuitAfterFlush online 2000": ("IS-30", false),
+        "boundary|lan→listener orphanQuitAfterFlush online 431": ("IS-30", false),
+        "boundary|lan→listener orphanQuitAfterFlush online tiny": ("IS-30", false),
+        "boundary|lan→listener orphanQuitBeforeFlush off tiny": ("IS-30", false),
+        "boundary|lan→listener orphanQuitBeforeFlush online 2000": ("IS-30", false),
+        "boundary|lan→listener orphanQuitBeforeFlush online 431": ("IS-30", false),
+        "boundary|lan→listener orphanQuitBeforeFlush online tiny": ("IS-30", false),
         "boundary|listener→hub orphanKilledAfterFlush online tiny": ("IS-30", false),
         "boundary|listener→hub orphanKilledBeforeFlush online tiny": ("IS-30", false),
+        "boundary|listener→hub orphanKilledCarolFirst online 2000": ("IS-30", false),
+        "boundary|listener→hub orphanKilledCarolFirst online 431": ("IS-30", false),
+        "boundary|listener→hub orphanKilledCarolFirst online tiny": ("IS-30", false),
         "boundary|listener→hub orphanKilledReusedConn online tiny": ("IS-30", false),
+        "boundary|listener→hub orphanQuitAfterFlush online tiny": ("IS-30", false),
+        "boundary|listener→hub orphanQuitBeforeFlush online tiny": ("IS-30", false),
         "boundary|listener→lan orphanKilledAfterFlush online 2000": ("IS-30", false),
         "boundary|listener→lan orphanKilledAfterFlush online 431": ("IS-30", false),
         "boundary|listener→lan orphanKilledAfterFlush online tiny": ("IS-30", false),
         "boundary|listener→lan orphanKilledBeforeFlush online 2000": ("IS-30", false),
+        "boundary|listener→lan orphanKilledCarolFirst online 2000": ("IS-30", false),
+        "boundary|listener→lan orphanKilledCarolFirst online 431": ("IS-30", false),
+        "boundary|listener→lan orphanKilledCarolFirst online tiny": ("IS-30", false),
         "boundary|listener→lan orphanKilledReusedConn online 2000": ("IS-30", false),
         "boundary|listener→lan orphanKilledReusedConn online 431": ("IS-30", false),
         "boundary|listener→lan orphanKilledReusedConn online tiny": ("IS-30", false),
+        "boundary|listener→lan orphanQuitAfterFlush online 2000": ("IS-30", false),
+        "boundary|listener→lan orphanQuitAfterFlush online 431": ("IS-30", false),
+        "boundary|listener→lan orphanQuitAfterFlush online tiny": ("IS-30", false),
+        "boundary|listener→lan orphanQuitBeforeFlush online 2000": ("IS-30", false),
+        "boundary|listener→lan orphanQuitBeforeFlush online 431": ("IS-30", false),
+        "boundary|listener→lan orphanQuitBeforeFlush online tiny": ("IS-30", false),
         "bound|lan→hub orphanKilledAfterFlush online tiny": ("IS-30", false),
         "bound|lan→hub orphanKilledBeforeFlush online tiny": ("IS-30", false),
+        "bound|lan→hub orphanQuitAfterFlush online tiny": ("IS-30", false),
+        "bound|lan→hub orphanQuitBeforeFlush online tiny": ("IS-30", false),
         "bound|lan→listener orphanKilledAfterFlush online tiny": ("IS-30", false),
         "bound|lan→listener orphanKilledBeforeFlush online tiny": ("IS-30", false),
+        "bound|lan→listener orphanQuitAfterFlush online tiny": ("IS-30", false),
+        "bound|lan→listener orphanQuitBeforeFlush online tiny": ("IS-30", false),
         "bound|listener→hub orphanKilledAfterFlush online tiny": ("IS-30", false),
         "bound|listener→hub orphanKilledBeforeFlush online tiny": ("IS-30", false),
+        "bound|listener→hub orphanKilledCarolFirst online 2000": ("IS-30", false),
+        "bound|listener→hub orphanKilledCarolFirst online 431": ("IS-30", false),
         "bound|listener→hub orphanKilledReusedConn online tiny": ("IS-30", false),
+        "bound|listener→hub orphanQuitAfterFlush online tiny": ("IS-30", false),
+        "bound|listener→hub orphanQuitBeforeFlush online tiny": ("IS-30", false),
         "bound|listener→lan orphanKilledAfterFlush online tiny": ("IS-30", false),
+        "bound|listener→lan orphanKilledCarolFirst online 2000": ("IS-30", false),
+        "bound|listener→lan orphanKilledCarolFirst online 431": ("IS-30", false),
         "bound|listener→lan orphanKilledReusedConn online tiny": ("IS-30", false),
+        "bound|listener→lan orphanQuitAfterFlush online tiny": ("IS-30", false),
+        "bound|listener→lan orphanQuitBeforeFlush online tiny": ("IS-30", false),
+        "inbox|listener→hub orphanKilledCarolFirst online 2000": ("IS-30", false),
+        "inbox|listener→hub orphanKilledCarolFirst online 431": ("IS-30", false),
+        "medium|listener→hub orphanKilledCarolFirst online 2000": ("IS-30", false),
+        "medium|listener→hub orphanKilledCarolFirst online 431": ("IS-30", false),
+        "misdelivered|listener→hub orphanKilledCarolFirst online 2000": ("IS-30", false),
+        "misdelivered|listener→hub orphanKilledCarolFirst online 431": ("IS-30", false),
+        "misdelivered|listener→hub orphanKilledCarolFirst online tiny": ("IS-30", false),
         "misdelivered|listener→hub orphanKilledReusedConn online tiny": ("IS-30", false),
+        "misdelivered|listener→lan orphanKilledCarolFirst online 2000": ("IS-30", false),
+        "misdelivered|listener→lan orphanKilledCarolFirst online 431": ("IS-30", false),
+        "misdelivered|listener→lan orphanKilledCarolFirst online tiny": ("IS-30", false),
         "misdelivered|listener→lan orphanKilledReusedConn online tiny": ("IS-30", false),
+        "outcome|listener→hub orphanKilledCarolFirst online 2000": ("IS-30", false),
+        "outcome|listener→hub orphanKilledCarolFirst online 431": ("IS-30", false),
     ]
 
     static func issue(_ description: String, _ clause: AppTransitionClause) -> (text: String, intermittent: Bool)? {
@@ -891,7 +984,7 @@ enum AppTransitionKnownIssues {
     }
 
     static let texts: [String: String] = [
-        "IS-30": "IS-30: after a KILLED process (no endpoint stop, so no cull and no removePaths), the relaunched app restores a route on a spawned interface that no longer exists (an AutoInterface peer `auto:`, an accepted listener connection `tcpserver:N`): ReTiCA Transport.swift:2804-2840 (`.destinationsLoaded` -> `restoreLearned`, :2852-2863) drops only expired, future-dated and superseded rows, never one whose interface is absent. The launch resend of an orphan (AppFeature.swift:2017-2021, :4560-4596) then sends on it with no Send gate and no chat-open path request: a tiny opportunistic copy is rediscovered only at its third attempt (Delivered 17-23 s after the relaunch against a 4-9 s bound), and where the `tcpserver:` id was reissued in the new process to another peer (Carol), the copy is handed to that peer. Reference RNS 1.6.0 loads the path table only with transport enabled and drops an entry whose receiving interface is absent (Transport.py:534-581; :555, :565, :581), so it would ask at once. Fix (ruling S26, stale-route Task 11d): drop restored routes on spawned interfaces at load; these cells are unwrapped against the fixed snapshot.",
+        "IS-30": "IS-30: after ANY Mac quit (`.terminating`, AppFeature.swift:1843-1851: no endpoint stop) as after a kill, a crash or a power loss, nothing culls the routes on spawned interfaces and removePaths never runs (the only `.endpoint(.stop)` is the person's Disconnect, AppFeature.swift:1944), so the relaunched app restores a route on a spawned interface that no longer exists (an AutoInterface peer `auto:`, an accepted listener connection `tcpserver:N`): ReTiCA Transport.swift:2804-2840 (`.destinationsLoaded` -> `restoreLearned`, :2852-2863) drops only expired, future-dated and superseded rows, never one whose interface is absent. The launch resend of an orphan (AppFeature.swift:2017-2021, :4560-4596) then sends on it with no Send gate and no chat-open path request: a tiny opportunistic copy is rediscovered only at its third attempt (Delivered 17-23 s after the relaunch against a 4-9 s bound), and where the `tcpserver:` id was reissued in the new process to another peer (Carol), the copy is handed to that peer; when her connection is the relaunched app's first interface and the second medium is the hub, a link-size orphan is never delivered at all (Not sent: the restored 0-hop route on her live connection is not replaced by the hub's 1-hop path, as observed). Reference RNS 1.6.0 loads the path table only with transport enabled and drops an entry whose receiving interface is absent (Transport.py:534-581; :555, :565, :581), so it would ask at once. Fix (ruling S26, stale-route Task 11d): drop restored routes on spawned interfaces at load; these cells are unwrapped against the fixed snapshot.",
     ]
 }
 
@@ -1046,7 +1139,7 @@ enum AppTransitionScenario {
                               dialsListenerOf: media.contains(.listener) ? "alice" : nil)
         // The reused-id row: Carol's app dials Alice's listener too, launched after Bob, so in
         // Alice's first process Bob's connection is `tcpserver:1` and Carol's `tcpserver:2`.
-        let carol = cell.transition == .orphanKilledReusedConn
+        let carol = cell.transition.hasCarol
             ? world.phone("carol", usesPropagationNode: false, platform: .iOS, pushRegistered: false,
                           periodicSync: false, onLAN: false, onHub: false, dialsListenerOf: "alice")
             : nil
@@ -1157,8 +1250,16 @@ enum AppTransitionScenario {
             // its routes are culled before the send.
             return timers.culled(cell.size)
         case .bobWakesMidSend: return timers.woken(cell.size)
+        case .orphanKilledCarolFirst:
+            // Counted from when the second medium is back. Its first path request went out at the
+            // resend, on Carol's connection while the second carried nothing, so it is lost; the
+            // next is reference's: a link-size copy asks again a path wait later (7 s), an
+            // opportunistic one makes its one pathless try then and asks again a retry wait
+            // after that (LXMRouter.py:1776-1781, :2737-2741, `MAX_PATHLESS_TRIES` = 1).
+            return timers.lostFirstRequest(cell.size)
         case .orphanResentBeforeFlush, .orphanResentAfterFlush,
-             .orphanKilledBeforeFlush, .orphanKilledAfterFlush, .orphanKilledReusedConn:
+             .orphanKilledBeforeFlush, .orphanKilledAfterFlush, .orphanKilledReusedConn,
+             .orphanQuitBeforeFlush, .orphanQuitAfterFlush:
             // Counted from the relaunch: the first interface up (the resend's trigger), then a send
             // with no path (the cull deleted its row; after a kill, reference drops a loaded path
             // whose interface is absent, RNS 1.6.0 Transport.py:555, :565, :581), which asks at once.
@@ -1280,7 +1381,8 @@ enum AppTransitionScenario {
         // The transition, up to the send.
         switch cell.transition {
         case .orphanResentBeforeFlush, .orphanResentAfterFlush, .orphanKilledBeforeFlush, .orphanKilledAfterFlush,
-             .orphanKilledReusedConn: break  // `runOrphan`, above
+             .orphanKilledReusedConn, .orphanKilledCarolFirst, .orphanQuitBeforeFlush, .orphanQuitAfterFlush:
+            break  // `runOrphan`, above
         case .changeNetwork: world.changeNetwork(alice)
         case .bobChangesNetwork: world.changeNetwork(bob)
         case .take: await world.take(alice, offOf: first)
@@ -1761,7 +1863,12 @@ enum AppTransitionScenario {
         let description = cell.testDescription
         let online = cell.recipient == .online
         let killed = cell.transition.kills
-        let afterFlush = [.orphanResentAfterFlush, .orphanKilledAfterFlush, .orphanKilledReusedConn].contains(cell.transition)
+        // Killed, or quit with nothing culled first (the `orphanQuit…` rows): the route Bob left is
+        // still held when the process ends.
+        let holding = cell.transition.endsHoldingTheRoute
+        let carolFirst = cell.transition == .orphanKilledCarolFirst
+        let afterFlush = [.orphanResentAfterFlush, .orphanKilledAfterFlush, .orphanKilledReusedConn,
+                          .orphanKilledCarolFirst, .orphanQuitAfterFlush].contains(cell.transition)
         let flush = seconds(DestinationStoreTuning().flushInterval)
         // The reused-id row: Carol (made in `build`) dials Alice's listener after Bob.
         let carol = net.carol
@@ -1823,10 +1930,11 @@ enum AppTransitionScenario {
 
         let stored: AppMedium??
         let atQuit: String?
-        if killed {
-            // Bob left the first medium unseen; 1 s after the send Alice's app is killed, before
-            // anything culls the route: its row is in the database (after the flush) or in the
-            // destination store's buffer, which dies with the process (before it).
+        if holding {
+            // Bob left the first medium unseen; 1 s after the send Alice's app is killed, or she
+            // quits it, before anything culls the route: its row is in the database (after the
+            // flush) or in the destination store's buffer (before it), which a kill loses and her
+            // Mac quit's `.terminating` writes.
             await world.advance(seconds: 1)
             stored = await alice.storedRouteMedium(to: bob)
             atQuit = try await row()?.status
@@ -1839,15 +1947,15 @@ enum AppTransitionScenario {
                           "premise: at the kill alice's database holds the \(first.rawValue) route bob left: \(killStored)")
                 }
             } else if let live {
-                // The other side of the flush: the route Transport holds is still only buffered,
-                // so the kill loses it, and the database holds an older row (or none).
+                // The other side of the flush: the route Transport holds is still only buffered
+                // (a kill loses it; a quit writes it), and the database holds an older row or none.
                 check(storedAt.map { live.timeIntervalSince($0) > 0.001 } ?? true, .premise, description,
-                      "premise: at the kill alice's database does not yet hold the route Transport holds (buffered): stored \(killStored), \(storedAt.map { String(format: "%.1f", live.timeIntervalSince($0)) } ?? "no row") s older")
+                      "premise: at the end of the process alice's database does not yet hold the route Transport holds (buffered): stored \(killStored), \(storedAt.map { String(format: "%.1f", live.timeIntervalSince($0)) } ?? "no row") s older")
             }
-            print("KILLED \(description) live \(alice.store.state.node.client.endpoint.transport.learned[bob.address]?.interfaceID.rawValue ?? "none") stored \(killStored) storedOlderBy \(live.flatMap { l in storedAt.map { String(format: "%.1f", l.timeIntervalSince($0)) } } ?? "n/a")")
+            print("\(killed ? "KILLED" : "QUIT") \(description) live \(alice.store.state.node.client.endpoint.transport.learned[bob.address]?.interfaceID.rawValue ?? "none") stored \(killStored) storedOlderBy \(live.flatMap { l in storedAt.map { String(format: "%.1f", l.timeIntervalSince($0)) } } ?? "n/a")")
             check(atQuit == MessageStatus.sending, .resent, description,
-                  "premise: alice is killed before her row decides: \(label(atQuit))")
-            await alice.kill()
+                  "premise: alice's process ends before her row decides: \(label(atQuit))")
+            if killed { await alice.kill() } else { await alice.quit() }
         } else {
             // The first medium goes at Alice; she quits once the cull's database work is done.
             await world.advance(seconds: 1)
@@ -1862,9 +1970,18 @@ enum AppTransitionScenario {
             await alice.quit()
         }
         let storedText = stored.map { $0?.rawValue ?? "other" } ?? "none"
-        await world.advance(seconds: 5, step: 5)
+        // 6 s, not 5: Bob's slot redials Alice's listener every 5 s after her close (refused while
+        // she is down), so a relaunch at 5 s would tie with his redial at the same virtual instant,
+        // and the order of the two was decided by scheduling (fix round 7: lan → listener cells
+        // flipped between runs). At 6 s his redial is refused at 5 s and lands at 10 s, 4 s after
+        // the relaunch, inside `upAfterLaunch(.listener)` (5 s), in every run.
+        await world.advance(seconds: 6, step: 6)
 
         // The relaunch. Nobody opens the chat.
+        // Carol first (review of fix round 6, finding 2): Alice's second medium carries nothing
+        // until Carol's redial of her listener is up, so the orphan resend, at the app's first
+        // `interfaceConnected`, meets Carol's connection first, whatever the redial phase.
+        if carolFirst { world.silence(alice, on: second) }
         alice.startNewProcess()
         let launchedAt = world.elapsed
         let launchControl = world.controlMark(of: alice)
@@ -1874,7 +1991,18 @@ enum AppTransitionScenario {
         let relaunched = appMedium(await alice.routeMedium(to: bob))
         let launchRoute = alice.store.state.node.client.endpoint.transport.learned[bob.address]?.interfaceID.rawValue ?? "none"
         check(relaunched != first, .boundary, description,
-              "the relaunched app's route to bob is not on the \(killed ? "absent" : "culled") \(first.rawValue) (reference drops a loaded path whose interface is absent): \(launchRoute)")
+              "the relaunched app's route to bob is not on the \(holding ? "absent" : "culled") \(first.rawValue) (reference drops a loaded path whose interface is absent): \(launchRoute)")
+        // The bound counts from the relaunch, or, Carol first, from when the second medium is back.
+        var boundFrom = launchedAt
+        if carolFirst {
+            let carolUp = await wait(world, upTo: 15, until: {
+                alice.store.state.connectedInterfaces.contains(InterfaceID("tcpserver:1"))
+            })
+            check(carolUp && alice.connectedInterfaces(on: second).isEmpty, .premise, description,
+                  "premise: carol's redial is alice's first interface up after the relaunch, before the \(second.rawValue): carol up \(carolUp), \(second.rawValue) up \(!alice.connectedInterfaces(on: second).isEmpty)")
+            boundFrom = world.elapsed
+            world.restore(alice, on: second)
+        }
         let bound = online
             ? bound(cell, timers)
             : AppTransitionTimers.upAfterLaunch(.hub) + timers.stored(cell.size)
@@ -1902,7 +2030,7 @@ enum AppTransitionScenario {
         let resentHash = try await row()?.messageHash
         let changes = alice.statusChanges(of: hash) + (resentHash.map { alice.statusChanges(of: $0) } ?? [])
         let reachedAt = changes.first { $0.status == goal && $0.at >= launchedAt }?.at
-        let took = reachedAt.map(sinceLaunch)
+        let took = reachedAt.map { seconds($0 - boundFrom) }
         let media = world.arrivalMedia(of: bob, since: mark)
 
         if online {
@@ -1921,7 +2049,7 @@ enum AppTransitionScenario {
         let before = world.pathRequests(by: alice, for: bob.address, since: control).filter { $0 < launchedAt }
         let toCarol = carol.map { world.packets(for: bob.address, reaching: $0, since: carolMark) } ?? 0
         let listenerConns = alice.store.state.connectedInterfaces.map(\.rawValue).filter { $0.hasPrefix("tcpserver:") }.sorted()
-        print("ORPHAN \(description) \(killed ? "killed" : "quit") launchRoute \(launchRoute) carol \(toCarol) conns \(listenerConns) age \(String(format: "%.1f", age)) routeAtSend \(routeAtSend?.rawValue ?? "none") stored \(storedText) atQuit \(label(atQuit)) at launch \(relaunched?.rawValue ?? "none") up \(upAt.map { String(format: "%.0f", sinceLaunch($0)) } ?? "never") resent \(resentHash.map { $0 != hash } ?? false) chatOpened \(chatOpened) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) row \(label(status)) failedSeen \(failedSeen) media \(media.map(\.rawValue).sorted()) rows \(rows) held \(mostHeld) accepted \(accepted.count) requests \(requests.map { Int(sinceLaunch($0)) }) before \(before.map { Int(sinceLaunch($0)) })")
+        print("ORPHAN \(description) \(killed ? "killed" : holding ? "quit-holding" : "quit-after-take") launchRoute \(launchRoute) carol \(toCarol) conns \(listenerConns) age \(String(format: "%.1f", age)) routeAtSend \(routeAtSend?.rawValue ?? "none") stored \(storedText) atQuit \(label(atQuit)) at launch \(relaunched?.rawValue ?? "none") up \(upAt.map { String(format: "%.0f", sinceLaunch($0)) } ?? "never") resent \(resentHash.map { $0 != hash } ?? false) chatOpened \(chatOpened) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) row \(label(status)) failedSeen \(failedSeen) media \(media.map(\.rawValue).sorted()) rows \(rows) held \(mostHeld) accepted \(accepted.count) requests \(requests.map { Int(sinceLaunch($0)) }) before \(before.map { Int(sinceLaunch($0)) })")
 
         check(resentHash != nil && resentHash != hash && !chatOpened, .resent, description,
               "the app resent the orphan at launch (rebuilt under a new hash: \(resentHash.map { $0 != hash } ?? false)) with no chat open (\(chatOpened ? "opened" : "not opened"))")
@@ -2223,7 +2351,8 @@ enum AppTransitionScenario {
 /// (review fix round 4, G: IS-30).
 @MainActor @Suite(.serialized) struct AppTransitionsOrphanKilledFromListener {
     @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .listener,
-                                               only: [.orphanKilledBeforeFlush, .orphanKilledAfterFlush, .orphanKilledReusedConn]))
+                                               only: [.orphanKilledBeforeFlush, .orphanKilledAfterFlush, .orphanKilledReusedConn,
+                                                      .orphanKilledCarolFirst]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
     }
@@ -2232,6 +2361,23 @@ enum AppTransitionScenario {
 /// Alice's orphan after her app was KILLED, the first medium the LAN (review fix round 4, G: IS-30).
 @MainActor @Suite(.serialized) struct AppTransitionsOrphanKilledFromLAN {
     @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .lan, only: [.orphanKilledBeforeFlush, .orphanKilledAfterFlush]))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+}
+
+/// Alice's orphan after her ordinary Mac QUIT (`.terminating`, no endpoint stop), the first medium
+/// the listener (review of fix round 6, finding 1: IS-30 on any Mac quit).
+@MainActor @Suite(.serialized) struct AppTransitionsOrphanQuitFromListener {
+    @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .listener, only: [.orphanQuitBeforeFlush, .orphanQuitAfterFlush]))
+    func transition(_ cell: AppTransitionCell) async throws {
+        try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
+    }
+}
+
+/// Alice's orphan after her ordinary Mac QUIT, the first medium the LAN.
+@MainActor @Suite(.serialized) struct AppTransitionsOrphanQuitFromLAN {
+    @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .lan, only: [.orphanQuitBeforeFlush, .orphanQuitAfterFlush]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
     }
