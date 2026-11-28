@@ -2202,15 +2202,19 @@ final class AppWorld {
 
     /// Returns when nothing in the world is still going (see AppWorldQuiet.swift): no store has done
     /// anything the world sees for `WorldActivity.idleTurns` turns, no stamp search runs, and every
-    /// phone's database has finished what it was asked (a barrier write on each, then quiet again,
-    /// until a round in which nothing changed).
+    /// phone's database has finished what it was asked. A round: quiet, a barrier on each database,
+    /// quiet, a barrier again; the round is the last when no statement ran on any database, no
+    /// driver was called and no action was reduced in it. The barriers are synchronous, so while one
+    /// waits nothing on the main queue can ask the database for more: the second one sees every
+    /// statement asked for before it (`Phone.statementCount`).
     func quiet() async {
         while true {
             await activity.quiet(seen: { self.driverFingerprint() })
             let mark = driverFingerprint()
             let before = activity.count
-            for phone in phones { _ = try? await phone.database.barrierWriteWithoutTransaction { _ in } }
+            for phone in phones { phone.waitForDatabase() }
             await activity.quiet(seen: { self.driverFingerprint() })
+            for phone in phones { phone.waitForDatabase() }
             if driverFingerprint() == mark, activity.count == before { return }
         }
     }
@@ -2231,7 +2235,7 @@ final class AppWorld {
                     &+ UInt64(listener.stops.value) &+ UInt64(listener.listens.value)
             }
         }
-        for phone in phones { total &+= UInt64(phone.commitCount) }
+        for phone in phones { total &+= UInt64(phone.commitCount) &+ UInt64(phone.statementCount) }
         return total
     }
 
@@ -2986,6 +2990,18 @@ final class Phone {
     /// Commits to this phone's database so far (`AppWorld.quiet` watches it change).
     var commitCount: Int { commitCounter.commits.value.count }
 
+    /// SQL statements run on this phone's database so far, reads included (its trace).
+    var statementCount: Int { statements.value }
+    private let statements = LockIsolated(0)
+
+    /// Block until the database has done everything asked of it so far (a synchronous barrier).
+    func waitForDatabase() { Phone.barrier(database) }
+
+    /// A plain function, so the synchronous `barrierWriteWithoutTransaction` is the one called.
+    private nonisolated static func barrier(_ database: any DatabaseWriter) {
+        try? database.barrierWriteWithoutTransaction { _ in }
+    }
+
     /// Commits to this phone's database since its last process ended, with the tables each touched;
     /// nil while a process runs. A dead process writes nothing, so this stays empty.
     var commitsSinceProcessEnded: [[String]]? {
@@ -3075,6 +3091,11 @@ final class Phone {
         self.statusWatcher = StatusWatcher(clock: world.clock, epoch: world.epochInstant)
         database.add(transactionObserver: statusWatcher, extent: .databaseLifetime)
         database.add(transactionObserver: commitCounter, extent: .databaseLifetime)
+        // Every statement, reads included, is database work `AppWorld.quiet` sees.
+        let statements = statements
+        try? database.writeWithoutTransaction { db in
+            db.trace { _ in statements.withValue { $0 += 1 } }
+        }
         self.current = makeStore()
     }
 
