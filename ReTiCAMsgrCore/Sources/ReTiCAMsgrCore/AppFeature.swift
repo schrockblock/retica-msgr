@@ -712,11 +712,14 @@ public struct AppFeature {
             // No TCP client yet: `syncEndpointNodes` builds one slot per enabled node entry at
             // launch and connect (amendment A8). Use the LXMF library default stamp cost — one
             // constant that is both advertised in the node announce and enforced on inbound offers.
-            self.node = LXMFServiceNode.State(
+            var node = LXMFServiceNode.State(
                 identity: identity,
                 endpoint: TransportEndpoint.State(),
                 targetStampCost: LXMFPropagation.defaultPropagationStampCost
             )
+            // Reference's 1 MB delivery limit is raised for original-quality images (AppDeliveryLimit).
+            node.client.deliveryTransferLimitKB = AppDeliveryLimit.kilobytes
+            self.node = node
             self.push = PushFeature.State(
                 identity: identity, bundleID: bundleID, environment: pushEnvironment, storage: pushStorage,
                 keychainService: SharedIdentityLocation.service,
@@ -3865,28 +3868,6 @@ public struct AppFeature {
                 let clamped = min(max(fraction, 0), 1)
                 state.outgoingProgress[hex] = max(state.outgoingProgress[hex] ?? 0, clamped)
                 return .none
-
-            case let .node(.client(.delegate(.propagationRefused(hash, reason)))):
-                // The propagated copy was never sent; the direct copy decides the message. Recorded
-                // for the Info sheet so "stored" never arriving has an explanation.
-                let hex = hash.hexString
-                // Optional on purpose: the column is `String?`, and structured-queries' update
-                // subscript takes an optional expression (the `milestoneAt: Date?` pattern).
-                let text: String?
-                switch reason {
-                case .tooLargeForNode: text = PropagationRefusal.tooLargeForNode
-                }
-                let openPeer = state.openPeerHex
-                return .run { [database] send in
-                    try await database.write { db in
-                        try Message.where { $0.messageHash.eq(hex) && $0.isOutgoing }
-                            .update { $0.propagationRefused = text }
-                            .execute(db)
-                    }
-                    if let openPeer {
-                        try await reloadThread(database, openPeer, send)
-                    }
-                }
 
             case let .cancelSendTapped(id):
                 // Only our own message, still sending, with a hash the node can act on.

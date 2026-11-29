@@ -370,7 +370,7 @@ private let pushResponse = Data("register-response".utf8)
         if case .node(.client(.endpoint(.identifyOverLink(linkID: pushLink, identity: let identity)))) = action { return identity == me }
         return false
     }
-    await store.receive { if case .node(.client(.endpoint(.sendRequestOverLink(linkID: pushLink, path: "/register", data: pushRequest)))) = $0 { return true }; return false }
+    await store.receive { if case .node(.client(.endpoint(.sendRequestOverLink(linkID: pushLink, path: "/register", data: pushRequest, _)))) = $0 { return true }; return false }
     await store.send(.node(.client(.endpoint(.delegate(.responseReceived(linkID: pushLink, requestID: Data(), data: pushResponse))))))
     await store.receive { if case .node(.client(.endpoint(.closeLink(linkID: pushLink)))) = $0 { return true }; return false }
     await store.receive(.push(.registrationResponse(.success(pushResponse))))

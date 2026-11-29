@@ -159,7 +159,6 @@ public struct SendTrace: Reducer {
                 case let .sendPropagatedPacket(linkID, packed, hash):
                     return "sendPropagatedPacket msg=\(h(hash)) link=\(h(linkID)) bytes=\(packed.count)"
                 case let .propagationFallbackDue(hash): return "propagationFallbackDue msg=\(h(hash))"
-                case let .propagationRefused(hash, reason): return "propagationRefused msg=\(h(hash)) reason=\(reason)"
                 case let .deliveryConfirmed(hash): return "deliveryConfirmed msg=\(h(hash))"
                 case let .propagationAccepted(hash): return "propagationAccepted msg=\(h(hash))"
                 case let .deliveryFailed(hash): return "deliveryFailed msg=\(h(hash))"
