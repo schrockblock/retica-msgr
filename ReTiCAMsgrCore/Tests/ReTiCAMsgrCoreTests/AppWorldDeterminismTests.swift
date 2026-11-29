@@ -57,10 +57,11 @@ struct AppWorldDeterminismTests {
     }
 
     /// A phone whose hub dial and listener dial both wait has both answered in one pass, in the
-    /// order of their keys, in every world.
+    /// order of their keys, in every world. Two keys: unsorted, a world is still in key order half
+    /// the time, so this runs 16 worlds (review F-7b: the mutation then passes 1 time in 2^16).
     @Test func aPhonesWaitingDialsAreAnsweredInKeyOrder() async throws {
         try await withMainSerialExecutor {
-            for _ in 0..<Self.worlds {
+            for _ in 0..<16 {
                 let world = AppWorld()
                 let alice = world.phone("alice", listens: true)
                 let bob = world.phone("bob", dialsListenerOf: "alice")
@@ -118,27 +119,42 @@ struct AppWorldDeterminismTests {
             .first { $0.testDescription == Self.sensitive })
     }
 
-    /// The cell's record (`AppRunRecord`), run once.
-    static func record(_ cell: AppTransitionCell) async throws -> [String] {
+    /// The cell's record (`AppRunRecord`), run once, and the longest unseen chain of its worlds.
+    static func record(_ cell: AppTransitionCell) async throws -> (lines: [String], longest: Int) {
         let sink = LockIsolated<[String]>([])
+        let longest = LockIsolated(0)
         _ = try await AppRunRecord.$sink.withValue(sink) {
-            try await AppTransitionScenario.run(cell)
+            try await AppRunRecord.$longest.withValue(longest) {
+                try await AppTransitionScenario.run(cell)
+            }
         }
-        return sink.value
+        return (sink.value, longest.value)
     }
 
     /// Repeating is not being complete: under one serial order a quiet that cuts work short cuts it
-    /// the same way every run (review F-1). A quiet eight times as long would let cut work land in
-    /// its own instant, so the record would differ. The sensitive cell, at `idleTurns` and at
-    /// 8 × `idleTurns`, must write, dial and come up at the same times and print the same lines.
+    /// the same way every run (review F-1). The sensitive cell, at `idleTurns` and at 8 × `idleTurns`,
+    /// must write, dial and come up at the same times and print the same lines. What this catches,
+    /// measured (AppWorldQuiet.swift, guard (b)): a cut that changes what is carried. A quiet cut
+    /// short (`idleTurns = 1`) gave identical records at 1 and 8 turns, because the world repeats
+    /// its passes until nothing changes; this test catches that only through the tripwire, guard
+    /// (a), in its 8-turn run.
+    /// It also guards the jump past the window (ruling S34, review F-6): in the long run every
+    /// chain up to 8 × `idleTurns` acts inside a window and is measured whole, so the longest is
+    /// checked against the base count, half of `idleTurns`. A chain that has grown past one normal
+    /// quiet (cut there, and read short or not at all) fails here.
     @Test func aLongerQuietChangesNothing() async throws {
         try await withMainSerialExecutor {
             let cell = try Self.sensitiveCell()
             let counts = [WorldActivity.idleTurns, 8 * WorldActivity.idleTurns]
             var records: [[String]] = []
+            var longest: [Int] = []
             for turns in counts {
-                records.append(try await WorldActivity.$turns.withValue(turns) { try await Self.record(cell) })
+                let run = try await WorldActivity.$turns.withValue(turns) { try await Self.record(cell) }
+                records.append(run.lines)
+                longest.append(run.longest)
             }
+            #expect(longest[1] * 2 < WorldActivity.idleTurns,
+                    "in the run at \(counts[1]) turns a chain stayed unseen for \(longest[1]) turns: at \(WorldActivity.idleTurns) it would be cut, or within \(WorldActivity.idleTurns - longest[1]) turns of it")
             let first = records[0]
             #expect(first.contains { $0.hasPrefix("ORPHAN \(Self.sensitive)") }, "the cell ran to its ORPHAN line")
             #expect(first.contains { $0.hasPrefix("PORT alice") }, "the world recorded what alice did")
@@ -169,6 +185,46 @@ struct AppWorldDeterminismTests {
                 withKnownIssue("the tripwire's own Issue") {
                     activity.reportLongChain()
                 }
+            }
+            await world.shutDown()
+        }
+    }
+
+    /// The tripwire measures a chain that ends in a database access (review of 5d290b1, F-1: the
+    /// app's commonest chain shape, which S32 left out). A main-queue chain of `n` unseen yields and
+    /// then a GRDB write:
+    ///  - n = 10: the write lands inside the quiet, and the chain is measured as half the quiet or
+    ///    more, so the tripwire fires, as it does for a chain that ends in a noted act.
+    ///  - n = 40: longer than both windows of one `AppWorld.quiet()` (2 × 16), so the quiet returns
+    ///    with the write still pending, the same way every run. That must not pass silently: the
+    ///    next settle's quiet sees the write land and measures the rest of the chain (40 - 32 turns
+    ///    and the write's latency), which fires the tripwire.
+    @Test(arguments: [10, 40])
+    func aChainEndingInADatabaseWriteIsMeasured(yields n: Int) async throws {
+        await withMainSerialExecutor {
+            let world = AppWorld()
+            let alice = world.phone("alice")
+            let database = alice.database
+            let done = LockIsolated(false)
+            Task { @MainActor in
+                for _ in 0..<n { await Task.yield() }
+                try? await database.write { db in
+                    try db.execute(sql: "CREATE TABLE IF NOT EXISTS chainProbe(x)")
+                    done.setValue(true)
+                }
+            }
+            await world.quiet()
+            if n <= 2 * WorldActivity.turns {
+                #expect(done.value, "a write \(n) turns down a chain had not landed when the quiet returned")
+            } else {
+                #expect(!done.value, "premise: a chain of \(n) turns is longer than one quiet")
+                await world.settle()
+                #expect(done.value, "the write never landed")
+            }
+            #expect(world.activity.longestUnseen * 2 >= WorldActivity.turns,
+                    "the chain ending in a write was measured at \(world.activity.longestUnseen) of \(WorldActivity.turns) turns")
+            withKnownIssue("the tripwire's own Issue") {
+                world.activity.reportLongChain()
             }
             await world.shutDown()
         }

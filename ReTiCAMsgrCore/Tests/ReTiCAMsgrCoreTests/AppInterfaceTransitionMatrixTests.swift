@@ -1960,14 +1960,15 @@ enum AppTransitionScenario {
             // listener (Bob is silent there, so any listener connection is Carol's), or Carol's is
             // not up by the end. The Carol-first order is `orphanKilledCarolFirst`.
             // The log is sampled at every pass, so two seen at one pass share an instant and their
-            // order is not known: that is its own outcome (an `ORDER … same-pass` line), neither a
-            // pass of the pin nor a failure. Not seen in any run (fix round 2, S32).
+            // order is unknown: a tie is not Bob first, so it fails the premise, with its own
+            // message (ruling S33; the S31 defect produces exactly that toward the hub, +0 s each).
             let ups = world.interfaceUpLog(of: alice, since: launchedAt)
             let secondUp = ups.first { alice.medium(of: $0.id) == second }?.at
             let carolUp = ups.first { alice.medium(of: $0.id) == .listener }?.at
             func at(_ d: Duration?) -> String { d.map { String(format: "%.0f", sinceLaunch($0)) } ?? "never" }
             if let s = secondUp, let c = carolUp, s == c {
-                AppRunRecord.line("ORDER \(description) same-pass: alice's \(second.rawValue) and carol's redial were seen up at one pass, +\(at(s)) s; who was first is not known")
+                check(false, .premise, description,
+                      "premise: bob reconnects first: tie: order unknown within one pass: alice's \(second.rawValue) and carol's redial were both first seen up at +\(at(s)) s")
             } else {
                 check(secondUp.map { s in carolUp.map { s < $0 } ?? true } ?? false, .premise, description,
                       "premise: bob reconnects first: alice's \(second.rawValue) is up after the relaunch before carol's redial of her listener: \(second.rawValue) at +\(at(secondUp)) s, carol at +\(at(carolUp)) s")

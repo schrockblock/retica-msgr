@@ -2263,7 +2263,9 @@ final class AppWorld {
     /// passes 300 µs apart in real time, and what was still in flight then ran after the clock had
     /// moved on (review F-1, the same defect as in ReTiCA's `MessagingWorld`).
     func settle() async {
+        let watch = OuterWatchdog("AppWorld.settle()")
         while true {
+            watch.check()
             await quiet()
             let carried = await carry()
             await drain()
@@ -2285,16 +2287,25 @@ final class AppWorld {
     /// waits nothing on the main queue can ask the database for more: the second one sees every
     /// statement asked for before it (`Phone.statementCount`).
     func quiet() async {
+        let watch = OuterWatchdog("AppWorld.quiet()")
+        let database = DatabaseView(
+            statements: { self.databaseFingerprint() },
+            inFlight: { self.databaseWork.inFlight },
+            mark: { self.databaseWork.post(on: self.phones.map(\.database)) })
         while true {
-            await activity.quiet(seen: { self.driverFingerprint() }, database: { self.databaseFingerprint() })
+            watch.check()
+            await activity.quiet(seen: { self.driverFingerprint() }, database: database)
             let mark = driverFingerprint()
             let before = activity.count
             for phone in phones { phone.waitForDatabase() }
-            await activity.quiet(seen: { self.driverFingerprint() }, database: { self.databaseFingerprint() })
+            await activity.quiet(seen: { self.driverFingerprint() }, database: database)
             for phone in phones { phone.waitForDatabase() }
             if driverFingerprint() == mark, activity.count == before { return }
         }
     }
+
+    /// The phones' database work on GRDB's queues: accesses in flight and markers (`DatabaseWork`).
+    let databaseWork = DatabaseWork()
 
     /// A number that changes whenever a driver of the world is called or a phone's database takes a
     /// commit: what each store wrote, dialed, closed, sent on the LAN or its listener.
@@ -2312,7 +2323,8 @@ final class AppWorld {
                     &+ UInt64(listener.stops.value) &+ UInt64(listener.listens.value)
             }
         }
-        return total &+ databaseFingerprint()
+        // An access issued is the main queue acting, though nothing has run on the database yet.
+        return total &+ databaseFingerprint() &+ databaseWork.issued.value
     }
 
     /// The part of `driverFingerprint` that the phones' databases change on GRDB's own queue.
@@ -2542,6 +2554,8 @@ final class AppWorld {
         await settle()
         recordRun()
         print("QUIET longestUnseen \(activity.longestUnseen) of \(WorldActivity.turns)")
+        let chain = activity.longestUnseen
+        AppRunRecord.longest?.withValue { $0 = max($0, chain) }
         activity.reportLongChain()
         for port in ports { port.online = false }
         for phone in phones { phone.cleanUp() }
@@ -3057,7 +3071,7 @@ final class StatusWatcher: TransactionObserver, @unchecked Sendable {
 final class Phone {
     let name: String
     let identity: Identity
-    let database: any DatabaseWriter
+    let database: CountedDatabase
     let pushStorage: PushStorage
     /// The Keychain: the own ratchet ring, the tunnel identity and the MeshCore key live here.
     let keychain: InMemoryKeychain
@@ -3190,7 +3204,8 @@ final class Phone {
         self.onLAN = onLAN
         self.name = name
         self.identity = Identity()
-        self.database = try! AppDatabase.makeInMemory()
+        // Counted, so the world's quiet knows when an access is in flight (`CountedDatabase`).
+        self.database = CountedDatabase(try! AppDatabase.makeInMemory(), work: world.databaseWork)
         self.pushStorage = .temporary()
         self.keychain = InMemoryKeychain()
         let folder = FileManager.default.temporaryDirectory.appending(path: "AppWorld-\(name)-\(UUID().uuidString)")

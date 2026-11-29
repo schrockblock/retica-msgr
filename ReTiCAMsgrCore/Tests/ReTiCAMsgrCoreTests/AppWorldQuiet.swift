@@ -40,16 +40,26 @@ import ReTiCATransport
 //     again (`longestUnseen`, printed as `QUIET longestUnseen` at every `AppWorld.shutDown`), and
 //     `shutDown` records an Issue when it reaches `idleTurns / 2` (`reportLongChain`).
 //     `idleTurns` is 16, so the Issue is at 8. `aChainUnseenForHalfTheQuietIsReported` shows the
-//     tripwire fires. A chain in which a statement ran on a phone's database, or that began in the
-//     turn one ran, is left out: that is real-time GRDB work, which `AppWorld.quiet()` waits for
-//     with its barriers, not with turns (counted with it, such chains read 10-15 turns at 16 and
-//     87 at 128, varying with the machine). The cost: a main-queue chain that begins in such a turn
-//     is not measured either. Measured without them: 5 turns at most in the full matrix run of fix
-//     round 2 (s32-run2, 1136 shutdowns; the 10 there is the tripwire test's own chain), and 4 at
-//     16 and at 128 turns in `aLongerQuietChangesNothing`. One earlier full run, before chains
-//     that begin in a statement's turn were left out (s32-run1), saw 8 once, in `lan→hub
-//     orphanQuitBeforeFlush online tiny`, which fired the tripwire; that cell alone gave 4 in 20
-//     runs out of 20, so the cause was not confirmed.
+//     tripwire fires. The measure counts main-queue turns only (`WorldActivity.quiet`,
+//     `DatabaseWork`): every phone's database is a `CountedDatabase`, which counts each
+//     asynchronous access from its issue to its caller's return, and a marker posted behind each
+//     turn's statements covers GRDB work no access counts (an observation's re-fetch). While
+//     either is in flight the turns are GRDB's, and the count restarts when nothing is (S33; S32
+//     instead dropped every chain with database work in it, so a chain that ends in a write was
+//     never measured: review of 5d290b1, F-1). Issuing an access is acting, so a chain that ends
+//     in one is measured up to its issue. `aChainEndingInADatabaseWriteIsMeasured` shows the
+//     tripwire fires for one. A chain that a marker's own latency or an uncounted observation's
+//     work overlaps is under-measured (its count restarts). Measured: 5 turns at most in every
+//     world of the full run of fix round 3 (s33-run1: the matrix and every AppWorld suite, 1257
+//     shutdowns; the 8 and 10s there are the tripwire tests' own chains), 4 at 16 and at 128
+//     turns in `aLongerQuietChangesNothing`, and 4 in 20 runs out of 20 of `lan→hub
+//     orphanQuitBeforeFlush online tiny` alone.
+//     The guard's limit (review F-6): a chain is measured from the start of the window in which it
+//     acts. It bounds chains that act within a window, and catches a chain that grows by a few
+//     turns at a time. A chain longer than both windows of one `AppWorld.quiet()` and its barrier
+//     (2 × `idleTurns`) is cut: the quiet returns first, and the chain is measured, if at all, only
+//     by what is left of it in the window where it lands (`aChainEndingInADatabaseWriteIsMeasured`
+//     at 40 yields: 8 of 16). One longer than that window too is cut and never measured.
 // (b) `aLongerQuietChangesNothing` runs one ordering-sensitive cell (`listener→lan
 //     orphanKilledReusedConn online tiny`: who reconnects first decides it) at `idleTurns` and at
 //     8 × `idleTurns`, and requires identical records (`AppRunRecord`: ORPHAN, KILLED and FAIL
@@ -60,12 +70,18 @@ import ReTiCATransport
 //     cut work usually lands in a later pass of the same instant). That mutation is caught by (a),
 //     in the 8-turn run of (b), where the 4-turn chain is half the quiet. So (b) on this cell
 //     detects only a cut that changes what is carried, and (a) is the guard that bounds the count.
+//     It also guards the jump past the window (ruling S34): its 128-turn run measures every chain
+//     up to 128 turns whole, and the longest must be under half the BASE `idleTurns` (16). A main-
+//     actor task in the cell's world that yields 20 times and then acts, or writes to a phone's
+//     database, fails it (fix round 3 mutations: 16 measured, both versions).
 //
 // What this does not cover:
 // - Work that is not a Swift job on the main serial executor or a GRDB access (another
 //   `DispatchQueue`, a thread, a real `Task.sleep`).
 // - A chain of work that does none of the things above for `idleTurns` turns: cut, the same way on
-//   every run (guard (a) reports one at half that).
+//   every run. Guard (a) reports one that acts within a window at half that; see its limit above.
+// - `AppWorld.quiet()` and `settle()` loop until a round sees nothing new: a livelock would loop
+//   forever. Each has the same wall-clock watchdog (`OuterWatchdog`, 600 s), Issue only.
 // - No timer fires during a stamp search. A search takes no virtual time in a world, so a cancel
 //   or re-stamp during the search, a path expiring, a retry or a link timeout can never land
 //   mid-search. On a device a search at production cost takes seconds and timers run meanwhile.
@@ -99,6 +115,9 @@ import ReTiCATransport
 /// and every matrix result line printed with `line` (ORPHAN, KILLED) is added too.
 enum AppRunRecord {
     @TaskLocal static var sink: LockIsolated<[String]>?
+    /// Bound around a run: the longest unseen chain (`WorldActivity.longestUnseen`) of every world
+    /// made inside it, as each shuts down.
+    @TaskLocal static var longest: LockIsolated<Int>?
 
     /// Print `text` and add it to the bound record.
     static func line(_ text: String) {
@@ -184,22 +203,25 @@ final class WorldActivity: Sendable {
     /// unchanged. Every turn checks the main serial executor first (`MainSerial.keep`): found off,
     /// the idle count restarts and an Issue is recorded. Past `watchdog` of wall time it records an
     /// Issue, once, and goes on waiting.
-    /// `database()`: the part of `seen()` that GRDB's own queue changes, in real time (the statements
-    /// run on the phones' databases). A chain in which a statement ran, or that began in the turn a
-    /// statement ran (the access's tail until its continuation is back on the main queue), is
-    /// real-time database work, which `AppWorld.quiet()` waits for with its barriers, not with
-    /// turns, so it is not a chain the turn count must cover and is left out of `longestUnseen`. Any
-    /// other chain of half the quiet or more is printed (`QUIET chain`), with the turn it ended at.
+    ///
+    /// The chain measure (`longestUnseen`) counts main-queue turns only. `database` is the world's
+    /// view of the phones' databases, whose work runs on GRDB's own queue in real time
+    /// (`DatabaseWork`): while an access issued through a `CountedDatabase` is not done, or a marker
+    /// posted behind a turn's statements (`database.mark()`) has not run (`database.inFlight()`),
+    /// the turns are GRDB's, not the main queue's, and the count restarts when nothing is in
+    /// flight. Issuing an access is acting (`seen()` counts it), so a chain that ends in a database
+    /// access is measured up to the turn it was issued, and a chain that follows one is measured
+    /// from when the access was done and its caller back. Every chain of half the quiet or more is
+    /// printed (`QUIET chain`), with the turn it ended at.
     @MainActor
-    func quiet(seen: () -> UInt64 = { 0 }, database: () -> UInt64 = { 0 }) async {
+    func quiet(seen: () -> UInt64 = { 0 }, database: DatabaseView = .none) async {
         let turns = Self.turns
         let started = ContinuousClock.now
         var watched = false
         var idle = 0
         var turn = 0
-        var chainDatabase: UInt64 = 0
-        var chainAfterDatabase = false
-        var resetByDatabase = false
+        // Idle turns since the last act or the last turn with database work in flight.
+        var mainTurns = 0
         while idle < turns {
             if MainSerial.keep() {
                 Issue.record("""
@@ -209,27 +231,23 @@ final class WorldActivity: Sendable {
                     """)
                 idle = 0
             }
-            let mark = (events.value, seen(), database())
-            if idle == 0 {
-                chainDatabase = mark.2
-                chainAfterDatabase = resetByDatabase
-            }
+            let mark = (events.value, seen(), database.statements())
+            let inFlight = database.inFlight()
             await Task.yield()
             let acted = events.value != mark.0 || seen() != mark.1
+            if database.statements() != mark.2 { database.mark() }
             if searches.value == 0, !acted {
                 idle += 1
+                mainTurns = inFlight ? 0 : mainTurns + 1
             } else {
-                if idle > 0, acted {
-                    let chain = idle
-                    // Real-time database work: a statement ran in the chain, or in the turn just
-                    // before it (the access's tail, until its continuation is back on the main queue).
-                    let databaseWork = chainAfterDatabase || database() != chainDatabase
-                    if !databaseWork { longest.withValue { $0 = max($0, chain) } }
-                    if chain * 2 >= turns, !databaseWork {
-                        print("QUIET chain \(chain) of \(turns) at turn \(turn) of a quiet, no database work in it")
+                if acted, mainTurns > 0 {
+                    let chain = mainTurns
+                    longest.withValue { $0 = max($0, chain) }
+                    if chain * 2 >= turns {
+                        print("QUIET chain \(chain) of \(turns) at turn \(turn) of a quiet")
                     }
                 }
-                resetByDatabase = database() != mark.2
+                mainTurns = 0
                 idle = 0
             }
             if !watched, ContinuousClock.now - started > Self.watchdog {
@@ -299,6 +317,170 @@ enum BarrierWatchdog {
         if took > WorldActivity.watchdog {
             Issue.record("AppWorld: a database barrier blocked the main thread for \(took) of wall time (AppWorldQuiet.swift)")
         }
+    }
+}
+
+/// The wall-clock watchdog of an outer loop (`AppWorld.quiet()`, `settle()`): a livelock in which
+/// every round sees something new ends each inner `WorldActivity.quiet()` quickly, so only the loop
+/// itself can name it. Past `WorldActivity.watchdog` it records an Issue, once, and the loop goes on.
+struct OuterWatchdog {
+    let name: String
+    let started = ContinuousClock.now
+    private let fired = LockIsolated(false)
+
+    init(_ name: String) { self.name = name }
+
+    func check() {
+        guard !fired.value, ContinuousClock.now - started > WorldActivity.watchdog else { return }
+        fired.setValue(true)
+        Issue.record("\(name) has looped for \(WorldActivity.watchdog) of wall time: every round saw something new (a livelock?). It goes on looping (AppWorldQuiet.swift).")
+    }
+}
+
+/// What `WorldActivity.quiet()` sees of the phones' databases (see there): the statements run so far,
+/// whether a marker posted behind database work has not run yet, and how to post one.
+struct DatabaseView {
+    var statements: () -> UInt64
+    var inFlight: () -> Bool
+    var mark: () -> Void
+
+    /// No database: nothing is ever in flight.
+    static var none: DatabaseView { DatabaseView(statements: { 0 }, inFlight: { false }, mark: {}) }
+}
+
+/// The database work of a world that runs on GRDB's queues, as `DatabaseView` reads it:
+/// - accesses: every asynchronous access the app (or a test) makes through a phone's
+///   `CountedDatabase`, counted from when it is issued on the main queue until it is done (for an
+///   `await`, until the caller is back on the main queue), and how many were ever issued;
+/// - markers: posted behind a turn's statements on every phone's queue
+///   (`asyncWriteWithoutTransaction` on the base queue, which runs no statement and commits
+///   nothing), each counted off when it runs. They cover GRDB work no access counts, such as an
+///   observation's re-fetch after a commit.
+final class DatabaseWork: Sendable {
+    private let pendingMarkers = LockIsolated(0)
+    let accesses = LockIsolated(0)
+    let issued = LockIsolated<UInt64>(0)
+
+    /// An access is in flight, or a marker has not run yet.
+    var inFlight: Bool { accesses.value > 0 || pendingMarkers.value > 0 }
+
+    /// Post one marker on each database.
+    func post(on databases: [CountedDatabase]) {
+        for database in databases {
+            pendingMarkers.withValue { $0 += 1 }
+            database.base.asyncWriteWithoutTransaction { [pendingMarkers] _ in pendingMarkers.withValue { $0 -= 1 } }
+        }
+    }
+
+    func begin() {
+        issued.withValue { $0 &+= 1 }
+        accesses.withValue { $0 += 1 }
+    }
+
+    func end() { accesses.withValue { $0 -= 1 } }
+}
+
+/// A phone's database as the app and the tests use it: `base` (the in-memory `DatabaseQueue`),
+/// with every asynchronous access counted in `work` (`DatabaseWork`). Built like GRDB's own
+/// `AnyDatabaseWriter`: every requirement forwards to `base`. A synchronous access blocks its
+/// caller, so no turn of the main queue passes during it, and it is not counted; an observation
+/// (`_add`) is not counted either (the markers cover its re-fetches).
+final class CountedDatabase: Sendable {
+    let base: any DatabaseWriter
+    let work: DatabaseWork
+
+    init(_ base: any DatabaseWriter, work: DatabaseWork) {
+        self.base = base
+        self.work = work
+    }
+
+    private func counted<T>(_ access: () async throws -> T) async rethrows -> T {
+        work.begin()
+        defer { work.end() }
+        return try await access()
+    }
+
+    private func counted<T>(_ callback: @escaping @Sendable (T) -> Void) -> @Sendable (T) -> Void {
+        work.begin()
+        return { [work] value in
+            callback(value)
+            work.end()
+        }
+    }
+}
+
+extension CountedDatabase: DatabaseReader {
+    var configuration: Configuration { base.configuration }
+    var path: String { base.path }
+    func close() throws { try base.close() }
+    func interrupt() { base.interrupt() }
+
+    @_disfavoredOverload
+    func read<T>(_ value: (Database) throws -> T) throws -> T { try base.read(value) }
+
+    func read<T: Sendable>(_ value: @Sendable (Database) throws -> T) async throws -> T {
+        try await counted { try await base.read(value) }
+    }
+
+    func asyncRead(_ value: @escaping @Sendable (Result<Database, Error>) -> Void) {
+        base.asyncRead(counted(value))
+    }
+
+    @_disfavoredOverload
+    func unsafeRead<T>(_ value: (Database) throws -> T) throws -> T { try base.unsafeRead(value) }
+
+    func unsafeRead<T: Sendable>(_ value: @Sendable (Database) throws -> T) async throws -> T {
+        try await counted { try await base.unsafeRead(value) }
+    }
+
+    func asyncUnsafeRead(_ value: @escaping @Sendable (Result<Database, Error>) -> Void) {
+        base.asyncUnsafeRead(counted(value))
+    }
+
+    func unsafeReentrantRead<T>(_ value: (Database) throws -> T) throws -> T { try base.unsafeReentrantRead(value) }
+
+    func _add<Reducer: ValueReducer>(
+        observation: ValueObservation<Reducer>,
+        scheduling scheduler: some ValueObservationScheduler,
+        onChange: @escaping @Sendable (Reducer.Value) -> Void
+    ) -> AnyDatabaseCancellable {
+        base._add(observation: observation, scheduling: scheduler, onChange: onChange)
+    }
+}
+
+extension CountedDatabase: DatabaseWriter {
+    @_disfavoredOverload
+    func writeWithoutTransaction<T>(_ updates: (Database) throws -> T) rethrows -> T {
+        try base.writeWithoutTransaction(updates)
+    }
+
+    func writeWithoutTransaction<T: Sendable>(_ updates: @Sendable (Database) throws -> T) async throws -> T {
+        try await counted { try await base.writeWithoutTransaction(updates) }
+    }
+
+    @_disfavoredOverload
+    func barrierWriteWithoutTransaction<T>(_ updates: (Database) throws -> T) throws -> T {
+        try base.barrierWriteWithoutTransaction(updates)
+    }
+
+    func barrierWriteWithoutTransaction<T: Sendable>(_ updates: @Sendable (Database) throws -> T) async throws -> T {
+        try await counted { try await base.barrierWriteWithoutTransaction(updates) }
+    }
+
+    func asyncBarrierWriteWithoutTransaction(_ updates: @escaping @Sendable (Result<Database, Error>) -> Void) {
+        base.asyncBarrierWriteWithoutTransaction(counted(updates))
+    }
+
+    func asyncWriteWithoutTransaction(_ updates: @escaping @Sendable (Database) -> Void) {
+        base.asyncWriteWithoutTransaction(counted(updates))
+    }
+
+    func unsafeReentrantWrite<T>(_ updates: (Database) throws -> T) rethrows -> T {
+        try base.unsafeReentrantWrite(updates)
+    }
+
+    func spawnConcurrentRead(_ value: @escaping @Sendable (Result<Database, Error>) -> Void) {
+        base.spawnConcurrentRead(counted(value))
     }
 }
 

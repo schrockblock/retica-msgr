@@ -193,15 +193,18 @@ struct AppWorldMediaTests {
     /// the listening port, so the SYN gets a reset, not silence. Alice's app is killed; for 30 s
     /// every redial of Bob's to her listener is refused when he makes it, none waits the connect
     /// timeout, and they come exactly `TCPClientInterface.reconnectDelay` (5 s) apart, his slot's
-    /// own backoff (ReTiCA TCPClientInterface.swift:25-26, :207-221). The steps are 6 s long, so a
-    /// refusal left for the world's next pass would come later than 5 s. Relaunched, she is
-    /// reached by his next redial, within one backoff.
+    /// own backoff (ReTiCA TCPClientInterface.swift:25-26, :207-221). The steps are 3 s long: under
+    /// `probeSafeStep` (5 s), so `safeStep` leaves them alone, and out of phase with the 5 s
+    /// backoff, so a refusal left for the world's next pass (the step's end) would start the next
+    /// backoff late and some gap would be 6 s. (Before S33 the steps asked for were 6 s, which
+    /// `safeStep` capped to 5 s inside the probe window: in phase, so a deferred refusal passed.)
+    /// Relaunched, she is reached by his next redial, within one backoff.
     @Test func aDialOfAPhoneWhoseAppIsNotRunningIsRefusedAtOnce() async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob) = await Self.pair(on: .listener)
             let mark = world.listenerDials(of: bob).count
             await alice.kill()
-            await world.advance(seconds: 30, step: 6)
+            await world.advance(seconds: 30, step: 3)
             let dials = Array(world.listenerDials(of: bob).dropFirst(mark))
             #expect(dials.count >= 5, "bob made \(dials.count) answered dials of alice's listener in 30 s while her app was not running")
             #expect(dials.allSatisfy { !$0.accepted }, "a dial of alice's listener connected while her app was not running")
