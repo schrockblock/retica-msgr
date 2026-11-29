@@ -25,7 +25,8 @@ private func incompressible(_ count: Int) -> Data {
 @MainActor
 @Suite(.serialized)
 struct AppSizeScenarioTests {
-    private func twoPhones(bobLimitKB: UInt64 = AppDeliveryLimit.kilobytes) async -> (AppWorld, Phone, Phone, NodeHost) {
+    /// `bobLimitKB`: a limit over Bob's app's own; nil (the default), the app's init sets it.
+    private func twoPhones(bobLimitKB: UInt64? = nil) async -> (AppWorld, Phone, Phone, NodeHost) {
         let world = AppWorld()
         let alice = world.phone("alice", periodicSync: false)
         let bob = world.phone("bob", periodicSync: false, deliveryLimitKB: bobLimitKB)

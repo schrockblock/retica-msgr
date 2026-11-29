@@ -459,7 +459,8 @@ struct AppLifecycleScenarioTests {
     /// Alice's phone loses signal for a minute, as above, and she writes Bob a short and a long
     /// message just after. This time the outage is one a real phone sees: about 25 s in, its TCP
     /// user timeout fails the connection (`TCPConnection` sets a 24 s user timeout and keepalives),
-    /// and the app redials every 5 s into a hub it cannot reach until the minute is over. Once the
+    /// and the app redials 5 s after each failure (every other dial off Wi-Fi, over cellular, after a
+    /// refusal over it; AppWorld `WorldSocket.open`) into a hub it cannot reach until the minute is over. Once the
     /// connection is back, both messages are delivered to Bob, who was online throughout: the app
     /// holds outbound from the moment its last interface goes down until the redial connects, so
     /// the attempts left at the failure are not spent while nothing can carry them. The hand-off to

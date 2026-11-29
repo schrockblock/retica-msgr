@@ -186,6 +186,58 @@ struct AppDialScenarioTests {
         }
     }
 
+    /// The hub resets the phone's connection and refuses it for 8 s. The app redials 5 s after the
+    /// drop, over Wi-Fi, and is refused; a refused dial over Wi-Fi makes the next one avoid Wi-Fi
+    /// (ReTiCA TCPConnection.swift:79-81, :123, :192-218; final review F-2):
+    ///  - on a Mac (no interface but Wi-Fi) that dial has no path and fails at once without reaching
+    ///    the hub, and the next, over Wi-Fi 10 s after the refusal, connects: the hub sees a refused
+    ///    dial at +5 s and an accepted one at +15 s (reference, on the same route every 5 s, RNS
+    ///    TCPInterface.py:80, would connect at +10 s);
+    ///  - on an iPhone it goes over cellular, which reaches the hub, and connects at +10 s.
+    /// The dial history words each ending as the product does. A minute later nothing more was dialed.
+    @Test(arguments: [Phone.Platform.mac, .iOS])
+    func aRefusedRedialOverWiFiMakesTheNextDialAvoidWiFi(on platform: Phone.Platform) async throws {
+        try await withMainSerialExecutor {
+            let (world, hub, alice) = await Self.world(platform: platform)
+            await alice.launch()
+            let hubMark = hub.dials(from: alice).count
+            let routeMark = world.dialRoutes(of: alice, on: .hub).count
+            let lineMark = alice.exportedDialLines.count
+            hub.refuse(alice, forSeconds: 8)
+            let droppedAt = world.elapsed
+            hub.resetConnection(of: alice)
+            let online = await world.advance(upTo: 20, step: 1) { alice.hubStatus == .online }
+            #expect(online, "the app did not reconnect within 20 s of the drop")
+            func since(_ d: Duration) -> Int { Int((d - droppedAt).components.seconds) }
+            let made = world.dialRoutes(of: alice, on: .hub).dropFirst(routeMark).map { "+\(since($0.at)) \($0.route)" }
+            let seen = hub.dials(from: alice).dropFirst(hubMark).map { "+\(since($0.at)) \($0.accepted ? "accepted" : "refused")" }
+            let lines = Array(alice.exportedDialLines.dropFirst(lineMark))
+            switch platform {
+            case .mac:
+                #expect(made == ["+5 any", "+10 avoidWiFi", "+15 any"], "the app's dials: \(made)")
+                #expect(seen == ["+5 refused", "+15 accepted"], "the dials the hub saw: \(seen)")
+                #expect(lines.count == 3, "\(lines)")
+                if lines.count == 3 {
+                    #expect(lines[0].contains("reason=reconnect outcome=failed(connection refused; next dial avoids Wi-Fi)"), "\(lines[0])")
+                    #expect(lines[1].contains("reason=reconnect outcome=failed(no network path (off Wi-Fi))"), "\(lines[1])")
+                    #expect(lines[2].contains("reason=reconnect outcome=online("), "\(lines[2])")
+                }
+            case .iOS:
+                #expect(made == ["+5 any", "+10 avoidWiFi"], "the app's dials: \(made)")
+                #expect(seen == ["+5 refused", "+10 accepted"], "the dials the hub saw: \(seen)")
+                #expect(lines.count == 2, "\(lines)")
+                if lines.count == 2 {
+                    #expect(lines[0].contains("reason=reconnect outcome=failed(connection refused; next dial avoids Wi-Fi)"), "\(lines[0])")
+                    #expect(lines[1].contains("reason=reconnect outcome=online("), "\(lines[1])")
+                }
+            }
+            let dialed = world.dialRoutes(of: alice, on: .hub).count
+            await world.advance(seconds: 60, step: 5)
+            #expect(world.dialRoutes(of: alice, on: .hub).count == dialed, "the app dialed again with its connection up")
+            await world.shutDown()
+        }
+    }
+
     /// The dial history survives the app's process: what the export listed before two relaunches
     /// is still listed after them, oldest first, with the dial the second process was making when
     /// it ended (the hub could not be reached) closed by the app, not left connecting.
@@ -454,9 +506,9 @@ struct AppDialScenarioTests {
     }
 
     /// One phone and the hub, the hub online, the app not launched.
-    private static func world(networkReported: Bool = true) async -> (AppWorld, Hub, Phone) {
+    private static func world(networkReported: Bool = true, platform: Phone.Platform = .iOS) async -> (AppWorld, Hub, Phone) {
         let world = AppWorld()
-        let alice = world.phone("alice", usesPropagationNode: false, networkReported: networkReported)
+        let alice = world.phone("alice", usesPropagationNode: false, platform: platform, networkReported: networkReported)
         let hub = world.hub()
         await hub.start()
         return (world, hub, alice)

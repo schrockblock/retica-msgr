@@ -54,13 +54,23 @@ import ComposableArchitecture
 //    256,000/256,016, packed 255,871/255,872, both stored and collected.
 //  - the client pull cap: the library default is 1000 KB (LXMFNode.swift:767), and the `/get` sends
 //    the client's `deliveryTransferLimitKB` (LXMFNode.swift:1842), which ReTiCAMsgr raises to
-//    `AppDeliveryLimit.kilobytes` 65,536 (AppFeature.swift:720-721, PendingAttachment.swift:62-65,
+//    `AppDeliveryLimit.kilobytes` 65,536 (AppFeature.swift:720-721, PendingAttachment.swift:72-75,
 //    ruling S15). The node serves an entry while 24 + Σ(stored + 16) ≤ the cap
 //    (PropagationNode.swift:96-105; reference LXMRouter.py:1757-1768), the stored entry being the
 //    container less its 16 B framing: packed 999,839/999,840 (containers 999,968/999,984). With
 //    bob's phone at the library's 1000 KB (`AppWorld.phone(deliveryLimitKB:)`, as a client that
 //    keeps reference's limit) the first is collected and the second kept by the node; with the app's
-//    own limit both are collected. Its own 64 MB cap is not reachable through the node (below).
+//    own limit both are collected. The cap is CUMULATIVE over the messages one `/get` collects
+//    (PropagationNode.swift:96-107; LXMRouter.py:1750-1768), so the app's 65,536 KB is reached by
+//    several waiting messages (seven of about 10 MB), not by one; that edge is n/a below, with its
+//    reason (final review F-7).
+//  - the split `/get` response (final review F-1, IS-31): with the app's cap every waiting message
+//    is served in ONE response, `[request_id, [entries]]`, and a response over MAX_EFFICIENT_SIZE
+//    1,048,575 B goes in segments (reference RNS Resource.py:117, :278-312, :787-797; the world's
+//    node splits it the same way since ReTiCA 8a52ce6, `LinkSession.startReplySend`). `d` = 20 +
+//    Σ (112 + 16·⌊(packed − 16)/16⌋ + its bin header) (`SplitMailboxCell.dataSize`): both sides,
+//    1,048,575 / 1,048,576, then a 2 × 800 KB bundle and a short text behind a 1.5 MB file. Before
+//    ReTiCA 8a52ce6 the receiver dropped every segment of a split response (IS-31).
 //  - the reference delivery limit 1,000,000 B: a recipient refuses an advertisement whose data size
 //    (uncompressed, ResourceAdvertisement.swift:7) exceeds its limit × 1000 (LinkSession.swift:830-831,
 //    LXMFNode.swift:332-336, LXMFNode.bytes :770-773). A ReTiCAMsgr phone accepts above it (S15); a
@@ -75,10 +85,12 @@ import ComposableArchitecture
 //    public limits, as a reference lxmd's are configurable): containers 70,000/70,016, packed
 //    69,871/69,872. At the default 10,240 KB the refused side runs (container 10,240,016, packed
 //    10,239,872); its accepted side is the same comparison (n/a below).
-//  - the composer's size notes (informational, never blocking, PendingAttachment.swift:73-87): over
-//    1,000,000, 10,240,000 and 65,536,000 RAW file bytes. The message packs 125 B more than its file
-//    plus the caption (header, signature, fields; PendingAttachment.swift:70-72 says the note
-//    under-reports): a 1,000,000 B file, no note, packs to 1,000,125 B, which a reference app refuses;
+//  - the composer's size notes (informational, never blocking, `AttachmentSizeNote`,
+//    PendingAttachment.swift): over 256,000 (a node stores it but passes it to no peer node, reference
+//    LXMPeer.py:375; final review F-6), 1,000,000, 10,240,000 and 65,536,000 RAW file bytes. The
+//    message packs 125 B more than its file plus the caption (header, signature, fields; the
+//    `AttachmentSizeNote` comment says the note under-reports): a 1,000,000 B file, note overPeer
+//    (not overDelivery), packs to 1,000,125 B, which a reference app refuses;
 //    a 65,536,000 B file, note overNode, packs over the app's limit, which a ReTiCAMsgr phone refuses.
 //    Never stricter than reference (the note is informational); recorded, and checked in
 //    `theEdgesAreWhereTheCodePutsThem`.
@@ -179,8 +191,16 @@ import ComposableArchitecture
 // | PN sync limit | 69872 | compressible | hub, off, node's limits 64 / 70 KB | 70016 → refused at the advertisement; retried, Not sent |
 // | PN sync limit | 10239872 | compressible | hub, off | 10240016 → refused at the advertisement; retried, Not sent |
 //
+// Off, a mailbox over 1 MB collected in one /get response (AppSizeSplitMailbox; final review F-1):
+// | split mailbox | 1047776 + 130 + 130 + 130 | compressible + text + text + text | hub, off | /get response d 1048575, 1 segment; each shown once |
+// | split mailbox | 1047728 + 130 + 130 + 176 | compressible + text + text + text | hub, off | /get response d 1048576, 2 segments; each shown once |
+// | split mailbox | 800000 + 800000 | compressible + compressible | hub, off | /get response d 1600222, 2 segments; each shown once |
+// | split mailbox | 1500000 + 130 | compressible + text | hub, off | /get response d 1500347, 2 segments; each shown once |
+//
 // The composer's notes (AppMessageSizeBoundaryTests.theComposersNotesChangeAtEachLimit):
-// | composer note | 1000000 B file | compressible | composer | none |
+// | composer note | 256000 B file | compressible | composer | none |
+// | composer note | 256001 B file | compressible | composer | overPeer |
+// | composer note | 1000000 B file | compressible | composer | overPeer |
 // | composer note | 1000001 B file | compressible | composer | overDelivery |
 // | composer note | 10240000 B file | compressible | composer | overDelivery |
 // | composer note | 10240001 B file | compressible | composer | overNode |
@@ -217,7 +237,17 @@ import ComposableArchitecture
 //    delivery copy (the 399 row) and the cut applies only to the node copy (the off rows).
 //  - The app's 64 MB limit and the reference delivery limit, off: the node refuses any upload over its
 //    per-sync limit, 10,240,000 B, first; the delivery limit is a direct-delivery rule.
-//  - The pull cap at the app's own 65,536 KB: unreachable through the node for the same reason.
+//  - The pull cap at the app's own 65,536 KB. It IS reachable (final review F-7): the cap counts
+//    every message one `/get` collects (PropagationNode.swift:96-107), so seven waiting messages of
+//    about 10 MB (each under the node's 10,240 KB per-sync limit) pass 65,536,000 B. Not a cell
+//    because each accepted ~10 MB upload takes about 1,386 s and fires the 600 s settle watchdog
+//    (the per-sync n/a above), seven of them more than an hour; the comparison is the one the
+//    1000 KB pair runs at its edge (`served`, `theEdgesAreWhereTheCodePutsThem`), with the cap read
+//    from the client's stated limit. The split mailboxes run a cumulative bundle under it.
+//  - Split mailboxes on the LAN and the listener, or asleep: the node is a hub client (above). A
+//    mailbox within the app's cap but over 3 × 1,048,575 B: the same splitter at more segments
+//    (`LinkSession.segmentedSend`; library `LinkSessionSplitRequestResponseTests`); the edge is the
+//    first split, which the cells run.
 //  - Push batching (5 vs 6 full packets, rns-push MAX_B64 3500): AppWorld hands every waiting push
 //    over at once and does not model the dispatcher's batching (AppWorld.swift header); the library
 //    tier models it (MessageSizeBoundaryPushTests).
@@ -237,7 +267,7 @@ import ComposableArchitecture
 //
 // WHAT THE HARNESS DOES NOT MODEL HERE (beyond AppWorld's header): rns-push's batching and its silent
 // link-request pushes; a suspended iOS app (a backgrounded one keeps its timers); memory: a 64 MB
-// message is held several times over by both apps (PendingAttachment.swift:57-61), unmeasured on an
+// message is held about 3-4 times over at each app's peak (PendingAttachment.swift:57-71), unmeasured on an
 // iPhone, and this Mac run says nothing about an iPhone's memory limit.
 
 // MARK: - The method and cost on the wire
@@ -355,6 +385,36 @@ extension AppWorld {
             }
         }
         return wire
+    }
+
+    /// What the store on `port` wrote at or after `since` on the links `opener` opened toward
+    /// `destination` (the answering side of a link: the node's `/get` responses to a phone): each
+    /// Resource advertisement read with `keys` (`undecoded` counts those it could not read), the
+    /// parts and the hashmap updates.
+    func repliedWire(by port: WorldPort, onLinksOpenedBy opener: WorldPort, to destination: Data, since: Duration,
+                     keys: SizeLinkKeys) -> (advertisements: [ResourceAdvertisement], undecoded: Int, parts: Int, hashmapUpdates: Int) {
+        let links = Set(packetsWrittenOnEveryMedium(by: opener).filter { $0.at >= since }.map(\.packet)
+            .filter { $0.packetType == .linkRequest && $0.destinationHash == destination }
+            .map { Link.linkID(requestPacket: $0) })
+        var advertisements: [ResourceAdvertisement] = []
+        var undecoded = 0, parts = 0, updates = 0
+        for packet in packetsWrittenOnEveryMedium(by: port).filter({ $0.at >= since }).map(\.packet) {
+            guard packet.destinationType == .link, packet.packetType == .data, links.contains(packet.destinationHash)
+            else { continue }
+            switch packet.context {
+            case .resource: parts += 1
+            case .resourceHashmapUpdate: updates += 1
+            case .resourceAdvertisement:
+                if let key = keys.keys[packet.destinationHash], let plain = Link.decrypt(packet.payload, sessionKey: key),
+                   let adv = ResourceAdvertisement.unpack(plain) {
+                    advertisements.append(adv)
+                } else {
+                    undecoded += 1
+                }
+            default: break
+            }
+        }
+        return (advertisements, undecoded, parts, updates)
     }
 }
 
@@ -567,6 +627,63 @@ struct OffSizeCell: Sendable, CustomTestStringConvertible {
     ]
 }
 
+/// More than 1 MB waiting on the node for an off phone, collected in ONE `/get` response (final
+/// review F-1, IS-31): a node answers with every wanted message that fits the client's stated limit
+/// (PropagationNode.swift:96-107; LXMF 1.3.0 LXMRouter.py:1743-1768), and the app states 65,536 KB
+/// (S15), so the whole mailbox is one response. A response over MAX_EFFICIENT_SIZE 1,048,575 B goes
+/// in segments, as reference RNS sends it (Resource.py:117, :278-312, :787-797) and as the world's
+/// node, ReTiCA's `LXMFServiceNode`, now sends it (`LinkSession.startReplySend`, ReTiCA 8a52ce6).
+struct SplitMailboxCell: Sendable, CustomTestStringConvertible {
+    let name: String
+    /// The packed size of each message left with the node, in the order alice sends them: a text
+    /// under 400 B, else a file of 'x' (`payload`).
+    let messages: [Int]
+    /// The response's data size `d` (`dataSize(messages)`) and its segments.
+    let dataSize: Int
+    let segments: Int
+
+    init(_ name: String, _ messages: [Int], segments: Int) {
+        self.name = name
+        self.messages = messages
+        self.dataSize = SplitMailboxCell.dataSize(messages)
+        self.segments = segments
+    }
+
+    var testDescription: String { "split mailbox, \(name): d \(dataSize), \(segments) segment(s)" }
+
+    var row: String {
+        "| split mailbox | \(messages.map(String.init).joined(separator: " + ")) | "
+            + messages.map { "\(Self.payload($0))" }.joined(separator: " + ")
+            + " | hub, off | /get response d \(dataSize), \(segments) segment\(segments == 1 ? "" : "s"); each shown once |"
+    }
+
+    static func payload(_ packed: Int) -> ComposedMessage.Payload { packed < 400 ? .text : .compressible }
+
+    /// A message's bytes in the response: the stored entry less its stamp (LXMRouter.py:1767;
+    /// PropagationNode.swift), stored = 144 + 16·⌊(packed − 16)/16⌋ (the container less its 11 B
+    /// and bin header of framing), so 112 + 16·⌊(packed − 16)/16⌋, behind its msgpack bin header
+    /// (2, 3 or 5 B).
+    static func entry(_ packed: Int) -> Int {
+        let blob = 112 + 16 * ((packed - 16) / 16)
+        return blob + (blob <= 0xFF ? 2 : blob <= 0xFFFF ? 3 : 5)
+    }
+
+    /// `[bin(16) request_id, [entries]]`: 1 + 18 + 1 B (fixarrays, up to 15 messages) and the entries.
+    static func dataSize(_ messages: [Int]) -> Int { 20 + messages.reduce(0) { $0 + entry($1) } }
+
+    static let all: [SplitMailboxCell] = [
+        // 20 + (5 + 112 + 16·65,485) + 3·(2 + 224) = 1,048,575 = MAX_EFFICIENT_SIZE: one Resource.
+        .init("at the split", [1_047_776, 130, 130, 130], segments: 1),
+        // 20 + (5 + 112 + 16·65,482) + 2·(2 + 224) + (3 + 272) = 1,048,576: two segments, the second of 1 B.
+        .init("one over the split", [1_047_728, 130, 130, 176], segments: 2),
+        // 20 + 2·(5 + 112 + 16·49,999) = 1,600,222: two segments.
+        .init("2 × 800 KB", [800_000, 800_000], segments: 2),
+        // The verdict's case: a 1.5 MB photo waiting, and a short text behind it.
+        // 20 + (5 + 112 + 16·93,749) + (2 + 224) = 1,500,347: two segments.
+        .init("a short text behind 1.5 MB", [1_500_000, 130], segments: 2),
+    ]
+}
+
 /// A propagation node's per-transfer and per-sync limits, in KB.
 struct SizeNodeLimits: Sendable, Equatable {
     let transfer: Int
@@ -581,7 +698,9 @@ struct ComposerNoteCell: Sendable, CustomTestStringConvertible {
     var testDescription: String { "composer note: \(bytes) B" }
     var row: String { "| composer note | \(bytes) B file | compressible | composer | \(name) |" }
     static let all: [ComposerNoteCell] = [
-        .init(bytes: 1_000_000, note: nil, name: "none"),
+        .init(bytes: 256_000, note: nil, name: "none"),
+        .init(bytes: 256_001, note: AttachmentSizeNote.overPeer, name: "overPeer"),
+        .init(bytes: 1_000_000, note: AttachmentSizeNote.overPeer, name: "overPeer"),
         .init(bytes: 1_000_001, note: AttachmentSizeNote.overDelivery, name: "overDelivery"),
         .init(bytes: 10_240_000, note: AttachmentSizeNote.overDelivery, name: "overDelivery"),
         .init(bytes: 10_240_001, note: AttachmentSizeNote.overNode, name: "overNode"),
@@ -809,7 +928,7 @@ enum SizeScenario {
         let world = AppWorld()
         let alice = world.phone("alice", platform: .mac, pushRegistered: false, periodicSync: false)
         let bob = world.phone("bob", platform: .iOS, pushRegistered: bobRegistered, periodicSync: false,
-                              deliveryLimitKB: bobLimitKB ?? AppDeliveryLimit.kilobytes)
+                              deliveryLimitKB: bobLimitKB)
         let node = world.propagationNode(limitsKB: nodeLimitsKB.map { (transfer: $0.transfer, sync: $0.sync) })
         let hub = world.hub()
         await hub.start()
@@ -845,7 +964,8 @@ enum SizeScenario {
         defer { print("WALL \(description) \(ContinuousClock.now - wallStart)") }
         guard let (world, alice, bob, node) = await withNode(bobRegistered: false, bobLimitKB: cell.bobLimitKB,
                                                              nodeLimitsKB: cell.nodeLimitsKB) else { return }
-        #expect(bob.store.state.node.client.deliveryTransferLimitKB == cell.bobLimitKB ?? AppDeliveryLimit.kilobytes,
+        // The app's own init sets it unless the cell overrides it (S15: 65,536 KB, AppFeature.swift:721).
+        #expect(bob.store.state.node.client.deliveryTransferLimitKB == cell.bobLimitKB ?? 65_536,
                 "premise: bob's pull cap")
         #expect(node.store.state.effectivePropagationSyncLimitKB == cell.nodeLimitsKB?.sync ?? 10_240,
                 "premise: the node's per-sync limit")
@@ -961,6 +1081,90 @@ enum SizeScenario {
         #expect(settled == MessageStatus.propagated || settled == MessageStatus.delivered,
                 "\(description): alice's row says Stored or Delivered, never Not sent: \(label(settled))")
         #expect(try await bob.rows(withBody: message.caption).count == 1, "\(description): never shown twice")
+        await world.shutDown()
+    }
+
+    // MARK: A split mailbox
+
+    /// Alice leaves every message of `cell` with the node while Bob's app is quit (each waits until
+    /// her row says Stored for pickup); Bob relaunches, and his app's one sync collects them all in
+    /// one `/get` response. Asserts what Bob sees (every message in his chat once, its file whole),
+    /// the response as the node wrote it (`d`, the segments, in order, once each), and the cost: one
+    /// link from Bob to the node, no part written twice, nothing more after a second sync.
+    static func runSplitMailbox(_ cell: SplitMailboxCell) async throws {
+        let wallStart = ContinuousClock.now
+        let description = cell.testDescription
+        guard only(description) else { return }
+        defer { print("WALL \(description) \(ContinuousClock.now - wallStart)") }
+        guard let (world, alice, bob, node) = await withNode(bobRegistered: false) else { return }
+        // The app's own init states the pull cap (S15, AppFeature.swift:721); the harness sets none.
+        #expect(bob.store.state.node.client.deliveryTransferLimitKB == 65_536, "premise: bob's pull cap is the app's 65,536 KB")
+        await bob.quit()
+        let keys = SizeLinkKeys()
+        world.afterEachCarry = { keys.harvest(phones: [alice, bob], node: node) }
+        var sent: [ComposedMessage] = []
+        for (n, packed) in cell.messages.enumerated() {
+            let message = ComposedMessage.make(packing: packed, SplitMailboxCell.payload(packed), from: alice, to: bob,
+                                               tag: "m\(n) ")
+            await compose(message, on: alice)
+            let hash = try await alice.send(message.caption, to: bob)
+            #expect(try await wireSize(alice, hash: hash, caption: message.caption) == packed,
+                    "\(description): message \(n): the app packed \(packed) B")
+            let left = try await world.advance(upTo: 900) {
+                let status = try await alice.status(of: hash)
+                return status == MessageStatus.propagated || status == MessageStatus.failed
+            }
+            let status = try await alice.status(of: hash)
+            #expect(left && status == MessageStatus.propagated,
+                    "\(description): message \(n) left with the node (Stored for pickup): \(label(status))")
+            sent.append(message)
+        }
+        let held = node.store.state.pn.store.entries(forDestination: bob.address).count
+        #expect(held == cell.messages.count, "\(description): the node holds \(held) of \(cell.messages.count) for bob")
+
+        let start = world.elapsed
+        await bob.relaunch()
+        let collected = try await world.advance(upTo: 1200) {
+            keys.harvest(phones: [alice, bob], node: node)
+            guard bob.store.state.propagationSyncState == .complete else { return false }
+            for message in sent {
+                if try await bob.rows(withBody: message.caption).isEmpty { return false }
+            }
+            return true
+        }
+        keys.harvest(phones: [alice, bob], node: node)
+        var shown = 0
+        for message in sent {
+            if try await !bob.rows(withBody: message.caption).isEmpty { shown += 1 }
+        }
+        let answer = world.repliedWire(by: node.port, onLinksOpenedBy: bob.port, to: world.propagationNodeAddress,
+                                       since: start, keys: keys)
+        let response = answer.advertisements.filter(\.isResponse)
+        print("CELL \(description) collected \(collected) after \(world.elapsed - start) shown \(shown) of \(sent.count) response \(response.map { "d \($0.dataSize) \($0.segmentIndex)/\($0.totalSegments)" }) parts \(answer.parts)")
+        #expect(collected, "\(description): every waiting message arrives: \(shown) of \(sent.count)")
+        for message in sent { try await shownOnce(message, at: bob, method: ArrivalMethod.propagated, description) }
+        #expect(try await bob.downloadedTransientIds().count == sent.count, "\(description): bob downloaded each once")
+
+        // The node's answer: one response, `d` as derived, in reference's segments.
+        #expect(answer.undecoded == 0, "\(description): every advertisement on bob's link to the node was read")
+        #expect(response.count == cell.segments, "\(description): \(cell.segments) segment(s): \(response.map(\.segmentIndex))")
+        #expect(response.allSatisfy { $0.dataSize == UInt64(cell.dataSize) }, "\(description): d = \(cell.dataSize): \(response.map(\.dataSize))")
+        #expect(response.allSatisfy { $0.totalSegments == UInt64(cell.segments) }, "\(description): l = \(cell.segments)")
+        #expect(response.map(\.segmentIndex) == (1...cell.segments).map { UInt64($0) }, "\(description): in order, once each")
+        #expect(response.allSatisfy { $0.isSplit == (cell.segments > 1) }, "\(description): the split flag")
+        let declared = answer.advertisements.reduce(0) { $0 + Int($1.numberOfParts) }
+        #expect(answer.parts == declared, "\(description): no part sent twice: \(answer.parts) of \(declared)")
+        let toNode = world.sentWire(by: bob.port, to: world.propagationNodeAddress, since: start, keys: keys)
+        #expect(toNode.linkRequests == 1, "\(description): one link from bob to the node: \(toNode)")
+
+        // Never shown twice, and the node was told: a second sync brings nothing more.
+        await world.advance(seconds: 60, step: 5)
+        await bob.store.send(.syncTapped)
+        await world.advance(seconds: 120, step: 5)
+        for message in sent {
+            #expect(try await bob.rows(withBody: message.caption).count == 1, "\(description): never shown twice")
+        }
+        #expect(try await bob.downloadedTransientIds().count == sent.count, "\(description): nothing downloaded again")
         await world.shutDown()
     }
 
@@ -1094,9 +1298,16 @@ enum SizeScenario {
     }
 }
 
+@MainActor @Suite(.serialized) struct AppSizeSplitMailbox {
+    @Test(arguments: SplitMailboxCell.all)
+    func mailbox(_ cell: SplitMailboxCell) async throws {
+        try await withMainSerialExecutor { try await SizeScenario.runSplitMailbox(cell) }
+    }
+}
+
 @MainActor
 @Suite(.serialized) struct AppMessageSizeBoundaryTests {
-    /// The composer's note under a picked file changes at each limit (PendingAttachment.swift:82-87),
+    /// The composer's note under a picked file changes at each limit (PendingAttachment.swift:104-110),
     /// read from the size the composer holds (`pendingAttachment.size`, what AttachmentViews.swift:281
     /// passes to `AttachmentSizeNote.note`).
     @Test func theComposersNotesChangeAtEachLimit() async throws {
@@ -1162,6 +1373,29 @@ enum SizeScenario {
         func served(_ packed: Int, capKB: UInt64) -> Bool { 24 + (container(packed) - 16) + 16 <= Int(capKB) * 1000 }
         #expect(served(999_839, capKB: LXMFNode.deliveryTransferLimitKB) && !served(999_840, capKB: LXMFNode.deliveryTransferLimitKB))
         #expect(served(999_840, capKB: AppDeliveryLimit.kilobytes))
+        // The split mailboxes: each message's stored entry s (stamp included) is 144 + 16·⌊(packed −
+        // 16)/16⌋, read back from the real container `msgpack([float, [bin(s)]])` = 11 B + the bin
+        // header + s; its response entry is s less the 32 B stamp behind its own bin header
+        // (`SplitMailboxCell.entry`); `d` sits on the split where the cell says, and the whole
+        // mailbox fits the app's pull cap (24 + Σ (s + 16), PropagationNode.swift:96-107), so it is
+        // one response.
+        func binHeader(_ n: Int) -> Int { n <= 0xFF ? 2 : n <= 0xFFFF ? 3 : 5 }
+        for cell in SplitMailboxCell.all {
+            var pulled = 24
+            for packed in cell.messages {
+                let stored = 144 + 16 * ((packed - 16) / 16)
+                #expect(container(packed) == 11 + binHeader(stored) + stored, "\(cell.testDescription): \(packed) stored")
+                let blob = stored - LXStamper.stampSize
+                #expect(SplitMailboxCell.entry(packed) == blob + binHeader(blob), "\(cell.testDescription): \(packed)")
+                pulled += stored + 16
+            }
+            #expect((cell.dataSize > LinkSession.maxEfficientSize) == (cell.segments > 1)
+                        && (cell.dataSize - 1) / LinkSession.maxEfficientSize + 1 == cell.segments,
+                    "\(cell.testDescription)")
+            #expect(pulled <= Int(AppDeliveryLimit.kilobytes) * 1000, "\(cell.testDescription): served whole under the app's cap")
+        }
+        #expect(SplitMailboxCell.all.map(\.dataSize).contains(LinkSession.maxEfficientSize)
+                    && SplitMailboxCell.all.map(\.dataSize).contains(LinkSession.maxEfficientSize + 1))
         // The node's per-sync limit, at its default and at the cells' configured 70 KB.
         #expect(LXMFPropagation.defaultPropagationSyncLimitKB * 1000 == 10_240_000)
         #expect(container(10_239_871) == 10_240_000 && container(10_239_872) == 10_240_016)
@@ -1231,6 +1465,10 @@ enum SizeScenario {
         #expect(AppDeliveryLimit.kilobytes == 65_536 && AppDeliveryLimit.bytes == 65_536_000)
         #expect(LXMFNode.deliveryTransferLimitKB * 1000 == 1_000_000)
         #expect(AttachmentSizeNote.deliveryLimitBytes == 1_000_000 && AttachmentSizeNote.nodeLimitBytes == 10_240_000)
+        // The peer note sits on a node's default per-transfer limit, which it applies toward its
+        // peers (reference LXMPeer.py:375; LXMRouter.py:68 `PROPAGATION_LIMIT` 256).
+        #expect(AttachmentSizeNote.peerLimitBytes == LXMFPropagation.defaultPropagationTransferLimitKB * 1000)
+        #expect(AttachmentSizeNote.nodeLimitBytes == LXMFPropagation.defaultPropagationSyncLimitKB * 1000)
         #expect((65_536_000 + LinkSession.maxEfficientSize - 1) / LinkSession.maxEfficientSize == 63)
         // The app's node: its limit (the `/get` cap too), and no stamp asked of its senders.
         let state = AppFeature.State(identity: Identity())
@@ -1243,7 +1481,7 @@ enum SizeScenario {
     @Test func theMatrixInTheHeaderIsTheParameterLists() throws {
         let source = try String(contentsOfFile: #filePath, encoding: .utf8)
         let rows = OnlineSizeCell.all.map(\.row) + ReferenceAppSizeCell.all.map(\.row) + AsleepSizeCell.all.map(\.row)
-            + OffSizeCell.all.map(\.row) + ComposerNoteCell.all.map(\.row)
+            + OffSizeCell.all.map(\.row) + SplitMailboxCell.all.map(\.row) + ComposerNoteCell.all.map(\.row)
         let missing = rows.filter { !source.contains("// " + $0) }
         #expect(missing.isEmpty, "rows missing from the header:\n\(missing.map { "// " + $0 }.joined(separator: "\n"))")
         let tableRows = source.split(separator: "\n").filter { $0.hasPrefix("// | ") }.count

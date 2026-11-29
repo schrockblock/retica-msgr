@@ -7,7 +7,8 @@ import SQLiteData
 import GRDB
 import ReTiCA
 import ReTiCAKeychain
-import ReTiCAInterfaces
+// @testable for `DialRoute.next(after:connected:overWiFi:)`, the product's own route rule.
+@testable import ReTiCAInterfaces
 import ReTiCANode
 import ReTiCATransport
 import ReTiCAPush
@@ -168,8 +169,10 @@ import ReTiCAMsgrPushService
 // phones, and it, learn of the departure only by the peering timeout (22 s, found by a 4 s job, so
 // 22-26 s later). `rejoinLAN` puts it back; what was written meanwhile is lost, not queued.
 // A phone on the LAN may be launched with no hub online: its dials of the hub are then refused
-// until the hub starts. Two notes on that: the app redials every 5 s for as long as the hub is
-// down, so each refused dial is in `Hub.dials(from:)` and in the app's dial history (count them
+// until the hub starts. Two notes on that: the app redials 5 s after each failure for as long as
+// the hub is down, every other dial off Wi-Fi (`WorldSocket.open`: on a Mac it has no path, on an
+// iPhone it goes over cellular and is refused too), so each refused dial is in `Hub.dials(from:)`
+// and every dial in the app's dial history (count them
 // out of any dial-count assertion); and the lifting of the refusal when the hub starts later is
 // untested (no scenario starts the hub after a LAN phone launched).
 // What the LAN model does not do: there is ONE LAN segment and every phone on it hears every
@@ -204,7 +207,12 @@ import ReTiCAMsgrPushService
 // port, which answers the SYN with a reset (ECONNREFUSED), and the dialer redials on its own
 // backoff, 5 s after the failure (ReTiCA TCPClientInterface.swift:25-26, :207-221; ruling S31,
 // Task 11e fix round 1: before it a dial into a phone whose app was not running waited and
-// connected the instant the app listened again); left waiting, then failed after the connect
+// connected the instant the app listened again). That redial avoids Wi-Fi, because the refused
+// dial went over it (ReTiCA TCPConnection.swift:79-81, :192-218; final review F-2, ruling S39):
+// a Mac's has no path and fails at once, so the next Wi-Fi dial comes 10 s after the refusal; an
+// iPhone's goes over cellular, which does not reach the listener's LAN address, and fails at the
+// connect timeout, so the next Wi-Fi dial comes 25 s after the refusal (`WorldSocket.open`;
+// reference redials on the same route after 5 s, RNS TCPInterface.py:80). Left waiting, then failed after the connect
 // timeout (15 s), only when either phone is silenced on the listener (a SYN with no route back).
 // A dialer's close or redial ends its old connection at the listener, at once if
 // the FIN can reach it, else when the listener's end dies of its keepalive; a listener's close or
@@ -245,13 +253,27 @@ import ReTiCAMsgrPushService
 // Wi-Fi) is pushed for only once the hub's own end would have died, 24 or 29 s after the cut
 // (`recordPush`); before that what the hub writes for it is lost. SYN retry timing within the connect
 // timeout; a dial into a silent network that the far end later answers late; the app's
-// Wi-Fi-avoiding redial (`DialRoute`).
+// Wi-Fi-avoiding redial after a dial that TIMED OUT over Wi-Fi (after a refused one it is
+// modelled, `WorldSocket.open`); a Mac with a second interface (Ethernet); a hub connection that
+// came up over cellular is treated as any other afterwards.
 //
 // Reading what each medium carried: `arrivalMedia(of:since:)` (the media by which a DATA or
 // LINKREQUEST packet for a phone's delivery destination reached its app), `pathRequests(by:for:
 // since:)` and `fullAnnounces(by:since:)` (what a phone's app handed its interfaces, by parsing
 // every frame and LAN datagram it wrote, whether or not it arrived), `interfaceUps(of:)` (sampled
 // at every pass of the network), `dialTimeouts(of:on:)`.
+
+/// A phone's network as its dials see it (`WorldSocket.open`).
+private struct DialPath: Sendable {
+    /// The phone's path monitor (`Phone.networkPath`), the world's record of its network: Wi-Fi
+    /// until `changeNetwork` (or a cell) reports cellular; a monitor that has not reported yet is
+    /// on the Wi-Fi the phone is on.
+    let network: NetworkPathTracker
+    /// An iPhone has cellular beside its Wi-Fi; a Mac has no interface but Wi-Fi.
+    let hasCellular: Bool
+    /// A dial on `.any` goes over Wi-Fi (the path ReTiCA reads, `currentPath.usesInterfaceType(.wifi)`).
+    var overWiFi: Bool { network.current == .wifi || network.current == .unknown }
+}
 
 /// One mock TCP connection. A client (phone or propagation node) has one, to the hub; the hub has
 /// one per client.
@@ -299,8 +321,9 @@ private final class WorldSocket: Sendable {
     /// the listening socket), or it is off the listener (`take`), or its listener is not listening
     /// on 4242 (stopped, killed, or moved with `listenPort`). A closed port answers a SYN with a
     /// reset, so the dial fails at once ("connection refused", ECONNREFUSED) and the app redials on
-    /// its own backoff: 5 s after the failure (ReTiCA TCPClientInterface.swift:25-26, `reconnectDelay`;
-    /// armed by `.disconnected`, :207-221). Into a network that does not carry (either phone silenced
+    /// its own backoff, 5 s after the failure (ReTiCA TCPClientInterface.swift:25-26, `reconnectDelay`;
+    /// armed by `.disconnected`, :207-221), and that redial avoids Wi-Fi when the refused one went
+    /// over it (`DialRoute`, see `open`). Into a network that does not carry (either phone silenced
     /// on the listener) the SYN gets no answer, so the dial waits for the world (`carryDials`).
     var refusedAtFarEnd: Bool {
         guard let far = farEnd.value else { return false }
@@ -315,6 +338,19 @@ private final class WorldSocket: Sendable {
     let generation = LockIsolated(0)
     /// Dials that got no answer within the connect timeout: when made, when they failed.
     let timedOutDials = LockIsolated<[(dialedAt: TestClock<Duration>.Instant, failedAt: TestClock<Duration>.Instant)]>([])
+    /// The owner's network as its dials see it, set for a phone (`AppWorld.phone`); nil for the
+    /// hub's ends, the propagation node and a correspondent, which sit on a wired network: no dial
+    /// of theirs goes over Wi-Fi, so none is ever made to avoid it.
+    let dialPath = LockIsolated<DialPath?>(nil)
+    /// The dial now open or waiting: the route it took, whether it went over Wi-Fi, and the
+    /// process's next-route slot its ending writes (see `open`).
+    private let current = LockIsolated<(route: DialRoute, overWiFi: Bool, next: LockIsolated<DialRoute>)?>(nil)
+    /// The dial now waiting went off Wi-Fi over cellular to a listener's LAN address, which cellular
+    /// does not reach: it gets no answer and fails at the connect timeout (`AppWorld.carryDials`).
+    let offWiFiUnreachable = LockIsolated(false)
+    /// Every dial the app made, in order: when (world clock) and its route. `dials` holds what the
+    /// far end saw; a dial with no path at all (off Wi-Fi on a Mac) is only here.
+    let routeLog = LockIsolated<[(at: TestClock<Duration>.Instant, route: DialRoute)]>([])
     private let clock: TestClock<Duration>
 
     private struct Channel {
@@ -340,15 +376,68 @@ private final class WorldSocket: Sendable {
     /// connection, up as soon as it opens, so a stale stream can never be read again. While the
     /// far end refuses (`refusedUntil`, or a listener dial's `refusedAtFarEnd`), a dial fails at
     /// once (`.disconnected`, then the stream ends) and the socket stays down.
-    func open() -> AsyncStream<TCPEvent> {
+    ///
+    /// The dial's route (final review F-2). ReTiCA keeps one `NWConnectionActor` per slot for the
+    /// life of the process (TCPConnectionPool.swift:45-46), and each dial takes the route its
+    /// previous one left (`route = nextRoute; nextRoute = .any`, TCPConnection.swift:157-160). A
+    /// refusal arrives as `.waiting` and ends the dial through `endOfDial` (:192-203, :213-218),
+    /// which sets the next route by `DialRoute.next` (:79-81): after a refused dial over Wi-Fi the
+    /// next one is made with Wi-Fi prohibited (:123), and the one after that may use Wi-Fi again.
+    /// `next` is this process's slot for that route (`Wiring.apply` makes one per process). What
+    /// an off-Wi-Fi dial reaches here:
+    ///  - a Mac (no interface but Wi-Fi): no path, so it fails at once, never leaving the machine
+    ///    (not in `dials`), and the next dial, 5 s later, goes over Wi-Fi: a refused Wi-Fi dial is
+    ///    followed by the next Wi-Fi dial 10 s later;
+    ///  - an iPhone's dial of a listener: over cellular to a LAN address, which it does not reach,
+    ///    so it waits out the connect timeout (15 s, :114) and the next Wi-Fi dial comes 25 s after
+    ///    the refusal;
+    ///  - an iPhone's dial of the hub: over cellular, which reaches the hub (as `changeNetwork` has
+    ///    it), so it is answered as any hub dial is: refused while the hub refuses, else connected
+    ///    (and that connection rides cellular; nothing here models it differently afterwards).
+    /// Reference redials on the same route after `RECONNECT_WAIT` = 5 s (RNS TCPInterface.py:80,
+    /// :253-277). NOT modelled: the product also avoids Wi-Fi after a dial over it that TIMED OUT
+    /// (`.failed`, :189-191, through the same `endOfDial`); here a timed-out dial leaves the next
+    /// one on `.any`, so a silenced Mac redials into the silence 5 s earlier than it would, and a
+    /// silenced iPhone never tries cellular (whether cellular reaches the hub during a silence is
+    /// a premise the world does not state).
+    func open(next: LockIsolated<DialRoute>) -> AsyncStream<TCPEvent> {
         let now = clock.now
         generation.withValue { $0 += 1 }
+        let route = next.value
+        next.setValue(.any)
+        routeLog.withValue { $0.append((now, route)) }
+        let path = dialPath.value
+        // Over Wi-Fi only on the `.any` route of a phone whose network is Wi-Fi.
+        let overWiFi = route == .any && (path?.overWiFi ?? false)
+        current.setValue((route, overWiFi, next))
+        offWiFiUnreachable.setValue(false)
         let refusedByFarEnd = refusedAtFarEnd
+        let isListenerDial: Bool = if case .listenerDial = role { true } else { false }
         return channel.withValue { channel in
             channel.opens += 1
+            if route == .avoidWiFi, !(path?.hasCellular ?? false) {
+                // No path off Wi-Fi: `.waiting` at once, so `endOfDial` (the next dial is `.any`).
+                let (stream, input) = AsyncStream<TCPEvent>.makeStream()
+                input.yield(.disconnected(reason: endOfDial("no network path", next: next)))
+                input.finish()
+                channel.stream = stream
+                channel.input = input
+                down.setValue(true)
+                return stream
+            }
+            if route == .avoidWiFi, isListenerDial {
+                // Over cellular to a LAN address: no answer until the connect timeout.
+                let (stream, input) = AsyncStream<TCPEvent>.makeStream()
+                channel.stream = stream
+                channel.input = input
+                down.setValue(true)
+                offWiFiUnreachable.setValue(true)
+                pendingSince.setValue(now)
+                return stream
+            }
             if refusedByFarEnd || refusedUntil.value.map({ now < $0 }) == true {
                 let (stream, input) = AsyncStream<TCPEvent>.makeStream()
-                input.yield(.disconnected(reason: "connection refused"))
+                input.yield(.disconnected(reason: endOfDial("connection refused", next: next)))
                 input.finish()
                 channel.stream = stream
                 channel.input = input
@@ -369,7 +458,6 @@ private final class WorldSocket: Sendable {
             // A listener dial its far end does not refuse, or a hub dial into a network that does
             // not carry: no answer yet. The world answers it (`AppWorld.carryDials`): connected,
             // refused, or timed out.
-            let isListenerDial: Bool = if case .listenerDial = role { true } else { false }
             if isListenerDial || dialsWait.value {
                 let (stream, input) = AsyncStream<TCPEvent>.makeStream()
                 channel.stream = stream
@@ -409,23 +497,46 @@ private final class WorldSocket: Sendable {
     func close() {
         down.setValue(true)
         pendingSince.setValue(nil)
+        offWiFiUnreachable.setValue(false)
         generation.withValue { $0 += 1 }
         closedAt.setValue(clock.now)
     }
 
+    /// How a dial that did not connect ends, as ReTiCA's `endOfDial` (TCPConnection.swift:213-218)
+    /// ends it: the next dial's route from `DialRoute.next` (the product's own rule), and the
+    /// reason worded as the product words it, which the app's dial history records.
+    private func endOfDial(_ reason: String, next: LockIsolated<DialRoute>) -> String {
+        guard let dial = current.value else { return reason }
+        let following = DialRoute.next(after: dial.route, connected: false, overWiFi: dial.overWiFi)
+        next.setValue(following)
+        var text = dial.route == .avoidWiFi ? "\(reason) (off Wi-Fi)" : reason
+        if following == .avoidWiFi { text += "; next dial avoids Wi-Fi" }
+        return text
+    }
+
     /// The world answers the dial waiting on this socket: connected (it carries from now on), or
-    /// failed with `reason` (the stream ends). `timedOut`: it failed by the connect timeout.
+    /// failed with `reason` (the stream ends). `timedOut`: it failed by the connect timeout, which
+    /// leaves the next dial on `.any` (unmodelled, see `open`); a refusal ends it by `endOfDial`.
     func answerDial(connected: Bool, reason: String = "connection refused", timedOut: Bool = false) {
         let now = clock.now
         guard let since = pendingSince.value else { return }
         pendingSince.setValue(nil)
+        let offWiFi = current.value?.route == .avoidWiFi
+        offWiFiUnreachable.setValue(false)
+        let text: String = if connected { reason } else if timedOut {
+            offWiFi ? "\(reason) (off Wi-Fi)" : reason
+        } else if let next = current.value?.next {
+            endOfDial(reason, next: next)
+        } else {
+            reason
+        }
         channel.withValue { channel in
             if connected {
                 channel.input.yield(.connected)
                 down.setValue(false)
                 connectedAt.setValue(now)
             } else {
-                channel.input.yield(.disconnected(reason: reason))
+                channel.input.yield(.disconnected(reason: text))
                 channel.input.finish()
                 down.setValue(true)
             }
@@ -778,12 +889,15 @@ private struct Wiring: Sendable {
         if let lan { values.autoInterfaceDriver = lan.driver }
         if let listener { values.tcpListener = listener.driver }
         let sockets = sockets
+        // This process's route for each slot's next dial (`WorldSocket.open`): ReTiCA's pool keeps
+        // one connection actor per key for the life of the process, so a new process starts `.any`.
+        let routes = Dictionary(uniqueKeysWithValues: sockets.keys.map { ($0, LockIsolated(DialRoute.any)) })
         values.tcpConnectionPool = TCPConnectionPool(connection: { key in
-            guard let socket = sockets[key] else {
+            guard let socket = sockets[key], let next = routes[key] else {
                 return TCPConnection(open: { _, _ in AsyncStream { $0.finish() } }, send: { _ in }, close: { })
             }
             return TCPConnection(
-                open: { _, _ in socket.open() },
+                open: { _, _ in socket.open(next: next) },
                 send: { frame in socket.write(frame) },
                 close: { socket.close() })
         })
@@ -954,7 +1068,7 @@ final class AppWorld {
     func phone(_ name: String, usesPropagationNode: Bool = true, ratchets: Bool = true,
                platform: Phone.Platform = .iOS, pushRegistered: Bool = true, periodicSync: Bool = true,
                unreachableNode: Bool = false, networkReported: Bool = true, onLAN: Bool = false,
-               deliveryLimitKB: UInt64 = AppDeliveryLimit.kilobytes, onHub: Bool = true,
+               deliveryLimitKB: UInt64? = nil, onHub: Bool = true,
                listens: Bool = false, dialsListenerOf listenerHost: String? = nil) -> Phone {
         precondition(hubs.isEmpty, "make every phone before the hub: the hub gets a connection per client")
         let lan: LANWiring? = onLAN ? LANWiring(linkLocal: newLinkLocal(), clock: clock) : nil
@@ -971,6 +1085,9 @@ final class AppWorld {
                           platform: platform, onLAN: onLAN, deliveryLimitKB: deliveryLimitKB,
                           onHub: onHub, listens: listens, listenerHost: listenerHost, world: self)
         phone.pushRegistered = pushRegistered
+        for socket in sockets {
+            socket.dialPath.setValue(DialPath(network: phone.networkPath, hasCellular: platform == .iOS))
+        }
         if networkReported { phone.networkPath.update(.wifi) }
         phones.append(phone)
         return phone
@@ -1128,7 +1245,7 @@ final class AppWorld {
     /// The owner of `port` is up and dials: its connection reports `.connected` (buffered until the
     /// store opens it).
     /// A phone on the LAN may come up with no hub online: its uplink is then refused (each dial
-    /// fails at once, the app redials 5 s later) until the hub's process starts, which lifts the
+    /// fails at once, the app redials 5 s later, off Wi-Fi after a refusal over it: `WorldSocket.open`) until the hub's process starts, which lifts the
     /// refusal for every such phone.
     fileprivate func connect(_ port: WorldPort) {
         port.online = true
@@ -1433,6 +1550,15 @@ final class AppWorld {
                         moved = true
                     }
                 case let .listenerDial(name):
+                    // An iPhone's off-Wi-Fi dial went over cellular, which does not reach the
+                    // listener's LAN address: no answer, then the connect timeout (`WorldSocket.open`).
+                    if socket.offWiFiUnreachable.value {
+                        if waited {
+                            socket.answerDial(connected: false, reason: "connect timed out", timedOut: true)
+                            moved = true
+                        }
+                        continue
+                    }
                     guard let target = phonePort(name), let listener = target.wiring.listener else {
                         socket.answerDial(connected: false)
                         moved = true
@@ -1849,7 +1975,8 @@ final class AppWorld {
     /// dials of a LAN listener die by their keepalives, and redials time out) for good; the hub
     /// socket until it dies by its keepalive, after which the app's redial (5 s later) goes over
     /// cellular and connects. Not modelled: the app's Wi-Fi-avoiding redial (`DialRoute`, ReTiCA
-    /// TCPConnection.swift:123) beyond that, a new address, AutoInterface losing its address (here
+    /// TCPConnection.swift:123) after a dial that timed out (a listener redial into the silence; a
+    /// refused dial's is modelled, `WorldSocket.open`), a new address, AutoInterface losing its address (here
     /// it stays bound and hears nothing), and the hub's own end of the old connection.
     func changeNetwork(_ phone: Phone) {
         phone.networkPath.update(.cellular)
@@ -1979,6 +2106,18 @@ final class AppWorld {
     /// in it yet.
     func listenerDials(of phone: Phone) -> [(at: Duration, accepted: Bool)] {
         (phone.port.listenerDial?.dials.value ?? []).map { (sinceStart($0.at), $0.accepted) }
+    }
+
+    /// Every dial `phone`'s app made on `medium` (the hub, or its dial of another phone's listener),
+    /// in order: when (time since the world began) and its route (`WorldSocket.open`), dials with
+    /// no path included.
+    func dialRoutes(of phone: Phone, on medium: AppMedium) -> [(at: Duration, route: DialRoute)] {
+        let socket: WorldSocket? = switch medium {
+        case .hub: phone.port.uplink
+        case .listener: phone.port.listenerDial
+        case .lan: nil
+        }
+        return (socket?.routeLog.value ?? []).map { (sinceStart($0.at), $0.route) }
     }
 
     /// The listener connections `listening` holds open that `dialer` dialed (the listener's ends).
@@ -2879,14 +3018,17 @@ final class Hub {
 
     /// The hub does not take `phone`'s connection for the next `seconds` of world time: each dial
     /// fails at once (`.disconnected`) and the socket stays closed, so what the hub writes for the
-    /// phone meanwhile is pushed. The app redials 5 s after a failed dial.
+    /// phone meanwhile is pushed. The app redials 5 s after a failed dial, and after a refusal over
+    /// Wi-Fi that redial avoids Wi-Fi (`WorldSocket.open`): a Mac's has no path, so its next Wi-Fi
+    /// dial is 10 s after the refusal; an iPhone's goes over cellular, which reaches the hub.
     func refuse(_ phone: Phone, forSeconds seconds: Int) {
         phone.port.uplink?.refusedUntil.setValue(world.clock.now.advanced(by: .seconds(seconds)))
     }
 
     /// The hub resets `phone`'s connection (the app sees `.disconnected`; nothing the app does
     /// closed it) and refuses its dials for the next `seconds` of world time (`refuse`), so the
-    /// app's redial, 5 s after each failed dial, gets through only after that.
+    /// app's redial, 5 s after each failed dial (off Wi-Fi after a refused Wi-Fi one, as `refuse`
+    /// says), gets through only after that.
     func drop(_ phone: Phone, refusingRedialsForSeconds seconds: Int) {
         refuse(phone, forSeconds: seconds)
         phone.port.uplink?.drop()
@@ -3239,8 +3381,10 @@ final class Phone {
     let unreachableNode: Bool
     /// The app has AutoInterface and the phone is on the world's LAN (`AppWorld.phone(onLAN:)`).
     let onLAN: Bool
-    /// The app's delivery limit (`AppWorld.phone(deliveryLimitKB:)`); the app's own value by default.
-    let deliveryLimitKB: UInt64
+    /// A delivery limit the cell sets over the app's (`AppWorld.phone(deliveryLimitKB:)`); nil (the
+    /// default), the harness writes nothing and the limit is what the app's own `AppFeature.State`
+    /// init sets (AppFeature.swift:720-721), so every scenario runs that wiring (final review F-3).
+    let deliveryLimitKB: UInt64?
     /// The hub is in the app's node list and enabled (`AppWorld.phone(onHub:)`).
     let onHub: Bool
     /// The app's listener is reachable in the world (`AppWorld.phone(listens:)`).
@@ -3260,7 +3404,7 @@ final class Phone {
 
     fileprivate init(name: String, port: WorldPort, wiring: Wiring, propagationHex: String?, ratchets: Bool,
                      periodicSync: Bool, unreachableNode: Bool, platform: Platform, onLAN: Bool,
-                     deliveryLimitKB: UInt64, onHub: Bool, listens: Bool, listenerHost: String?,
+                     deliveryLimitKB: UInt64?, onHub: Bool, listens: Bool, listenerHost: String?,
                      world: AppWorld) {
         self.onHub = onHub
         self.listens = listens
@@ -3407,7 +3551,7 @@ final class Phone {
     /// Called inside the store's dependency scope (the `initialState` autoclosure).
     private static func initialState(identity: Identity, pushStorage: PushStorage, periodicSync: Bool,
                                      unreachableNode: Bool, onLAN: Bool, platform: Platform,
-                                     deliveryLimitKB: UInt64, onHub: Bool = true,
+                                     deliveryLimitKB: UInt64?, onHub: Bool = true,
                                      listenerEntry: NodeEntry? = nil) -> AppFeature.State {
         var state = AppFeature.State(identity: identity, pushStorage: pushStorage,
                                      bundleID: "co.example.app", pushEnvironment: .sandbox)
@@ -3418,7 +3562,8 @@ final class Phone {
         state.autoInterfaceAvailable = onLAN
         if onLAN { state.autoInterfaceStopsInBackground = platform == .iOS }
         state.periodicSyncEnabled = periodicSync
-        state.node.client.deliveryTransferLimitKB = deliveryLimitKB
+        // Only a cell's own override: otherwise the limit is the production init's.
+        if let deliveryLimitKB { state.node.client.deliveryTransferLimitKB = deliveryLimitKB }
         if state.nodes.isEmpty {
             // Off the hub, its entry is kept but disabled, so no launch fills an empty list in again.
             var hub = Phone.hubEntry

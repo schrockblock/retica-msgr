@@ -17,12 +17,12 @@ struct AppWorldMediaTests {
     /// Alice and Bob on `medium` only, launched and introduced (each knows a path to the other).
     /// On the listener Alice listens and Bob dials her. Neither uses a propagation node, neither is
     /// registered for pushes, and neither runs the periodic sync.
-    static func pair(on medium: AppMedium) async -> (world: AppWorld, alice: Phone, bob: Phone) {
+    static func pair(on medium: AppMedium, bobPlatform: Phone.Platform = .iOS) async -> (world: AppWorld, alice: Phone, bob: Phone) {
         let world = AppWorld()
         let alice = world.phone("alice", usesPropagationNode: false, platform: .mac, pushRegistered: false,
                                 periodicSync: false, onLAN: medium == .lan, onHub: medium == .hub,
                                 listens: medium == .listener)
-        let bob = world.phone("bob", usesPropagationNode: false, pushRegistered: false, periodicSync: false,
+        let bob = world.phone("bob", usesPropagationNode: false, platform: bobPlatform, pushRegistered: false, periodicSync: false,
                               onLAN: medium == .lan, onHub: medium == .hub,
                               dialsListenerOf: medium == .listener ? "alice" : nil)
         let hub = world.hub()
@@ -190,35 +190,66 @@ struct AppWorldMediaTests {
     }
 
     /// A dial of a phone whose app is not running is refused at once (ruling S31): its OS closed
-    /// the listening port, so the SYN gets a reset, not silence. Alice's app is killed; for 30 s
-    /// every redial of Bob's to her listener is refused when he makes it, none waits the connect
-    /// timeout, and they come exactly `TCPClientInterface.reconnectDelay` (5 s) apart, his slot's
-    /// own backoff (ReTiCA TCPClientInterface.swift:25-26, :207-221). The steps are 3 s long: under
-    /// `probeSafeStep` (5 s), so `safeStep` leaves them alone, and out of phase with the 5 s
-    /// backoff, so a refusal left for the world's next pass (the step's end) would start the next
-    /// backoff late and some gap would be 6 s. (Before S33 the steps asked for were 6 s, which
-    /// `safeStep` capped to 5 s inside the probe window: in phase, so a deferred refusal passed.)
-    /// Relaunched, she is reached by his next redial, within one backoff.
-    @Test func aDialOfAPhoneWhoseAppIsNotRunningIsRefusedAtOnce() async throws {
+    /// the listening port, so the SYN gets a reset, not silence. And a refused dial over Wi-Fi makes
+    /// the next one avoid Wi-Fi (ReTiCA TCPConnection.swift:79-81, :123, :192-218; final review F-2).
+    /// Alice's app is killed; for 60 s Bob's app redials her listener `TCPClientInterface
+    /// .reconnectDelay` (5 s) after each failure (TCPClientInterface.swift:25-26, :207-221), its
+    /// dials alternating between Wi-Fi and off Wi-Fi, starting on Wi-Fi:
+    ///  - every Wi-Fi dial is refused when he makes it, none waits the connect timeout;
+    ///  - Bob on a Mac (no interface but Wi-Fi): an off-Wi-Fi dial has no path and fails at once, so
+    ///    his dials are 5 s apart and his Wi-Fi dials 10 s apart, and no dial times out;
+    ///  - Bob on an iPhone: an off-Wi-Fi dial goes over cellular, which does not reach Alice's LAN
+    ///    address, and fails at the 15 s connect timeout, so his Wi-Fi dials are 25 s apart.
+    /// Reference redials on the same route every 5 s (RNS TCPInterface.py:80, :253-277). Steps of 1 s:
+    /// out of phase with the 5 s backoff, so a refusal left for the world's next pass would start the
+    /// next backoff late and show as a 6 s gap. Relaunched, Alice is reached by Bob's next Wi-Fi dial,
+    /// within one Wi-Fi gap.
+    @Test(arguments: [Phone.Platform.mac, .iOS])
+    func aDialOfAPhoneWhoseAppIsNotRunningIsRefusedAtOnceAndTheNextAvoidsWiFi(bobOn platform: Phone.Platform) async throws {
         try await withMainSerialExecutor {
-            let (world, alice, bob) = await Self.pair(on: .listener)
+            let (world, alice, bob) = await Self.pair(on: .listener, bobPlatform: platform)
             let mark = world.listenerDials(of: bob).count
+            let routeMark = world.dialRoutes(of: bob, on: .listener).count
+            let timeoutMark = world.dialTimeouts(of: bob, on: .listener).count
             await alice.kill()
-            await world.advance(seconds: 30, step: 3)
-            let dials = Array(world.listenerDials(of: bob).dropFirst(mark))
-            #expect(dials.count >= 5, "bob made \(dials.count) answered dials of alice's listener in 30 s while her app was not running")
-            #expect(dials.allSatisfy { !$0.accepted }, "a dial of alice's listener connected while her app was not running")
-            #expect(world.dialTimeouts(of: bob, on: .listener).isEmpty,
-                    "a dial of a phone whose app is not running waited out the connect timeout: \(world.dialTimeouts(of: bob, on: .listener))")
-            let gaps = zip(dials.dropFirst(), dials).map { $0.at - $1.at }
-            #expect(!gaps.isEmpty && gaps.allSatisfy { $0 == TCPClientInterface.reconnectDelay },
-                    "bob's refused dials are not \(TCPClientInterface.reconnectDelay) apart: \(gaps)")
+            await world.advance(seconds: 60, step: 1)
+            let made = Array(world.dialRoutes(of: bob, on: .listener).dropFirst(routeMark))
+            let answered = Array(world.listenerDials(of: bob).dropFirst(mark))
+            let timeouts = Array(world.dialTimeouts(of: bob, on: .listener).dropFirst(timeoutMark))
+            let offWiFiWait: Duration = platform == .iOS ? .seconds(AppWorldTCP.connectTimeout) : .zero
+            let backoff = TCPClientInterface.reconnectDelay
+
+            #expect(made.count >= 4, "bob made \(made.count) dials of alice's listener in 60 s while her app was not running")
+            #expect(made.enumerated().allSatisfy { $0.element.route == ($0.offset.isMultiple(of: 2) ? .any : .avoidWiFi) },
+                    "bob's dials do not alternate Wi-Fi, off Wi-Fi: \(made.map(\.route))")
+            let gaps = zip(made.dropFirst(), made).map { ($0.at - $1.at, $1.route) }
+            #expect(!gaps.isEmpty && gaps.allSatisfy { $0.0 == ($0.1 == .any ? backoff : offWiFiWait + backoff) },
+                    "bob's dials are not 5 s after a Wi-Fi dial and \(offWiFiWait + backoff) after an off-Wi-Fi one: \(gaps.map(\.0))")
+            let wifi = made.filter { $0.route == .any }.map(\.at)
+            let wifiGaps = zip(wifi.dropFirst(), wifi).map { $0 - $1 }
+            #expect(!wifiGaps.isEmpty && wifiGaps.allSatisfy { $0 == .seconds(platform == .iOS ? 25 : 10) },
+                    "bob's Wi-Fi dials of alice's listener are not \(platform == .iOS ? 25 : 10) s apart: \(wifiGaps)")
+            #expect(answered.allSatisfy { !$0.accepted }, "a dial of alice's listener connected while her app was not running")
+            // Every Wi-Fi dial was refused when made: none of them timed out.
+            #expect(timeouts.allSatisfy { t in made.contains { $0.route == .avoidWiFi && t.dialedAt == $0.at } },
+                    "a Wi-Fi dial of a phone whose app is not running waited out the connect timeout: \(timeouts)")
+            if platform == .iOS {
+                #expect(!timeouts.isEmpty && timeouts.allSatisfy { $0.failedAt - $0.dialedAt == .seconds(AppWorldTCP.connectTimeout) },
+                        "bob's dials over cellular did not each wait out the connect timeout: \(timeouts)")
+                #expect(answered.count == wifi.count + timeouts.count,
+                        "the answered dials are the refused Wi-Fi ones and the timed-out cellular ones: \(answered.count) vs \(wifi.count) + \(timeouts.count)")
+            } else {
+                #expect(timeouts.isEmpty, "a Mac's dial off Wi-Fi waited: \(timeouts)")
+                // A dial with no path never leaves the Mac: only the Wi-Fi ones reach Alice's port.
+                #expect(answered.map(\.at) == wifi, "the dials that reached alice's port are not bob's Wi-Fi dials: \(answered.map(\.at)) vs \(wifi)")
+            }
             #expect(bob.connectedInterfaces(on: .listener).isEmpty, "bob is up on alice's listener while her app is not running")
 
             alice.startNewProcess()
             await alice.open()
-            let up = await world.advance(upTo: 6) { !bob.connectedInterfaces(on: .listener).isEmpty }
-            #expect(up, "bob's redial did not reach alice's relaunched listener within one backoff")
+            let up = await world.advance(upTo: platform == .iOS ? 26 : 11) { !bob.connectedInterfaces(on: .listener).isEmpty }
+            #expect(up, "bob's next Wi-Fi dial did not reach alice's relaunched listener within one Wi-Fi gap")
+            #expect(world.dialRoutes(of: bob, on: .listener).last?.route == .any, "bob connected on a dial off Wi-Fi")
             await world.shutDown()
         }
     }
@@ -555,7 +586,9 @@ struct AppWorldMediaTests {
             await world.advance(seconds: 5, step: 5)
             alice.startNewProcess()
             await alice.open()
-            let up = await world.advance(upTo: 15) { !alice.connectedInterfaces(on: .listener).isEmpty }
+            // Bob (an iPhone) was refused over Wi-Fi at +5 s, so his next dial went over cellular and
+            // timed out; his next Wi-Fi dial is 25 s after the refusal (`WorldSocket.open`, F-2).
+            let up = await world.advance(upTo: 30) { !alice.connectedInterfaces(on: .listener).isEmpty }
             #expect(up, "bob's redial did not reach alice's relaunched listener")
             #expect(alice.connectedInterfaces(on: .listener).map(\.rawValue) == ["tcpserver:1"],
                     "the relaunched listener numbered bob's connection \(alice.connectedInterfaces(on: .listener).map(\.rawValue))")
