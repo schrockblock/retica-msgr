@@ -90,10 +90,11 @@ import ReTiCATransport
 //    it, and every online tiny cell that loaded a dead route was late: IS-30, wrapped per clause
 //    (`bound`, and `boundary` for the relaunched route) until it was FIXED in ReTiCA 842a968
 //    (`Transport.restoredRouteUsable`: such a route is dropped at load). Every cell passes unwrapped
-//    against IS-30. Since AppWorld models the Wi-Fi-avoiding redial (final review F-2), the 18 online
-//    lan → listener orphan cells miss their `bound` (Delivered at +27 s against 9 s: Bob's iPhone,
-//    refused over Wi-Fi while Alice's app was down, dials her next over cellular and times out),
-//    wrapped as IS-33 (`AppTransitionKnownIssues`); the message still arrives, once.
+//    against IS-30. When AppWorld began to model the Wi-Fi-avoiding redial (final review F-2), the
+//    18 online lan → listener orphan cells missed their `bound` (Delivered at +27 s against 9 s:
+//    Bob's iPhone, refused over Wi-Fi while Alice's app was down, dialled her next over cellular and
+//    timed out): IS-33, FIXED in ReTiCA by ruling S42 (a refused dial of a LAN address does not
+//    avoid Wi-Fi, `DialRoute.isLocalAddress`, cec186e); they pass unwrapped.
 //    `orphanKilledReusedConn` (listener → hub, listener → lan; online): Carol's app dials Alice's
 //    listener after Bob, so Bob is `tcpserver:1` and Carol `tcpserver:2`; after the kill Carol
 //    redials first and is `tcpserver:1` in the new process (ids are numbered per process), so the
@@ -102,10 +103,9 @@ import ReTiCATransport
 //    was handed to her too when her redial landed before Alice's other interface was up. This row
 //    pins the other order (ruling S31, a `premise`): Bob reconnects first, Alice's second medium
 //    up after the relaunch strictly before Carol's redial of her listener (with dials to a phone
-//    whose app is not running refused, Carol's redial comes round on her 5 s backoff, and after a
-//    refusal over Wi-Fi her next dial avoids Wi-Fi, over cellular to a LAN address it does not
-//    reach, so her next Wi-Fi dial is 25 s after the refusal (an iPhone; AppWorld `WorldSocket.open`,
-//    final review F-2); after the hub at +0 s and the LAN at +2 s; before S31 the world held her dial waiting and connected it
+//    whose app is not running refused, Carol's redial comes round on her 5 s backoff, on Wi-Fi,
+//    since a refused dial of a LAN address does not avoid it (ruling S42), after the hub at +0 s
+//    and the LAN at +2 s; before S31 the world held her dial waiting and connected it
 //    at the relaunch instant). `orphanKilledCarolFirst` covers Carol first (fix round 7): Alice's second
 //    medium carries nothing until Carol's connection is up, and the bound counts from when it does
 //    (`lostFirstRequest`: the resend's first path request cannot be answered then). There every
@@ -789,10 +789,10 @@ struct AppTransitionTimers {
     ///    `RECONNECT_WAIT`, :253-277: reference redials on the same route every 5 s).
     /// (AppWorld refuses such a dial when it is made since ruling S31.) ReTiCA's slot also redials
     /// 5 s after each failure, with no backoff after repeated refusals (TCPClientInterface.swift:
-    /// 207-221), but every refused dial over Wi-Fi makes the next one avoid Wi-Fi (TCPConnection.swift:
-    /// 79-81, :192-218; final review F-2): Bob is an iPhone, so that dial goes over cellular, does not
-    /// reach Alice's LAN address and fails at the 15 s connect timeout, and his next Wi-Fi dial comes
-    /// 25 s after the refusal (AppWorld `WorldSocket.open`). The term stays reference's.
+    /// 207-221), and on the same route: a refused dial over Wi-Fi makes the next one avoid Wi-Fi,
+    /// but not toward a LAN address such as Alice's (ReTiCA `DialRoute.isLocalAddress`, ruling S42;
+    /// before it Bob's iPhone went over cellular, timed out, and redialled on Wi-Fi 25 s after the
+    /// refusal: IS-33). The term is reference's.
     /// NOT CONTROLLED: the phase of Bob's redial against Alice's relaunch.
     static func upAfterLaunch(_ medium: AppMedium) -> Double {
         switch medium {
@@ -910,20 +910,10 @@ enum AppTransitionKnownIssues {
     /// (clause|cell description) → known issue id and whether it is intermittent. Filled from the
     /// matrix runs; progress.md has the ledger. IS-30 (83 clauses in the kill, quit and Carol-first
     /// orphan rows) is fixed in ReTiCA 842a968, and every one of those cells passes unwrapped
-    /// (stale-route Task 11d); its text is kept below as the record. IS-33 (final review F-2, app
-    /// final fix wave): the `bound` clause of the 18 online lan → listener orphan cells (resent,
-    /// killed and quit, before and after the flush, three sizes), each Delivered 27 s after the
-    /// relaunch against a 9 s bound, in every run since AppWorld models the Wi-Fi-avoiding redial.
-    static let table: [String: (id: String, intermittent: Bool)] = {
-        var table: [String: (id: String, intermittent: Bool)] = [:]
-        for transition in ["orphanResentBeforeFlush", "orphanResentAfterFlush", "orphanKilledBeforeFlush",
-                           "orphanKilledAfterFlush", "orphanQuitBeforeFlush", "orphanQuitAfterFlush"] {
-            for size in ["tiny", "431", "2000"] {
-                table["bound|lan→listener \(transition) online \(size)"] = ("IS-33", false)
-            }
-        }
-        return table
-    }()
+    /// (stale-route Task 11d); its text is kept below as the record. Likewise IS-33 (the `bound`
+    /// clause of the 18 online lan → listener orphan cells, wrapped in the app final fix wave), fixed
+    /// in ReTiCA cec186e (ruling S42); those cells pass unwrapped. Empty.
+    static let table: [String: (id: String, intermittent: Bool)] = [:]
 
     static func issue(_ description: String, _ clause: AppTransitionClause) -> (text: String, intermittent: Bool)? {
         guard let entry = table["\(clause.rawValue)|\(description)"] else { return nil }
@@ -931,7 +921,7 @@ enum AppTransitionKnownIssues {
     }
 
     static let texts: [String: String] = [
-        "IS-33": "IS-33 (app final fix wave, final review F-2; awaiting a ruling): a refused dial over Wi-Fi makes ReTiCA's next dial avoid Wi-Fi (ReTiCA TCPConnection.swift:79-81, `endOfDial` :213-218, `prohibitedInterfaceTypes = [.wifi]` :123), so after Alice's app ends (quit or killed; her OS closes the listening port and Bob's dial is refused, ECONNREFUSED) Bob's iPhone makes its next dial of her LAN listener over cellular, which cannot reach a LAN address and waits out the 15 s connect timeout (:114); his next Wi-Fi dial is 25 s after the refusal, so Alice's relaunched app has its listener connection, and resends the orphan, 27 s after the relaunch: Delivered at +27 s against a 9 s bound (`upAfterLaunch(.listener)` 5 s + a pass). The message arrives, once. Reference redials on the same route every 5 s (RNS 1.6.0 TCPInterface.py:80 `RECONNECT_WAIT`, :253-277), so it would meet the bound. The product treats a host that ANSWERED over Wi-Fi (a reset) as a Wi-Fi black hole; the fix is the product's (e.g. avoid Wi-Fi only after a timed-out dial), not the bound's.",
+        "IS-33": "IS-33 (FIXED in ReTiCA cec186e, ruling S42: a refused dial of a private, link-local or loopback address does not make the next dial avoid Wi-Fi, `DialRoute.isLocalAddress`; found in the app final fix wave, final review F-2): a refused dial over Wi-Fi makes ReTiCA's next dial avoid Wi-Fi (ReTiCA TCPConnection.swift:79-81, `endOfDial` :213-218, `prohibitedInterfaceTypes = [.wifi]` :123), so after Alice's app ends (quit or killed; her OS closes the listening port and Bob's dial is refused, ECONNREFUSED) Bob's iPhone makes its next dial of her LAN listener over cellular, which cannot reach a LAN address and waits out the 15 s connect timeout (:114); his next Wi-Fi dial is 25 s after the refusal, so Alice's relaunched app has its listener connection, and resends the orphan, 27 s after the relaunch: Delivered at +27 s against a 9 s bound (`upAfterLaunch(.listener)` 5 s + a pass). The message arrives, once. Reference redials on the same route every 5 s (RNS 1.6.0 TCPInterface.py:80 `RECONNECT_WAIT`, :253-277), so it would meet the bound. The product treated a LAN host that answered over Wi-Fi (a reset) as a Wi-Fi black hole; the fix keeps a LAN address's next dial on Wi-Fi, and the cells pass unwrapped.",
         "IS-30": "IS-30 (FIXED in ReTiCA 842a968: a restored route on a spawned interface it was not learned on is dropped at load and deleted from the store, `Transport.restoredRouteUsable`; ruling S26): after ANY Mac quit (`.terminating`, AppFeature.swift:1843-1851: no endpoint stop) as after a kill, a crash or a power loss, nothing culls the routes on spawned interfaces and removePaths never runs (the only `.endpoint(.stop)` is the person's Disconnect, AppFeature.swift:1944), so the relaunched app restores a route on a spawned interface that no longer exists (an AutoInterface peer `auto:`, an accepted listener connection `tcpserver:N`): ReTiCA Transport.swift:2804-2840 (`.destinationsLoaded` -> `restoreLearned`, :2852-2863) drops only expired, future-dated and superseded rows, never one whose interface is absent. The launch resend of an orphan (AppFeature.swift:2017-2021, :4560-4596) then sends on it with no Send gate and no chat-open path request: a tiny opportunistic copy is rediscovered only at its third attempt (Delivered 17-23 s after the relaunch against a 4-9 s bound), and where the `tcpserver:` id was reissued in the new process to another peer (Carol), the copy is handed to that peer; when her connection is the relaunched app's first interface and the second medium is the hub, a link-size orphan is never delivered at all (Not sent: the restored route on her live `tcpserver:1` carries Bob's newer listener announce, the hub answers each path request with its cached OLDER emission of Bob's announce, and the recency rule, Transport.swift `shouldReplace`, rejects it; the interface is live, so the stranded-route rule does not apply. The cause is the emission's age, not the hop count. Reference behaves the same on such a route, Transport.py:2545-2575, which is why it must never be restored). Reference RNS 1.6.0 loads the path table only with transport enabled and drops an entry whose receiving interface is absent (Transport.py:534-581; :555, :565, :581), so it would ask at once. Fixed as ruling S26 asked (stale-route Task 11d): restored routes on spawned interfaces are dropped at load; these cells pass unwrapped against the fixed snapshot.",
     ]
 }
@@ -1944,11 +1934,10 @@ enum AppTransitionScenario {
         // The bound counts from the relaunch, or, Carol first, from when the second medium is back.
         var boundFrom = launchedAt
         if carolFirst {
-            // Carol (an iPhone) was refused over Wi-Fi while Alice's app was down, so her next dial
-            // went over cellular and timed out (15 s): her next Wi-Fi dial is 25 s after the refusal
-            // (ReTiCA TCPConnection.swift:79-81; AppWorld `WorldSocket.open`, final review F-2). A
-            // harness wait for the premise, not a bound: the bound counts from when she is up.
-            let carolUp = await wait(world, upTo: 30, until: {
+            // A harness wait for the premise (the bound counts from when Carol is up). Carol redials
+            // Alice's LAN listener on Wi-Fi every 5 s (ruling S42: a refused dial of a LAN address
+            // does not avoid Wi-Fi), so 15 s covers it; IS-33 had stretched her redial to 25 s.
+            let carolUp = await wait(world, upTo: 15, until: {
                 alice.store.state.connectedInterfaces.contains(InterfaceID("tcpserver:1"))
             })
             check(carolUp && alice.connectedInterfaces(on: second).isEmpty, .premise, description,

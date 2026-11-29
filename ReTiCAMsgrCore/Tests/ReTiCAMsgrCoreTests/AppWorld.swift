@@ -7,7 +7,7 @@ import SQLiteData
 import GRDB
 import ReTiCA
 import ReTiCAKeychain
-// @testable for `DialRoute.next(after:connected:overWiFi:)`, the product's own route rule.
+// @testable for `DialRoute.next(after:connected:overWiFi:host:)`, the product's own route rule.
 @testable import ReTiCAInterfaces
 import ReTiCANode
 import ReTiCATransport
@@ -207,12 +207,12 @@ import ReTiCAMsgrPushService
 // port, which answers the SYN with a reset (ECONNREFUSED), and the dialer redials on its own
 // backoff, 5 s after the failure (ReTiCA TCPClientInterface.swift:25-26, :207-221; ruling S31,
 // Task 11e fix round 1: before it a dial into a phone whose app was not running waited and
-// connected the instant the app listened again). That redial avoids Wi-Fi, because the refused
-// dial went over it (ReTiCA TCPConnection.swift:79-81, :192-218; final review F-2, ruling S39):
-// a Mac's has no path and fails at once, so the next Wi-Fi dial comes 10 s after the refusal; an
-// iPhone's goes over cellular, which does not reach the listener's LAN address, and fails at the
-// connect timeout, so the next Wi-Fi dial comes 25 s after the refusal (`WorldSocket.open`;
-// reference redials on the same route after 5 s, RNS TCPInterface.py:80). Left waiting, then failed after the connect
+// connected the instant the app listened again). That redial stays on Wi-Fi: a refused dial over
+// Wi-Fi makes the product's next dial avoid Wi-Fi (ReTiCA TCPConnection.swift `DialRoute`; final
+// review F-2), but not toward a LAN address, which cellular cannot reach (ruling S42, the fix of
+// IS-33: before it an iPhone's next Wi-Fi dial of a listener came 25 s after a refusal, a Mac's
+// 10 s), and a listener is dialled at its LAN address (`WorldSocket.routeHost`), as reference
+// redials the same route after 5 s (RNS TCPInterface.py:80). Left waiting, then failed after the connect
 // timeout (15 s), only when either phone is silenced on the listener (a SYN with no route back).
 // A dialer's close or redial ends its old connection at the listener, at once if
 // the FIN can reach it, else when the listener's end dies of its keepalive; a listener's close or
@@ -290,6 +290,12 @@ private final class WorldSocket: Sendable {
     static let port: UInt16 = 4242
     let role: Role
     let host: String
+    /// The host the product's route rule sees for this dial (`open`): a listener dial is of the
+    /// other phone's LAN address, a private literal; anything else of its name.
+    var routeHost: String {
+        if case let .listenerDial(name) = role { return Phone.listenerLANAddress(of: name) }
+        return host
+    }
     /// What the store wrote, oldest first, each with the instant of the world clock it was written
     /// (a deaf hub judges a frame by when it was written, not when the world carried it).
     let out = LockIsolated<[(frame: Data, writtenAt: TestClock<Duration>.Instant)]>([])
@@ -322,8 +328,8 @@ private final class WorldSocket: Sendable {
     /// on 4242 (stopped, killed, or moved with `listenPort`). A closed port answers a SYN with a
     /// reset, so the dial fails at once ("connection refused", ECONNREFUSED) and the app redials on
     /// its own backoff, 5 s after the failure (ReTiCA TCPClientInterface.swift:25-26, `reconnectDelay`;
-    /// armed by `.disconnected`, :207-221), and that redial avoids Wi-Fi when the refused one went
-    /// over it (`DialRoute`, see `open`). Into a network that does not carry (either phone silenced
+    /// armed by `.disconnected`, :207-221), on Wi-Fi again: a listener is a LAN address, which the
+    /// product never avoids Wi-Fi for (`DialRoute`, ruling S42; see `open`). Into a network that does not carry (either phone silenced
     /// on the listener) the SYN gets no answer, so the dial waits for the world (`carryDials`).
     var refusedAtFarEnd: Bool {
         guard let far = farEnd.value else { return false }
@@ -382,15 +388,20 @@ private final class WorldSocket: Sendable {
     /// previous one left (`route = nextRoute; nextRoute = .any`, TCPConnection.swift:157-160). A
     /// refusal arrives as `.waiting` and ends the dial through `endOfDial` (:192-203, :213-218),
     /// which sets the next route by `DialRoute.next` (:79-81): after a refused dial over Wi-Fi the
-    /// next one is made with Wi-Fi prohibited (:123), and the one after that may use Wi-Fi again.
+    /// next one is made with Wi-Fi prohibited (:123), and the one after that may use Wi-Fi again;
+    /// but never after a dial to a LAN address (`DialRoute.isLocalAddress`, ReTiCA S42 fix of IS-33):
+    /// cellular cannot reach one. The route rule is given the host the product would see
+    /// (`routeHost`): the hub's name, a hostname, keeps the avoidance; a listener dial is of the
+    /// other phone's LAN address (a private literal, `Phone.listenerLANAddress`; the world's entry
+    /// names the phone only to wire the dial), so a refused one is redialled on Wi-Fi 5 s later.
     /// `next` is this process's slot for that route (`Wiring.apply` makes one per process). What
     /// an off-Wi-Fi dial reaches here:
     ///  - a Mac (no interface but Wi-Fi): no path, so it fails at once, never leaving the machine
-    ///    (not in `dials`), and the next dial, 5 s later, goes over Wi-Fi: a refused Wi-Fi dial is
-    ///    followed by the next Wi-Fi dial 10 s later;
+    ///    (not in `dials`), and the next dial, 5 s later, goes over Wi-Fi: a refused Wi-Fi dial of
+    ///    the hub is followed by the next Wi-Fi dial 10 s later;
     ///  - an iPhone's dial of a listener: over cellular to a LAN address, which it does not reach,
-    ///    so it waits out the connect timeout (15 s, :114) and the next Wi-Fi dial comes 25 s after
-    ///    the refusal;
+    ///    so it waits out the connect timeout (15 s, :114). Since the S42 fix no refused listener
+    ///    dial leads here; the branch stays for a listener named by a hostname;
     ///  - an iPhone's dial of the hub: over cellular, which reaches the hub (as `changeNetwork` has
     ///    it), so it is answered as any hub dial is: refused while the hub refuses, else connected
     ///    (and that connection rides cellular; nothing here models it differently afterwards).
@@ -507,7 +518,7 @@ private final class WorldSocket: Sendable {
     /// reason worded as the product words it, which the app's dial history records.
     private func endOfDial(_ reason: String, next: LockIsolated<DialRoute>) -> String {
         guard let dial = current.value else { return reason }
-        let following = DialRoute.next(after: dial.route, connected: false, overWiFi: dial.overWiFi)
+        let following = DialRoute.next(after: dial.route, connected: false, overWiFi: dial.overWiFi, host: routeHost)
         next.setValue(following)
         var text = dial.route == .avoidWiFi ? "\(reason) (off Wi-Fi)" : reason
         if following == .avoidWiFi { text += "; next dial avoids Wi-Fi" }
@@ -3397,6 +3408,13 @@ final class Phone {
         let n = host.utf8.reduce(0) { ($0 &* 31 &+ Int($1)) & 0xFFFF }
         return NodeEntry(id: UUID(uuidString: "4855B000-0000-4000-8001-00000000\(String(format: "%04X", n))")!,
                   name: host, host: host, port: Int(WorldSocket.port), enabled: true)
+    }
+
+    /// The LAN address a person types to reach the listener of the phone `host` names (a private
+    /// literal, 192.168.0.x): what the product's route rule sees for a dial of it (`WorldSocket
+    /// .routeHost`). The entry itself carries the name, which is how the world wires the dial.
+    nonisolated static func listenerLANAddress(of host: String) -> String {
+        "192.168.0.\(100 + host.utf8.reduce(0) { ($0 &* 31 &+ Int($1)) % 150 })"
     }
 
     /// The node entry for the listener this phone dials, nil when it dials none.
