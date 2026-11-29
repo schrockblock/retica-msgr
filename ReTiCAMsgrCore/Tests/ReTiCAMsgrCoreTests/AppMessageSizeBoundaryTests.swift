@@ -40,16 +40,27 @@ import ComposableArchitecture
 //    (Resource.swift:10, ResourceTransfer.swift:139), parts of LinkSession.resourceSDU 464 B
 //    (LinkSession.swift:53): an incompressible stream of 64 + 16·⌊(4 + D)/16⌋ ≤ 74 × 464 = 34,336 B,
 //    D ≤ 34,283 (online); off, container 34,270/34,286, packed 34,143/34,144.
+//  - the compressed 74-part edge: the same 74 parts of a stream bz2 HAS shrunk. The edge is in parts,
+//    not bytes, so the cells sit mid-part on each side rather than a byte apart: an 80,000 B file of
+//    r xorshift bytes then 'x' (`ComposedMessage.mixed`), r = 33,380 → 74 parts and r = 33,843 →
+//    75 parts (+ 1 HMU). Each r is about 230 random bytes from the r where the part count changes
+//    (33,152 / 33,609 / 34,077, found by bisection with the real builders and Bzip2), and a
+//    randomized 64 B signature moves the bz2 output by at most ~41 B (review probe, 300 signatures),
+//    so the count is the same on every run; `theEdgesAreWhereTheCodePutsThem` checks the margin.
 //  - the PN per-transfer limit 256 KB (LXMFPropagation.swift:121, LXMFServiceNode.swift:126): IS-11
 //    is FIXED at fe4386c (the sender's `.tooLargeForNode` check is gone, LXMFNode.swift:644; the node
-//    checks a client's upload against its per-SYNC limit only, LXMFServiceNode.swift:151). Asserted
-//    as the snapshot does it: 256,000 and 256,001 (container 256,144 both) are stored and collected.
+//    checks a client's upload against its per-SYNC limit only, LXMFServiceNode.swift:151). Both sides
+//    of `limit × 1000` against the container (where a reinstated check would sit): containers
+//    256,000/256,016, packed 255,871/255,872, both stored and collected.
 //  - the client pull cap: the library default is 1000 KB (LXMFNode.swift:767), and the `/get` sends
 //    the client's `deliveryTransferLimitKB` (LXMFNode.swift:1842), which ReTiCAMsgr raises to
 //    `AppDeliveryLimit.kilobytes` 65,536 (AppFeature.swift:720-721, PendingAttachment.swift:62-65,
-//    ruling S15). At 1000 KB the node would keep a container + 24 > 1,000,000 (reference
-//    LXMRouter.py:1757-1768): packed 999,839/999,840 (containers 999,968/999,984). The app collects
-//    both. Its own 64 MB cap is not reachable through the node (the per-sync limit, below).
+//    ruling S15). The node serves an entry while 24 + Σ(stored + 16) ≤ the cap
+//    (PropagationNode.swift:96-105; reference LXMRouter.py:1757-1768), the stored entry being the
+//    container less its 16 B framing: packed 999,839/999,840 (containers 999,968/999,984). With
+//    bob's phone at the library's 1000 KB (`AppWorld.phone(deliveryLimitKB:)`, as a client that
+//    keeps reference's limit) the first is collected and the second kept by the node; with the app's
+//    own limit both are collected. Its own 64 MB cap is not reachable through the node (below).
 //  - the reference delivery limit 1,000,000 B: a recipient refuses an advertisement whose data size
 //    (uncompressed, ResourceAdvertisement.swift:7) exceeds its limit × 1000 (LinkSession.swift:830-831,
 //    LXMFNode.swift:332-336, LXMFNode.bytes :770-773). A ReTiCAMsgr phone accepts above it (S15); a
@@ -59,20 +70,29 @@ import ComposableArchitecture
 //  - the multi-segment edge: one segment while data ≤ LinkSession.maxEfficientSize 1,048,575
 //    (LinkSession.swift:55, :1061); online 1,048,575/1,048,576; off, containers 1,048,560/1,048,576.
 //  - the node's per-sync limit 10,240 KB (LXMFPropagation.swift:134, LXMFServiceNode.swift:138-144,
-//    :151): the node refuses an upload over it at the advertisement; containers 10,240,000/10,240,016,
-//    packed 10,239,871/10,239,872. The refused side runs; the accepted side is a GAP (below).
+//    :151): the node refuses an upload whose advertised data size exceeds it (LinkSession.swift:
+//    830-831). Both sides at a configured 70 KB (`AppWorld.propagationNode(limitsKB:)`, the node's
+//    public limits, as a reference lxmd's are configurable): containers 70,000/70,016, packed
+//    69,871/69,872. At the default 10,240 KB the refused side runs (container 10,240,016, packed
+//    10,239,872); its accepted side is the same comparison (n/a below).
 //  - the composer's size notes (informational, never blocking, PendingAttachment.swift:73-87): over
-//    1,000,000, 10,240,000 and 65,536,000 raw file bytes.
+//    1,000,000, 10,240,000 and 65,536,000 RAW file bytes. The message packs 125 B more than its file
+//    plus the caption (header, signature, fields; PendingAttachment.swift:70-72 says the note
+//    under-reports): a 1,000,000 B file, no note, packs to 1,000,125 B, which a reference app refuses;
+//    a 65,536,000 B file, note overNode, packs over the app's limit, which a ReTiCAMsgr phone refuses.
+//    Never stricter than reference (the note is informational); recorded, and checked in
+//    `theEdgesAreWhereTheCodePutsThem`.
 //  - stamped variants: a ReTiCAMsgr recipient never demands a delivery stamp (the app announces
 //    `stampCost: nil`, AppFeature.swift:1984, :3563), so phone-to-phone rows are unstamped. The app
-//    stamps (a) every propagated copy (the world's node asks cost 1, AppWorld.swift:1070; its 32 B is
+//    stamps (a) every propagated copy (the world's node asks cost 1, AppWorld.swift:1073; its 32 B is
 //    in every container above), and (b) a message to a recipient whose announce asks a cost
 //    (LXMFNode.swift:1641): the reference-app rows "+ stamp" (cost 1), each edge 34 B lower.
 //
 // MATRIX. Every row below is a parameter-list entry; `theMatrixInTheHeaderIsTheParameterLists`
 // fails when a list and this table disagree. Columns: threshold | size | payload | topology |
 // expected. Payload: text (a typed text, 'x' filler), compressible (a file of 'x'), incompressible
-// (a file of xorshift bytes).
+// (a file of xorshift bytes), mixed (an 80,000 B file of r xorshift bytes then 'x'; size column:
+// the packed size and r).
 //
 // Online, phone to phone (AppSizeOnline{Hub,LAN,Listener}):
 // | opportunistic | 399 | text | hub | packet |
@@ -89,8 +109,8 @@ import ComposableArchitecture
 // | segment | 1048576 | compressible | hub | Resource 2 parts, 2 segments, bz2 |
 // | app delivery limit | 65536000 | compressible | hub | Resource 63 parts, 63 segments, bz2 |
 // | app delivery limit | 65536001 | compressible | hub | refused; first adv of 63 segments, bz2 |
-// | hashmap | 34283 | compressible | hub | Resource 1 part, bz2 |
-// | hashmap | 34284 | compressible | hub | Resource 1 part, bz2 |
+// | hashmap (bz2) | 80136 (r 33380) | mixed | hub | Resource 74 parts, bz2 |
+// | hashmap (bz2) | 80136 (r 33843) | mixed | hub | Resource 75 parts, 1 HMU, bz2 |
 // | opportunistic | 399 | text | lan | packet |
 // | opportunistic | 400 | text | lan | link packet |
 // | link packet | 431 | text | lan | link packet |
@@ -105,6 +125,8 @@ import ComposableArchitecture
 // | segment | 1048576 | compressible | lan | Resource 2 parts, 2 segments, bz2 |
 // | app delivery limit | 65536000 | compressible | lan | Resource 63 parts, 63 segments, bz2 |
 // | app delivery limit | 65536001 | compressible | lan | refused; first adv of 63 segments, bz2 |
+// | hashmap (bz2) | 80136 (r 33380) | mixed | lan | Resource 74 parts, bz2 |
+// | hashmap (bz2) | 80136 (r 33843) | mixed | lan | Resource 75 parts, 1 HMU, bz2 |
 // | opportunistic | 399 | text | listener | packet |
 // | opportunistic | 400 | text | listener | link packet |
 // | link packet | 431 | text | listener | link packet |
@@ -119,6 +141,8 @@ import ComposableArchitecture
 // | segment | 1048576 | compressible | listener | Resource 2 parts, 2 segments, bz2 |
 // | app delivery limit | 65536000 | compressible | listener | Resource 63 parts, 63 segments, bz2 |
 // | app delivery limit | 65536001 | compressible | listener | refused; first adv of 63 segments, bz2 |
+// | hashmap (bz2) | 80136 (r 33380) | mixed | listener | Resource 74 parts, bz2 |
+// | hashmap (bz2) | 80136 (r 33843) | mixed | listener | Resource 75 parts, 1 HMU, bz2 |
 //
 // Online, to a reference app on the hub (AppSizeToReferenceApp; a library LXMFNode at its defaults):
 // | reference delivery limit | 1000000 | compressible | hub, reference app | Resource 1 part, bz2 |
@@ -132,7 +156,7 @@ import ComposableArchitecture
 //
 // Asleep, registered for pushes (AppSizeAsleep; the hub's dormant-interface push, AppWorld.recordPush):
 // | push | 399 | text | hub, asleep | pushed (1 DATA), proved by the extension, shown from the push |
-// | push | 400 | text | hub, asleep | no DATA pushed; stored on the node, collected |
+// | push | 400 | text | hub, asleep | no DATA pushed (1-5 link requests, each pushed); 542 → Resource 2 parts; collected |
 //
 // Off: the app quit, the node on the hub keeps it, the app relaunched collects it (AppSizeOff):
 // | opportunistic | 399 | text | hub, off | 526 → Resource 2 parts; collected |
@@ -143,12 +167,16 @@ import ComposableArchitecture
 // | propagated cut | 304 | text | hub, off | 446 → Resource 2 parts; collected |
 // | hashmap | 34143 | compressible | hub, off | 34270 → Resource 74 parts; collected |
 // | hashmap | 34144 | compressible | hub, off | 34286 → Resource 75 parts, 1 HMU; collected |
-// | PN transfer limit | 256000 | compressible | hub, off | 256144 → Resource 553 parts, 7 HMU; collected |
-// | PN transfer limit | 256001 | compressible | hub, off | 256144 → Resource 553 parts, 7 HMU; collected |
+// | PN transfer limit | 255871 | compressible | hub, off | 256000 → Resource 552 parts, 7 HMU; collected |
+// | PN transfer limit | 255872 | compressible | hub, off | 256016 → Resource 552 parts, 7 HMU; collected |
 // | pull cap (library 1000 KB) | 999839 | compressible | hub, off | 999968 → Resource 2156 parts, 29 HMU; collected |
 // | pull cap (library 1000 KB) | 999840 | compressible | hub, off | 999984 → Resource 2156 parts, 29 HMU; collected |
+// | pull cap (library 1000 KB) | 999839 | compressible | hub, off, bob's limit 1000 KB | 999968 → Resource 2156 parts, 29 HMU; collected |
+// | pull cap (library 1000 KB) | 999840 | compressible | hub, off, bob's limit 1000 KB | 999984 → Resource 2156 parts, 29 HMU; kept by the node |
 // | segment | 1048431 | compressible | hub, off | 1048560 → Resource 2260 parts, 30 HMU; collected |
 // | segment | 1048432 | compressible | hub, off | 1048576 → Resource 2261 parts, 2 segments, 30 HMU; collected |
+// | PN sync limit | 69871 | compressible | hub, off, node's limits 64 / 70 KB | 70000 → Resource 151 parts, 2 HMU; collected |
+// | PN sync limit | 69872 | compressible | hub, off, node's limits 64 / 70 KB | 70016 → refused at the advertisement; retried, Not sent |
 // | PN sync limit | 10239872 | compressible | hub, off | 10240016 → refused at the advertisement; retried, Not sent |
 //
 // The composer's notes (AppMessageSizeBoundaryTests.theComposersNotesChangeAtEachLimit):
@@ -159,16 +187,14 @@ import ComposableArchitecture
 // | composer note | 65536000 B file | compressible | composer | overNode |
 // | composer note | 65536001 B file | compressible | composer | overApp |
 //
-// GAP (measured, not run in the suite):
-//  - PN sync limit, packed 10,239,871 (container 10,240,000, accepted by the node): ~22,071 parts up
-//    and as many down. See the report for the measured wall time; the library tier runs the same
-//    edge at a configured 70 KB (IS-14, fixed).
-//  - The compressed hashmap edge (bz2 stream 74 / 75 parts): where it falls depends on the exact
-//    bytes bz2 is given, the signature among them, and the app signs at Send with CryptoKit's
-//    randomized Ed25519 (memory: ed25519-hedged-nondeterministic), so no composed message sits on it
-//    reproducibly. The library tier runs it with a fixed message (`theCompressedHashmapEdge`).
-//
 // n/a cells, each with its reason:
+//  - PN sync limit at the DEFAULT 10,240 KB, accepted side (packed 10,239,871, container
+//    10,240,000): the same comparison as the 70 KB pair (LinkSession.swift:830-831, the limit from
+//    the node's public state, LXMFServiceNode.swift:144-151), and the app's path to it does not depend
+//    on the limit (no sender check since IS-11). Measured once (task-9-app-report.md): 1,386 s
+//    alone, collected, and AppWorld's 600 s settle watchdog fires twice (the whole 22,071-part
+//    Resource runs inside one zero-latency settle), so it cannot be a committed cell with the guard
+//    unchanged. The default's refused side runs; `theEdgesAreWhereTheCodePutsThem` pins the default.
 //  - Compression on the opportunistic and link-packet edges: no packet is compressed (bz2 only on a
 //    Resource, ResourceTransfer.swift:119-121), and the choice is made on the packed size. The
 //    431/432 rows run both kinds anyway, since a 432 Resource's parts differ by it.
@@ -179,7 +205,7 @@ import ComposableArchitecture
 //  - Compressible payloads on every off edge: the node copy is ciphertext (the container), which
 //    bz2 cannot shrink, whatever the file holds.
 //  - Off and asleep on the LAN and the listener: the world's only propagation node is a hub client
-//    (AppWorld.propagationNode, AppWorld.swift:1061), as the app's default node is; and every off
+//    (AppWorld.propagationNode, AppWorld.swift:1065), as the app's default node is; and every off
 //    edge is on the container or the link MDU, which no medium changes (no link MTU negotiation,
 //    Link.swift:16-21).
 //  - 431/432 off and asleep: both sides need a link, so the delivery copy is link requests either way
@@ -195,8 +221,17 @@ import ComposableArchitecture
 //  - Push batching (5 vs 6 full packets, rns-push MAX_B64 3500): AppWorld hands every waiting push
 //    over at once and does not model the dispatcher's batching (AppWorld.swift header); the library
 //    tier models it (MessageSizeBoundaryPushTests).
-//  - Stamped phone-to-phone rows: no ReTiCAMsgr recipient demands a stamp (above). Stamped off rows:
-//    the PN stamp is in every off container; a delivery stamp moves the delivery copy only.
+//  - Stamped phone-to-phone rows, online or off: no ReTiCAMsgr recipient demands a stamp (above).
+//    A delivery stamp is part of `packed` (LXMessage.swift:114; reference LXMessage.py:380, 388), so
+//    a stamping recipient's off containers would move by 34 B too; the only stamping recipient here,
+//    the reference app, is not modelled off (it has no relaunch or sync in AppWorld). The PN stamp
+//    is in every off container.
+//  - The reference-app rows on the LAN and the listener: the world's `Correspondent` is a hub
+//    client only (AppWorld.correspondent), and its edges (its delivery limit, the stamp's 34 B) are
+//    the recipient's rule and the packed size, which no medium changes; the phone rows show every
+//    edge of the method on all three media.
+//  - The compressible 34,283/34,284 'x' pair: not an edge (1 part on both sides); the compressed
+//    74/75-part edge is the "hashmap (bz2)" rows, on all three media.
 //  - Radio fragment rows (Meshtastic, MeshCore, BLE, RNode): AppWorld has no radio medium (the
 //    app's radios are off by default); the library tier runs them (MessageSizeBoundaryRadioTests).
 //
@@ -335,20 +370,38 @@ struct OnlineSizeCell: Sendable, CustomTestStringConvertible {
     let method: AppWireMethod
     /// The recipient refuses it at the first advertisement.
     let refused: Bool
+    /// `.mixed` only: the file's random prefix (`ComposedMessage.mixed`, an 80,000 B file).
+    let random: Int?
+
+    /// The `.mixed` file's size and its caption's start.
+    static let mixedFileSize = 80_000
 
     init(_ threshold: String, _ packed: Int, _ payload: ComposedMessage.Payload, _ medium: AppMedium,
-         _ method: AppWireMethod, refused: Bool = false) {
+         _ method: AppWireMethod, refused: Bool = false, random: Int? = nil) {
         self.threshold = threshold
         self.packed = packed
         self.payload = payload
         self.medium = medium
         self.method = method
         self.refused = refused
+        self.random = random
     }
 
-    var testDescription: String { "\(threshold): \(packed) \(payload) \(medium)" }
+    var size: String { random.map { "\(packed) (r \($0))" } ?? "\(packed)" }
 
-    var row: String { "| \(threshold) | \(packed) | \(payload) | \(medium) | \(SizeRows.expected(method, refused: refused)) |" }
+    var testDescription: String { "\(threshold): \(size) \(payload) \(medium)" }
+
+    var row: String { "| \(threshold) | \(size) | \(payload) | \(medium) | \(SizeRows.expected(method, refused: refused)) |" }
+
+    /// What the composer holds for this cell.
+    @MainActor
+    func message(from alice: Phone, to bob: Phone) -> ComposedMessage {
+        if let random {
+            return ComposedMessage.mixed(random: random, fileSize: Self.mixedFileSize, caption: "bz2 r\(random) ",
+                                         source: alice.identity, destination: bob.address)
+        }
+        return ComposedMessage.make(packing: packed, payload, from: alice, to: bob, tag: "\(packed) \(payload) ")
+    }
 
     static func on(_ m: AppMedium) -> [OnlineSizeCell] {
         [
@@ -369,11 +422,12 @@ struct OnlineSizeCell: Sendable, CustomTestStringConvertible {
             .init("app delivery limit", 65_536_000, .compressible, m, .resource(parts: 63, segments: 63, hashmapUpdates: 0, compressed: true)),
             .init("app delivery limit", 65_536_001, .compressible, m, .resource(parts: 0, segments: 63, hashmapUpdates: 0, compressed: true),
                   refused: true),
-        ] + (m == .hub ? [
-            // The hashmap edge for a file bz2 shrinks: one part either side.
-            .init("hashmap", 34_283, .compressible, m, .resource(parts: 1, segments: 1, hashmapUpdates: 0, compressed: true)),
-            .init("hashmap", 34_284, .compressible, m, .resource(parts: 1, segments: 1, hashmapUpdates: 0, compressed: true)),
-        ] : [])
+            // The 74-part edge for a stream bz2 has shrunk, each side mid-part (see the header).
+            .init("hashmap (bz2)", 80_136, .mixed, m, .resource(parts: 74, segments: 1, hashmapUpdates: 0, compressed: true),
+                  random: 33_380),
+            .init("hashmap (bz2)", 80_136, .mixed, m, .resource(parts: 75, segments: 1, hashmapUpdates: 1, compressed: true),
+                  random: 33_843),
+        ]
     }
 
     static let all: [OnlineSizeCell] = AppMedium.allCases.flatMap(on)
@@ -432,7 +486,7 @@ struct AsleepSizeCell: Sendable, CustomTestStringConvertible {
     var row: String {
         "| push | \(packed) | text | hub, asleep | "
             + (pushed ? "pushed (1 DATA), proved by the extension, shown from the push |"
-                      : "no DATA pushed; stored on the node, collected |")
+                      : "no DATA pushed (1-5 link requests, each pushed); 542 → Resource 2 parts; collected |")
     }
     static let all: [AsleepSizeCell] = [.init(packed: 399, pushed: true), .init(packed: 400, pushed: false)]
 }
@@ -447,12 +501,24 @@ struct OffSizeCell: Sendable, CustomTestStringConvertible {
     let container: Int
     /// How the copy reaches the node (ReTiCA's rule); nil: refused at its advertisement.
     let nodeCopy: AppWireMethod?
+    /// Bob's app collects it; false: the node keeps it (past his pull cap).
+    var collected = true
+    /// Bob's delivery limit, which his `/get` sends as the pull cap; nil: the app's own.
+    var bobLimitKB: UInt64? = nil
+    /// The node's per-transfer and per-sync limits; nil: the defaults.
+    var nodeLimitsKB: SizeNodeLimits? = nil
 
-    var testDescription: String { "\(threshold): \(packed) \(payload) off" }
+    var testDescription: String {
+        "\(threshold): \(packed) \(payload) off" + (bobLimitKB.map { " (bob \($0) KB)" } ?? "")
+            + (nodeLimitsKB.map { " (node \($0.transfer)/\($0.sync) KB)" } ?? "")
+    }
 
     var row: String {
-        "| \(threshold) | \(packed) | \(payload) | hub, off | \(container) → "
-            + (nodeCopy.map { "\($0); collected" } ?? "refused at the advertisement; retried, Not sent") + " |"
+        let topology = "hub, off" + (bobLimitKB.map { ", bob's limit \($0) KB" } ?? "")
+            + (nodeLimitsKB.map { ", node's limits \($0.transfer) / \($0.sync) KB" } ?? "")
+        return "| \(threshold) | \(packed) | \(payload) | \(topology) | \(container) → "
+            + (nodeCopy.map { "\($0); \(collected ? "collected" : "kept by the node")" }
+                ?? "refused at the advertisement; retried, Not sent") + " |"
     }
 
     static let all: [OffSizeCell] = [
@@ -470,22 +536,41 @@ struct OffSizeCell: Sendable, CustomTestStringConvertible {
               nodeCopy: .resource(parts: 74, segments: 1, hashmapUpdates: 0, compressed: false)),
         .init(threshold: "hashmap", packed: 34_144, payload: .compressible, container: 34_286,
               nodeCopy: .resource(parts: 75, segments: 1, hashmapUpdates: 1, compressed: false)),
-        // IS-11 fixed: no sender check; the node checks its per-sync limit only.
-        .init(threshold: "PN transfer limit", packed: 256_000, payload: .compressible, container: 256_144,
-              nodeCopy: .resource(parts: 553, segments: 1, hashmapUpdates: 7, compressed: false)),
-        .init(threshold: "PN transfer limit", packed: 256_001, payload: .compressible, container: 256_144,
-              nodeCopy: .resource(parts: 553, segments: 1, hashmapUpdates: 7, compressed: false)),
-        // A client at the library's 1000 KB would leave 999,984 on the node; the app pulls 64 MB.
+        // IS-11 fixed: no sender check; the node checks its per-sync limit only. Both sides of
+        // 256 KB × 1000 against the container, where a reinstated per-transfer check would sit.
+        .init(threshold: "PN transfer limit", packed: 255_871, payload: .compressible, container: 256_000,
+              nodeCopy: .resource(parts: 552, segments: 1, hashmapUpdates: 7, compressed: false)),
+        .init(threshold: "PN transfer limit", packed: 255_872, payload: .compressible, container: 256_016,
+              nodeCopy: .resource(parts: 552, segments: 1, hashmapUpdates: 7, compressed: false)),
+        // The app pulls 64 MB, so a ReTiCAMsgr phone collects both.
         .init(threshold: "pull cap (library 1000 KB)", packed: 999_839, payload: .compressible, container: 999_968,
               nodeCopy: .resource(parts: 2156, segments: 1, hashmapUpdates: 29, compressed: false)),
         .init(threshold: "pull cap (library 1000 KB)", packed: 999_840, payload: .compressible, container: 999_984,
               nodeCopy: .resource(parts: 2156, segments: 1, hashmapUpdates: 29, compressed: false)),
+        // A client at the library's 1000 KB: the node's selection (PropagationNode.swift:96-105) at its edge.
+        .init(threshold: "pull cap (library 1000 KB)", packed: 999_839, payload: .compressible, container: 999_968,
+              nodeCopy: .resource(parts: 2156, segments: 1, hashmapUpdates: 29, compressed: false), bobLimitKB: 1000),
+        .init(threshold: "pull cap (library 1000 KB)", packed: 999_840, payload: .compressible, container: 999_984,
+              nodeCopy: .resource(parts: 2156, segments: 1, hashmapUpdates: 29, compressed: false), collected: false,
+              bobLimitKB: 1000),
         .init(threshold: "segment", packed: 1_048_431, payload: .compressible, container: 1_048_560,
               nodeCopy: .resource(parts: 2260, segments: 1, hashmapUpdates: 30, compressed: false)),
         .init(threshold: "segment", packed: 1_048_432, payload: .compressible, container: 1_048_576,
               nodeCopy: .resource(parts: 2261, segments: 2, hashmapUpdates: 30, compressed: false)),
+        // The node's per-sync limit at a configured 70 KB (64 KB per transfer), both sides.
+        .init(threshold: "PN sync limit", packed: 69_871, payload: .compressible, container: 70_000,
+              nodeCopy: .resource(parts: 151, segments: 1, hashmapUpdates: 2, compressed: false),
+              nodeLimitsKB: SizeNodeLimits(transfer: 64, sync: 70)),
+        .init(threshold: "PN sync limit", packed: 69_872, payload: .compressible, container: 70_016, nodeCopy: nil,
+              nodeLimitsKB: SizeNodeLimits(transfer: 64, sync: 70)),
         .init(threshold: "PN sync limit", packed: 10_239_872, payload: .compressible, container: 10_240_016, nodeCopy: nil),
     ]
+}
+
+/// A propagation node's per-transfer and per-sync limits, in KB.
+struct SizeNodeLimits: Sendable, Equatable {
+    let transfer: Int
+    let sync: Int
 }
 
 /// What the composer shows under a picked file of `bytes` raw bytes.
@@ -589,8 +674,7 @@ enum SizeScenario {
         defer { print("WALL \(description) \(ContinuousClock.now - wallStart)") }
         let (world, alice, bob) = await AppWorldMediaTests.pair(on: cell.medium)
         await alice.openChat(with: bob)
-        let message = ComposedMessage.make(packing: cell.packed, cell.payload, from: alice, to: bob,
-                                           tag: "\(cell.packed) \(cell.payload) ")
+        let message = cell.message(from: alice, to: bob)
         await compose(message, on: alice)
         let keys = SizeLinkKeys()
         world.afterEachCarry = { keys.harvest(phones: [alice, bob]) }
@@ -718,11 +802,15 @@ enum SizeScenario {
 
     /// Alice (Mac) and Bob (iPhone) on the hub with the world's node, both apps pointed at it,
     /// launched and introduced (each other and the node), Alice's chat with Bob open, a quiet minute.
-    static func withNode(bobRegistered: Bool) async -> (AppWorld, Phone, Phone, NodeHost)? {
+    /// `bobLimitKB`: Bob's delivery limit, the pull cap his `/get` sends (nil: the app's own);
+    /// `nodeLimitsKB`: the node's limits (nil: the defaults).
+    static func withNode(bobRegistered: Bool, bobLimitKB: UInt64? = nil,
+                         nodeLimitsKB: SizeNodeLimits? = nil) async -> (AppWorld, Phone, Phone, NodeHost)? {
         let world = AppWorld()
         let alice = world.phone("alice", platform: .mac, pushRegistered: false, periodicSync: false)
-        let bob = world.phone("bob", platform: .iOS, pushRegistered: bobRegistered, periodicSync: false)
-        let node = world.propagationNode()
+        let bob = world.phone("bob", platform: .iOS, pushRegistered: bobRegistered, periodicSync: false,
+                              deliveryLimitKB: bobLimitKB ?? AppDeliveryLimit.kilobytes)
+        let node = world.propagationNode(limitsKB: nodeLimitsKB.map { (transfer: $0.transfer, sync: $0.sync) })
         let hub = world.hub()
         await hub.start()
         await node.start()
@@ -755,7 +843,12 @@ enum SizeScenario {
         let description = cell.testDescription
         guard only(description) else { return }
         defer { print("WALL \(description) \(ContinuousClock.now - wallStart)") }
-        guard let (world, alice, bob, node) = await withNode(bobRegistered: false) else { return }
+        guard let (world, alice, bob, node) = await withNode(bobRegistered: false, bobLimitKB: cell.bobLimitKB,
+                                                             nodeLimitsKB: cell.nodeLimitsKB) else { return }
+        #expect(bob.store.state.node.client.deliveryTransferLimitKB == cell.bobLimitKB ?? AppDeliveryLimit.kilobytes,
+                "premise: bob's pull cap")
+        #expect(node.store.state.effectivePropagationSyncLimitKB == cell.nodeLimitsKB?.sync ?? 10_240,
+                "premise: the node's per-sync limit")
         let message = ComposedMessage.make(packing: cell.packed, cell.payload, from: alice, to: bob,
                                            tag: "\(cell.packed) \(cell.payload) ")
         await compose(message, on: alice)
@@ -843,6 +936,20 @@ enum SizeScenario {
         #expect(node.store.state.pn.store.entries(forDestination: bob.address).count == 1, "\(description): stored once")
 
         await bob.relaunch()
+        if !cell.collected {
+            // Past his pull cap: his sync completes and the node keeps it (PropagationNode.swift:105).
+            let synced = await world.advance(upTo: 900) { bob.store.state.propagationSyncState == .complete }
+            #expect(synced, "\(description): bob's relaunched app synced")
+            await world.advance(seconds: 90, step: 5)
+            #expect(try await bob.rows(withBody: message.caption).isEmpty, "\(description): bob's chat does not show it")
+            #expect(try await bob.downloadedTransientIds().isEmpty, "\(description): bob downloaded nothing")
+            #expect(node.store.state.pn.store.entries(forDestination: bob.address).count == 1,
+                    "\(description): the node keeps it")
+            #expect(try await alice.status(of: hash) == MessageStatus.propagated,
+                    "\(description): alice's row still says Stored for pickup")
+            await world.shutDown()
+            return
+        }
         let collected = try await world.advance(upTo: 900) {
             try await !bob.rows(withBody: message.caption).isEmpty && bob.store.state.propagationSyncState == .complete
         }
@@ -870,6 +977,7 @@ enum SizeScenario {
         let closed = await world.advance(upTo: 10) { !bob.hubSocketOpen }
         #expect(closed, "premise: bob's backgrounded app closed its hub socket")
         let keys = SizeLinkKeys()
+        world.afterEachCarry = { keys.harvest(phones: [alice], node: node) }
         let start = world.elapsed
         let hash = try await alice.send(message.caption, to: bob)
         #expect(try await wireSize(alice, hash: hash, caption: message.caption) == cell.packed,
@@ -894,6 +1002,10 @@ enum SizeScenario {
             #expect(try await alice.status(of: hash) == MessageStatus.delivered, "\(description): nothing more was reported")
             #expect(try await bob.rows(withBody: message.caption).count == 1, "\(description): never shown twice")
             #expect(node.store.state.pn.store.entries(forDestination: bob.address).isEmpty, "\(description): the node holds no copy")
+            #expect(world.sentWire(by: alice.port, to: bob.address, since: start, keys: keys) == wire
+                        && world.sentWire(by: alice.port, to: world.propagationNodeAddress, since: start, keys: keys) == AppSentWire()
+                        && world.pushesWaiting(for: bob).isEmpty,
+                    "\(description): nothing more was sent, to the node or by push")
             await world.shutDown()
             return
         }
@@ -906,10 +1018,20 @@ enum SizeScenario {
         print("CELL \(description) stored \(stored) after \(world.elapsed - start) row \(label(status)) pushed \(world.pushesWaiting(for: bob).count)")
         #expect(status == MessageStatus.propagated, "\(description): alice's row says Stored for pickup: \(label(status))")
         #expect(pushedData().isEmpty, "\(description): no DATA packet for bob was pushed (a link is needed)")
-        let toBob = world.sentWire(by: alice.port, to: bob.address, since: start, keys: keys)
-        #expect(toBob.packets == 0 && toBob.linkRequests >= 1, "\(description): the delivery copy needs a link: \(toBob)")
-        // Past the delivery copy's last attempt, then Bob opens the app.
+        // Past the delivery copy's last attempt: its cost, and what the hub pushed for it.
         await world.advance(seconds: 300, step: 10)
+        let toBob = world.sentWire(by: alice.port, to: bob.address, since: start, keys: keys)
+        #expect(toBob.packets == 0 && (1...5).contains(toBob.linkRequests),
+                "\(description): the delivery copy is 1 to 5 link requests (LXMFDelivery.maxAttempts), no packet: \(toBob)")
+        let pushes = world.pushesWaiting(for: bob)
+        #expect(pushes.allSatisfy { Packet(raw: $0)?.packetType == .linkRequest }
+                    && (1...toBob.linkRequests).contains(pushes.count),
+                "\(description): the hub pushed only link requests, at most one per request: \(pushes.count) of \(toBob.linkRequests)")
+        // The node copy: container 542, a 2-part Resource on one link.
+        let up = world.sentWire(by: alice.port, to: world.propagationNodeAddress, since: start, keys: keys)
+        #expect(up.linkRequests == 1 && up.method == .resource(parts: 2, segments: 1, hashmapUpdates: 0, compressed: false)
+                    && up.decoded.first?.dataSize == 542,
+                "\(description): to the node, container 542 as 2 parts on one link: \(up) \(up.decoded)")
         await bob.foreground()
         let collected = try await world.advance(upTo: 600) {
             try await !bob.rows(withBody: message.caption).isEmpty && bob.store.state.propagationSyncState == .complete
@@ -921,6 +1043,9 @@ enum SizeScenario {
         #expect(settled == MessageStatus.propagated || settled == MessageStatus.delivered,
                 "\(description): alice's row never says Not sent: \(label(settled))")
         #expect(try await bob.rows(withBody: message.caption).count == 1, "\(description): never shown twice")
+        #expect(world.sentWire(by: alice.port, to: bob.address, since: start, keys: keys) == toBob
+                    && world.sentWire(by: alice.port, to: world.propagationNodeAddress, since: start, keys: keys) == up,
+                "\(description): nothing more was sent to bob or the node")
         await world.shutDown()
     }
 }
@@ -1010,8 +1135,14 @@ enum SizeScenario {
         #expect(Packet.encryptedMDU == 383 && Link.mdu == 431)
         #expect(message(431, .incompressible).directRepresentation == .packet)
         #expect(message(432, .text).directRepresentation == .resource)
-        // Stamped: the stamp's 34 B moves both down by 34.
-        #expect(ReferenceAppSizeCell.all.filter(\.stamped).map(\.total) == [399, 400, 431, 432, 1_000_000, 1_000_001])
+        // Stamped: a stamp of `LXStamper.stampSize` packs 34 B more (LXMessage.swift:114, `withStamp`
+        // :154), which moves every stamped edge down by 34.
+        let stampBytes = message(400, .text).withStamp(Data(count: LXStamper.stampSize)).packed.count - 400
+        #expect(stampBytes == 34)
+        for cell in ReferenceAppSizeCell.all where cell.stamped {
+            #expect(message(cell.packed, cell.payload).withStamp(Data(count: LXStamper.stampSize)).packed.count == cell.total,
+                    "\(cell.testDescription)")
+        }
         // The propagated container, built by the real helpers with the node's 32-byte stamp.
         func container(_ packed: Int) -> Int {
             let entry = LXMFPropagation.stamplessEntry(message: message(packed, packed < 400 ? .text : .compressible),
@@ -1024,15 +1155,28 @@ enum SizeScenario {
         // Reference's cut is Link.MDU − 112 = 319 (LXMessage.py:434); ReTiCA's is Link.mdu.
         #expect(container(191) <= Link.mdu - 112 && container(192) > Link.mdu - 112)
         #expect(container(303) <= Link.mdu && container(304) > Link.mdu)
-        // A client at the library's default would keep 999,984 on the node (reference counts the
-        // stored entry with its stamp: container − 16 + 24 + 16, LXMRouter.py:1757-1768).
-        #expect(container(999_839) + 24 <= Int(LXMFNode.deliveryTransferLimitKB) * 1000
-                && container(999_840) + 24 > Int(LXMFNode.deliveryTransferLimitKB) * 1000)
-        // The node's per-sync limit.
+        // The node's selection for a `/get` (PropagationNode.swift:96-105): it starts at 24 and adds
+        // each stored entry (the container less its 16 B framing, stamp included) plus 16; served
+        // while that stays within the cap. At the library's 1000 KB, 999,839 is served and 999,840
+        // kept (the "bob's limit 1000 KB" cells run that code at the edge).
+        func served(_ packed: Int, capKB: UInt64) -> Bool { 24 + (container(packed) - 16) + 16 <= Int(capKB) * 1000 }
+        #expect(served(999_839, capKB: LXMFNode.deliveryTransferLimitKB) && !served(999_840, capKB: LXMFNode.deliveryTransferLimitKB))
+        #expect(served(999_840, capKB: AppDeliveryLimit.kilobytes))
+        // The node's per-sync limit, at its default and at the cells' configured 70 KB.
         #expect(LXMFPropagation.defaultPropagationSyncLimitKB * 1000 == 10_240_000)
         #expect(container(10_239_871) == 10_240_000 && container(10_239_872) == 10_240_016)
-        // The PN per-transfer limit: no longer checked against a client's upload.
+        #expect(container(69_871) <= 70 * 1000 && container(69_872) > 70 * 1000)
+        // The PN per-transfer limit: no longer checked against a client's upload; the pair sits on
+        // `limit × 1000` against the container.
         #expect(LXMFPropagation.defaultPropagationTransferLimitKB == 256)
+        let transferBytes = LXMFPropagation.defaultPropagationTransferLimitKB * 1000
+        #expect(container(255_871) <= transferBytes && container(255_872) > transferBytes)
+        // The composer's notes count raw file bytes: the message packs 125 B more (plus the caption).
+        for cell in ComposerNoteCell.all {
+            let packed = ComposedMessage.message(caption: "", file: Data(count: cell.bytes), source: alice.identity,
+                                                 destination: bob.address).packed.count
+            #expect(packed - cell.bytes == 125, "\(cell.testDescription): packs \(packed)")
+        }
         let serviceNode = LXMFServiceNode.State(identity: bob.identity,
                                                 endpoint: .tcp(TCPEndpoint.State(host: "h", port: 1, reconnectOnDrop: false)))
         #expect(serviceNode.effectivePropagationSyncLimitKB == 10_240 && serviceNode.propagationTransferLimitKB == 256)
@@ -1061,9 +1205,23 @@ enum SizeScenario {
             return .resource(parts: parts, segments: segments.count, hashmapUpdates: updates, compressed: compressed)
         }
         #expect(Resource.hashmapMaxLen == 74 && LinkSession.resourceSDU == 464 && LinkSession.maxEfficientSize == 1_048_575)
-        for cell in OnlineSizeCell.on(.hub) where !cell.refused {
+        for cell in OnlineSizeCell.on(.hub) where !cell.refused && cell.random == nil {
             guard case .resource = cell.method else { continue }
             #expect(resource(message(cell.packed, cell.payload).packed) == cell.method, "\(cell.testDescription)")
+        }
+        // The compressed 74-part edge: each mixed cell's file sits mid-part, 150 random bytes either
+        // way give the same part count (a randomized signature moves bz2's output by ~41 B).
+        for cell in OnlineSizeCell.on(.hub) {
+            guard let random = cell.random else { continue }
+            func parts(_ r: Int) -> AppWireMethod {
+                let file = ComposedMessage.mixed(random: r, fileSize: OnlineSizeCell.mixedFileSize, caption: "",
+                                                 source: alice.identity, destination: bob.address).file
+                return resource(ComposedMessage.message(caption: "bz2 r\(random) ", file: file, source: alice.identity,
+                                                        destination: bob.address).packed)
+            }
+            #expect(parts(random) == cell.method && parts(random - 150) == cell.method && parts(random + 150) == cell.method,
+                    "\(cell.testDescription): \(parts(random - 150)) \(parts(random)) \(parts(random + 150))")
+            #expect(cell.message(from: alice, to: bob).packed == cell.packed, "\(cell.testDescription)")
         }
         for cell in OffSizeCell.all {
             guard let copy = cell.nodeCopy, case .resource = copy else { continue }

@@ -1055,7 +1055,11 @@ final class AppWorld {
     /// at `start()`, as a standalone ReTiCA-hosted node would. `reEnablesNodeModeOnReconnect`:
     /// the host enables it again on every new hub connection, as the APP does for its own node
     /// mode on every `interfaceConnected` (AppFeature.swift:1678-1680), so it re-announces.
-    func propagationNode(reEnablesNodeModeOnReconnect: Bool = false) -> NodeHost {
+    /// `limitsKB`: the node's per-transfer and per-sync limits (`LXMFServiceNode.State
+    /// .propagationTransferLimitKB` / `.propagationSyncLimitKB`, LXMFServiceNode.swift:126-152), as a
+    /// reference lxmd's are configurable; nil, the defaults (256 / 10,240 KB).
+    func propagationNode(reEnablesNodeModeOnReconnect: Bool = false,
+                         limitsKB: (transfer: Int, sync: Int)? = nil) -> NodeHost {
         precondition(hubs.isEmpty, "make the propagation node before the hub")
         precondition(nodeHosts.isEmpty, "one propagation node per world")
         let port = makePort("node", sockets: [WorldSocket(role: .uplink, host: AppWorld.hubHost, clock: clock)])
@@ -1066,8 +1070,12 @@ final class AppWorld {
                               interfaceID: InterfaceID("tcp:\(AppWorld.hubHost)")),
         ])
         let activity = activity
-        let store = TestStore(initialState: LXMFServiceNode.State(identity: identity, endpoint: endpoint,
-                                                                   targetStampCost: 1)) {
+        var initial = LXMFServiceNode.State(identity: identity, endpoint: endpoint, targetStampCost: 1)
+        if let limitsKB {
+            initial.propagationTransferLimitKB = limitsKB.transfer
+            initial.propagationSyncLimitKB = limitsKB.sync
+        }
+        let store = TestStore(initialState: initial) {
             Noting(base: LXMFServiceNode(), activity: activity)
         } withDependencies: {
             wiring.apply(&$0)
@@ -4266,6 +4274,8 @@ struct ComposedMessage: Sendable {
         case compressible
         /// A file of xorshift bytes, which bz2 cannot shrink (its output is larger than its input).
         case incompressible
+        /// A file bz2 shrinks only in part: random bytes, then 'x' (`mixed(random:...)`).
+        case mixed
         var testDescription: String { rawValue }
     }
 
@@ -4341,5 +4351,14 @@ struct ComposedMessage: Sendable {
     static func make(packing size: Int, _ payload: Payload, from sender: Phone, to recipient: Phone,
                      tag: String) -> ComposedMessage {
         make(packing: size, payload, source: sender.identity, destination: recipient.address, tag: tag)
+    }
+
+    /// A file bz2 shrinks only in part: `random` xorshift bytes, then 'x' up to `fileSize`, with the
+    /// caption `caption`. Its compressed size follows `random` almost one for one, so the compressed
+    /// Resource's part count is set by `random` (the size-boundary suite's compressed hashmap edge).
+    static func mixed(random: Int, fileSize: Int, caption: String, source: Identity, destination: Data) -> ComposedMessage {
+        let file = incompressible(random) + Data(repeating: UInt8(ascii: "x"), count: fileSize - random)
+        let packed = message(caption: caption, file: file, source: source, destination: destination).packed.count
+        return ComposedMessage(caption: caption, file: file, packed: packed)
     }
 }
