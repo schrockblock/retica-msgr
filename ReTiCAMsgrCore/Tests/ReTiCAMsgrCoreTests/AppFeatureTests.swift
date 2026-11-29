@@ -3240,16 +3240,17 @@ private func pickAndLand(_ store: TestStoreOf<AppFeature>, _ clock: TestClock<Du
 
 @Test func attachSendSizeNotesAndFormatting() {
     #expect(AttachmentSizeNote.note(for: 100) == nil)
-    // A message over 256 KB is stored by a node now, so there is no note until 1 MB.
+    // A message over 256 KB is stored by a node but not passed on to its peers (final review F-6).
     #expect(AttachmentSizeNote.note(for: 256_000) == nil)
-    #expect(AttachmentSizeNote.note(for: 256_001) == nil)
-    #expect(AttachmentSizeNote.note(for: 1_000_000) == nil)
+    #expect(AttachmentSizeNote.note(for: 256_001) == AttachmentSizeNote.overPeer)
+    #expect(AttachmentSizeNote.note(for: 1_000_000) == AttachmentSizeNote.overPeer)
+    #expect(AttachmentSizeNote.overPeer == "Over 256 KB: a node stores it but does not pass it on to other nodes")
     #expect(AttachmentSizeNote.note(for: 1_000_001) == AttachmentSizeNote.overDelivery)
     #expect(AttachmentSizeNote.note(for: 10_240_000) == AttachmentSizeNote.overDelivery)
     #expect(AttachmentSizeNote.note(for: 10_240_001) == AttachmentSizeNote.overNode)
     #expect(AttachmentSizeNote.note(for: 65_536_000) == AttachmentSizeNote.overNode)
     #expect(AttachmentSizeNote.note(for: 65_536_001) == AttachmentSizeNote.overApp)
-    #expect(AttachmentSizeNote.overDelivery == "Over 1 MB: other apps (Sideband, MeshChat) refuse it; ReTiCAMsgr accepts up to 64 MB")
+    #expect(AttachmentSizeNote.overDelivery == "Over 1 MB: other apps (Sideband, MeshChat) refuse it, and a node stores it but does not pass it on to other nodes; ReTiCAMsgr accepts up to 64 MB")
     #expect(AttachmentSizeNote.overNode.hasPrefix("Too large for the node to hold"))
     #expect(AttachmentSizeNote.overApp == "Over 64 MB: too large for the node to hold, and ReTiCAMsgr recipients refuse it too")
     #expect(AttachmentSizeNote.formattedSize(900) == "900 B")
@@ -7118,7 +7119,7 @@ private let unregLink = Data(repeating: 0x7E, count: 16)
 private func answerUnregister(_ store: TestStoreOf<AppFeature>, hub: Data) async {
     await store.send(.node(.client(.endpoint(.delegate(.linkEstablished(linkID: unregLink, destinationHash: hub))))))
     await store.receive { if case .node(.client(.endpoint(.identifyOverLink(linkID: unregLink, _)))) = $0 { return true }; return false }
-    await store.receive { if case .node(.client(.endpoint(.sendRequestOverLink(linkID: unregLink, path: "/unregister", _)))) = $0 { return true }; return false }
+    await store.receive { if case .node(.client(.endpoint(.sendRequestOverLink(linkID: unregLink, path: "/unregister", _, _)))) = $0 { return true }; return false }
     await store.send(.node(.client(.endpoint(.delegate(.responseReceived(linkID: unregLink, requestID: Data(), data: Data([0])))))))
     await store.receive { if case .node(.client(.endpoint(.closeLink(linkID: unregLink)))) = $0 { return true }; return false }
     await store.receive(.push(.registrationResponse(.success(Data([0])))))
