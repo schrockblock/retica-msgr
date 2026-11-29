@@ -106,4 +106,101 @@ struct AppWorldDeterminismTests {
             }
         }
     }
+
+    // MARK: The quiet is complete, not only repeatable (S32, the library review's F-1 and F-2)
+
+    /// An ordering-sensitive cell: who reconnects first after Alice's relaunch, Bob on the LAN or
+    /// Carol by her listener redial, decides it (ruling S31).
+    static let sensitive = "listener→lan orphanKilledReusedConn online tiny"
+
+    static func sensitiveCell() throws -> AppTransitionCell {
+        try #require(AppTransitionMatrix.cells(.orphan, first: .listener, only: [.orphanKilledReusedConn])
+            .first { $0.testDescription == Self.sensitive })
+    }
+
+    /// The cell's record (`AppRunRecord`), run once.
+    static func record(_ cell: AppTransitionCell) async throws -> [String] {
+        let sink = LockIsolated<[String]>([])
+        _ = try await AppRunRecord.$sink.withValue(sink) {
+            try await AppTransitionScenario.run(cell)
+        }
+        return sink.value
+    }
+
+    /// Repeating is not being complete: under one serial order a quiet that cuts work short cuts it
+    /// the same way every run (review F-1). A quiet eight times as long would let cut work land in
+    /// its own instant, so the record would differ. The sensitive cell, at `idleTurns` and at
+    /// 8 × `idleTurns`, must write, dial and come up at the same times and print the same lines.
+    @Test func aLongerQuietChangesNothing() async throws {
+        try await withMainSerialExecutor {
+            let cell = try Self.sensitiveCell()
+            let counts = [WorldActivity.idleTurns, 8 * WorldActivity.idleTurns]
+            var records: [[String]] = []
+            for turns in counts {
+                records.append(try await WorldActivity.$turns.withValue(turns) { try await Self.record(cell) })
+            }
+            let first = records[0]
+            #expect(first.contains { $0.hasPrefix("ORPHAN \(Self.sensitive)") }, "the cell ran to its ORPHAN line")
+            #expect(first.contains { $0.hasPrefix("PORT alice") }, "the world recorded what alice did")
+            let record = records[1]
+            let differs = zip(first, record).enumerated().first { $0.element.0 != $0.element.1 }?.offset
+                ?? (first.count == record.count ? nil : min(first.count, record.count))
+            #expect(differs == nil, """
+                the run at \(counts[1]) idle turns differs from the run at \(counts[0]) at line \(differs.map(String.init) ?? "-") of \(first.count): \
+                \(differs.map { $0 < first.count ? first[$0] : "(end)" } ?? "") / \(differs.map { $0 < record.count ? record[$0] : "(end)" } ?? "")
+                """)
+        }
+    }
+
+    /// The tripwire of guard (a) (AppWorldQuiet.swift) fires: a chain that yields 10 times unseen
+    /// and then acts is seen by a quiet of 16 turns, and is half of it or more.
+    @Test func aChainUnseenForHalfTheQuietIsReported() async {
+        await withMainSerialExecutor {
+            let world = AppWorld()
+            let activity = world.activity
+            Task { @MainActor in
+                for _ in 0..<10 { await Task.yield() }
+                activity.note()
+            }
+            await WorldActivity.$turns.withValue(16) { await activity.quiet() }
+            #expect(activity.longestUnseen >= 8 && activity.longestUnseen < 16,
+                    "the chain's unseen turns: \(activity.longestUnseen) of 16")
+            WorldActivity.$turns.withValue(16) {
+                withKnownIssue("the tripwire's own Issue") {
+                    activity.reportLongChain()
+                }
+            }
+            await world.shutDown()
+        }
+    }
+
+    /// Guard F-2 (AppWorldQuiet.swift, item 1): a TestStore made while the main serial executor was
+    /// off puts "off" back when it is released. Released in the middle of a quiet, the next turn
+    /// must find it off, turn it back on and record an Issue. The store is released at the end of
+    /// turn 3 (`afterTurn`), so no other job runs between the release and the next turn's check.
+    /// The quiet is pinned to 16 turns so that this guard depends on the per-turn check alone.
+    @Test func aStoreReleasedMidQuietIsCaught() async {
+        let world = AppWorld()
+        let box = StoreBox()
+        uncheckedUseMainSerialExecutor = false
+        box.store = TestStore(initialState: 0) { Reduce<Int, Bool> { _, _ in .none } }
+        #expect(uncheckedUseMainSerialExecutor, "a TestStore turns it on when it is made")
+        world.activity.afterTurn.setValue { turn in
+            if turn == 3 { box.store = nil }
+        }
+        await withKnownIssue("the F-2 Issue") {
+            await WorldActivity.$turns.withValue(16) { await world.activity.quiet() }
+        }
+        world.activity.afterTurn.setValue(nil)
+        #expect(box.store == nil, "the store was released mid-quiet")
+        #expect(uncheckedUseMainSerialExecutor, "the quiet turned the main serial executor back on")
+        MainSerial.keep()
+        await world.shutDown()
+    }
+}
+
+/// Holds a store so a turn hook can release it (`aStoreReleasedMidQuietIsCaught`).
+@MainActor
+final class StoreBox: Sendable {
+    var store: TestStoreOf<Reduce<Int, Bool>>?
 }

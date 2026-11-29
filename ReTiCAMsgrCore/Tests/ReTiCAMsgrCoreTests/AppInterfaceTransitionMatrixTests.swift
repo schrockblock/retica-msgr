@@ -947,7 +947,7 @@ enum AppTransitionScenario {
         } else {
             #expect(condition, Comment(rawValue: comment()), sourceLocation: sourceLocation)
         }
-        if !condition { print("FAIL \(clause.rawValue)|\(description)") }
+        if !condition { AppRunRecord.line("FAIL \(clause.rawValue)|\(description)") }
     }
 
     static func seconds(_ d: Duration) -> Double {
@@ -1878,7 +1878,7 @@ enum AppTransitionScenario {
                 check(storedAt.map { live.timeIntervalSince($0) > 0.001 } ?? true, .premise, description,
                       "premise: at the end of the process alice's database does not yet hold the route Transport holds (buffered): stored \(killStored), \(storedAt.map { String(format: "%.1f", live.timeIntervalSince($0)) } ?? "no row") s older")
             }
-            print("\(killed ? "KILLED" : "QUIT") \(description) live \(alice.store.state.node.client.endpoint.transport.learned[bob.address]?.interfaceID.rawValue ?? "none") stored \(killStored) storedOlderBy \(live.flatMap { l in storedAt.map { String(format: "%.1f", l.timeIntervalSince($0)) } } ?? "n/a")")
+            AppRunRecord.line("\(killed ? "KILLED" : "QUIT") \(description) live \(alice.store.state.node.client.endpoint.transport.learned[bob.address]?.interfaceID.rawValue ?? "none") stored \(killStored) storedOlderBy \(live.flatMap { l in storedAt.map { String(format: "%.1f", l.timeIntervalSince($0)) } } ?? "n/a")")
             check(atQuit == MessageStatus.sending, .resent, description,
                   "premise: alice's process ends before her row decides: \(label(atQuit))")
             if killed { await alice.kill() } else { await alice.quit() }
@@ -1959,12 +1959,19 @@ enum AppTransitionScenario {
             // second medium, Bob's, is up after the relaunch strictly before Carol's redial of her
             // listener (Bob is silent there, so any listener connection is Carol's), or Carol's is
             // not up by the end. The Carol-first order is `orphanKilledCarolFirst`.
+            // The log is sampled at every pass, so two seen at one pass share an instant and their
+            // order is not known: that is its own outcome (an `ORDER … same-pass` line), neither a
+            // pass of the pin nor a failure. Not seen in any run (fix round 2, S32).
             let ups = world.interfaceUpLog(of: alice, since: launchedAt)
             let secondUp = ups.first { alice.medium(of: $0.id) == second }?.at
             let carolUp = ups.first { alice.medium(of: $0.id) == .listener }?.at
             func at(_ d: Duration?) -> String { d.map { String(format: "%.0f", sinceLaunch($0)) } ?? "never" }
-            check(secondUp.map { s in carolUp.map { s < $0 } ?? true } ?? false, .premise, description,
-                  "premise: bob reconnects first: alice's \(second.rawValue) is up after the relaunch before carol's redial of her listener: \(second.rawValue) at +\(at(secondUp)) s, carol at +\(at(carolUp)) s")
+            if let s = secondUp, let c = carolUp, s == c {
+                AppRunRecord.line("ORDER \(description) same-pass: alice's \(second.rawValue) and carol's redial were seen up at one pass, +\(at(s)) s; who was first is not known")
+            } else {
+                check(secondUp.map { s in carolUp.map { s < $0 } ?? true } ?? false, .premise, description,
+                      "premise: bob reconnects first: alice's \(second.rawValue) is up after the relaunch before carol's redial of her listener: \(second.rawValue) at +\(at(secondUp)) s, carol at +\(at(carolUp)) s")
+            }
         }
         let resentHash = try await row()?.messageHash
         let changes = alice.statusChanges(of: hash) + (resentHash.map { alice.statusChanges(of: $0) } ?? [])
@@ -1988,7 +1995,7 @@ enum AppTransitionScenario {
         let before = world.pathRequests(by: alice, for: bob.address, since: control).filter { $0 < launchedAt }
         let toCarol = carol.map { world.packets(for: bob.address, reaching: $0, since: carolMark) } ?? 0
         let listenerConns = alice.store.state.connectedInterfaces.map(\.rawValue).filter { $0.hasPrefix("tcpserver:") }.sorted()
-        print("ORPHAN \(description) \(killed ? "killed" : holding ? "quit-holding" : "quit-after-take") launchRoute \(launchRoute) carol \(toCarol) conns \(listenerConns) age \(String(format: "%.1f", age)) routeAtSend \(routeAtSend?.rawValue ?? "none") stored \(storedText) atQuit \(label(atQuit)) at launch \(relaunched?.rawValue ?? "none") up \(upAt.map { String(format: "%.0f", sinceLaunch($0)) } ?? "never") resent \(resentHash.map { $0 != hash } ?? false) chatOpened \(chatOpened) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) row \(label(status)) failedSeen \(failedSeen) media \(media.map(\.rawValue).sorted()) rows \(rows) held \(mostHeld) accepted \(accepted.count) requests \(requests.map { Int(sinceLaunch($0)) }) before \(before.map { Int(sinceLaunch($0)) })")
+        AppRunRecord.line("ORPHAN \(description) \(killed ? "killed" : holding ? "quit-holding" : "quit-after-take") launchRoute \(launchRoute) carol \(toCarol) conns \(listenerConns) age \(String(format: "%.1f", age)) routeAtSend \(routeAtSend?.rawValue ?? "none") stored \(storedText) atQuit \(label(atQuit)) at launch \(relaunched?.rawValue ?? "none") up \(upAt.map { String(format: "%.0f", sinceLaunch($0)) } ?? "never") resent \(resentHash.map { $0 != hash } ?? false) chatOpened \(chatOpened) took \(took.map { String(format: "%.1f", $0) } ?? "never") bound \(String(format: "%.1f", bound)) row \(label(status)) failedSeen \(failedSeen) media \(media.map(\.rawValue).sorted()) rows \(rows) held \(mostHeld) accepted \(accepted.count) requests \(requests.map { Int(sinceLaunch($0)) }) before \(before.map { Int(sinceLaunch($0)) })")
 
         check(resentHash != nil && resentHash != hash && !chatOpened, .resent, description,
               "the app resent the orphan at launch (rebuilt under a new hash: \(resentHash.map { $0 != hash } ?? false)) with no chat open (\(chatOpened ? "opened" : "not opened"))")

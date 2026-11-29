@@ -2286,11 +2286,11 @@ final class AppWorld {
     /// statement asked for before it (`Phone.statementCount`).
     func quiet() async {
         while true {
-            await activity.quiet(seen: { self.driverFingerprint() })
+            await activity.quiet(seen: { self.driverFingerprint() }, database: { self.databaseFingerprint() })
             let mark = driverFingerprint()
             let before = activity.count
             for phone in phones { phone.waitForDatabase() }
-            await activity.quiet(seen: { self.driverFingerprint() })
+            await activity.quiet(seen: { self.driverFingerprint() }, database: { self.databaseFingerprint() })
             for phone in phones { phone.waitForDatabase() }
             if driverFingerprint() == mark, activity.count == before { return }
         }
@@ -2312,6 +2312,12 @@ final class AppWorld {
                     &+ UInt64(listener.stops.value) &+ UInt64(listener.listens.value)
             }
         }
+        return total &+ databaseFingerprint()
+    }
+
+    /// The part of `driverFingerprint` that the phones' databases change on GRDB's own queue.
+    private func databaseFingerprint() -> UInt64 {
+        var total: UInt64 = 0
         for phone in phones { total &+= UInt64(phone.commitCount) &+ UInt64(phone.statementCount) }
         return total
     }
@@ -2534,8 +2540,40 @@ final class AppWorld {
         for friend in correspondents where friend.port.online { await friend.store.send(.endpoint(.stop)) }
         for hub in hubs where hub.port.online { await hub.store.send(.stop) }
         await settle()
+        recordRun()
+        print("QUIET longestUnseen \(activity.longestUnseen) of \(WorldActivity.turns)")
+        activity.reportLongChain()
         for port in ports { port.online = false }
         for phone in phones { phone.cleanUp() }
+    }
+
+    /// With a record bound (`AppRunRecord.sink`), what each store did, by store name: when each of
+    /// its connections was written to and dialed, the interfaces that came up at its app, the
+    /// announces and path requests it wrote, and the packets and announces that reached it, each
+    /// with its time. No bytes: a frame's contents can hold fresh random values.
+    private func recordRun() {
+        guard let sink = AppRunRecord.sink else { return }
+        func t(_ d: Duration) -> String { String(format: "%.3f", Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18) }
+        // Identities are made fresh for every world, so a destination is recorded by whose it is.
+        func who(_ destination: Data) -> String {
+            if let phone = phones.first(where: { $0.address == destination }) { return phone.name }
+            return destination == propagationNodeAddress ? "node" : "other"
+        }
+        for port in ports.sorted(by: { $0.name < $1.name }) {
+            var lines: [String] = []
+            for socket in port.wiring.sockets.values.sorted(by: { $0.key < $1.key }) {
+                lines.append("PORT \(port.name) socket \(socket.key) out \(socket.out.value.map { t(sinceStart($0.writtenAt)) }) dials \(socket.dials.value.map { "\(t(sinceStart($0.at)))\($0.accepted ? "+" : "-")" })")
+            }
+            if let lan = port.wiring.lan { lines.append("PORT \(port.name) lan out \(lan.out.value.map { t(sinceStart($0.writtenAt)) })") }
+            if let listener = port.wiring.listener {
+                lines.append("PORT \(port.name) listener sends \(listener.sends.value.map { "\($0.conn.rawValue)@\(t(sinceStart($0.writtenAt)))" }) closes \(listener.closes.value.map(\.rawValue)) listens \(listener.listens.value) stops \(listener.stops.value)")
+            }
+            lines.append("PORT \(port.name) ups \(port.interfaceUpLog.map { "\($0.id.rawValue)@\(t($0.at))" })")
+            lines.append("PORT \(port.name) control \(port.control.map { "\($0.fullAnnounce ? "A" : "R")\($0.requested.map(who) ?? "")/\($0.medium.rawValue)@\(t($0.at))" })")
+            lines.append("PORT \(port.name) arrivals \(port.arrivals.map { "\(who($0.destination))/\($0.medium.rawValue)" }) heard \(port.announcesHeard.map { "\(who($0.destination))/\($0.medium.rawValue)\($0.quiet ? "q" : "")@\(t($0.at))" })")
+            let done = lines
+            sink.withValue { $0.append(contentsOf: done) }
+        }
     }
 }
 
@@ -3075,8 +3113,9 @@ final class Phone {
     func waitForDatabase() { Phone.barrier(database) }
 
     /// A plain function, so the synchronous `barrierWriteWithoutTransaction` is the one called.
+    /// Under `BarrierWatchdog` (AppWorldQuiet.swift), which only reports a barrier that hangs.
     private nonisolated static func barrier(_ database: any DatabaseWriter) {
-        try? database.barrierWriteWithoutTransaction { _ in }
+        BarrierWatchdog.run { try? database.barrierWriteWithoutTransaction { _ in } }
     }
 
     /// Commits to this phone's database since its last process ended, with the tables each touched;
