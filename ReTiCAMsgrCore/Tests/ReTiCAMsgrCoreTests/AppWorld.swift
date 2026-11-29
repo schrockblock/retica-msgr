@@ -2609,7 +2609,8 @@ final class AppWorld {
         for hub in hubs where hub.port.online { await hub.store.send(.stop) }
         await settle()
         recordRun()
-        print("QUIET longestUnseen \(activity.longestUnseen) of \(WorldActivity.turns)")
+        let gate = activity.gateClosedTurns
+        print("QUIET longestUnseen \(activity.longestUnseen) of \(WorldActivity.turns) gateClosed \(gate.closed) of \(gate.all)")
         let chain = activity.longestUnseen
         AppRunRecord.longest?.withValue { $0 = max($0, chain) }
         activity.reportLongChain()

@@ -44,7 +44,12 @@ import ReTiCATransport
 //     `DatabaseWork`): every phone's database is a `CountedDatabase`, which counts each
 //     asynchronous access from its issue to its caller's return, and a marker posted behind each
 //     turn's statements covers GRDB work no access counts (an observation's re-fetch). While
-//     either is in flight the turns are GRDB's, and the count restarts when nothing is (S33; S32
+//     any database access or marker is in flight on any phone, the turns are GRDB's, and the
+//     count restarts when nothing is. The gate is one for the whole world, not per phone or per
+//     chain: a 10-turn main-queue chain reads 0 while an unrelated write on one phone's database
+//     holds GRDB's queue for 50 ms (review of 5d290b1..13a5bf6, N-1, probed). `shutDown`
+//     prints the share of quiet turns that began with the gate closed (`gateClosed N of M` on
+//     the `QUIET longestUnseen` line; print only). (S33; S32
 //     instead dropped every chain with database work in it, so a chain that ends in a write was
 //     never measured: review of 5d290b1, F-1). Issuing an access is acting, so a chain that ends
 //     in one is measured up to its issue. `aChainEndingInADatabaseWriteIsMeasured` shows the
@@ -157,6 +162,10 @@ final class WorldActivity: Sendable {
     private let searches = LockIsolated(0)
     private let longest = LockIsolated(0)
     private let reported = LockIsolated(false)
+    /// Every turn of `quiet()` in this world, and those that began with the database gate closed
+    /// (`DatabaseView.inFlight`: an access or a marker in flight on any phone). Printed at
+    /// `AppWorld.shutDown` as `gateClosed N of M` (review N-1); read by nothing, so it changes no result.
+    private let quietTurns = LockIsolated<(closed: Int, all: Int)>((0, 0))
     /// Test seam: called at the end of each turn of `quiet()` with the turn's number (from 1),
     /// before the next turn checks anything (`aStoreReleasedMidQuietIsCaught`).
     let afterTurn = LockIsolated<(@MainActor @Sendable (Int) -> Void)?>(nil)
@@ -164,6 +173,9 @@ final class WorldActivity: Sendable {
     /// The longest chain of work this world's `quiet()` saw stay unseen for some turns and then act
     /// again: how close a chain came to being cut.
     var longestUnseen: Int { longest.value }
+
+    /// Turns of `quiet()` that began with the database gate closed, and all turns of `quiet()`.
+    var gateClosedTurns: (closed: Int, all: Int) { quietTurns.value }
 
     /// Record an Issue, once, if a chain stayed unseen for half the quiet or more: a chain a few
     /// awaits longer would be cut, the same way on every run (the header's guard (a)).
@@ -233,6 +245,10 @@ final class WorldActivity: Sendable {
             }
             let mark = (events.value, seen(), database.statements())
             let inFlight = database.inFlight()
+            quietTurns.withValue { counts in
+                counts.all += 1
+                if inFlight { counts.closed += 1 }
+            }
             await Task.yield()
             let acted = events.value != mark.0 || seen() != mark.1
             if database.statements() != mark.2 { database.mark() }
