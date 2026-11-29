@@ -1025,7 +1025,7 @@ enum SizeScenario {
                 "\(description): the delivery copy is 1 to 5 link requests (LXMFDelivery.maxAttempts), no packet: \(toBob)")
         let pushes = world.pushesWaiting(for: bob)
         #expect(pushes.allSatisfy { Packet(raw: $0)?.packetType == .linkRequest }
-                    && (1...toBob.linkRequests).contains(pushes.count),
+                    && pushes.count >= 1 && pushes.count <= toBob.linkRequests,
                 "\(description): the hub pushed only link requests, at most one per request: \(pushes.count) of \(toBob.linkRequests)")
         // The node copy: container 542, a 2-part Resource on one link.
         let up = world.sentWire(by: alice.port, to: world.propagationNodeAddress, since: start, keys: keys)
