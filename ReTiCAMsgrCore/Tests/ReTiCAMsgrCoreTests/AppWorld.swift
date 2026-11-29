@@ -868,6 +868,11 @@ final class AppWorld {
 
     /// What the world sees its stores do, and when that has stopped (AppWorldQuiet.swift).
     let activity = WorldActivity()
+    /// Run after each frame or datagram the world carries, once the stores have taken it in
+    /// (`quiet()`), for a test that samples state shorter-lived than a pass of the network (the
+    /// size-boundary suite reads link keys there: a refused upload's link opens and closes inside
+    /// one). It must only read: it starts nothing and is not part of the quiet rule.
+    var afterEachCarry: (@MainActor () -> Void)?
     /// `clock` as the stores sleep on it (see `WorldClock`).
     let worldClock: WorldClock
 
@@ -1089,14 +1094,25 @@ final class AppWorld {
                               interfaceID: InterfaceID("tcp:\(AppWorld.hubHost)")),
         ])
         let activity = activity
+        let received = LockIsolated<[Correspondent.Arrival]>([])
         let store = TestStore(initialState: LXMFNode.State(identity: identity, endpoint: endpoint)) {
-            Noting(base: LXMFNode(), activity: activity)
+            Noting(base: CombineReducers {
+                // What their app shows: every message the node hands it (`.messageReceived`).
+                Reduce<LXMFNode.State, LXMFNode.Action> { _, action in
+                    if case let .delegate(.messageReceived(message, validated, method)) = action {
+                        received.withValue { $0.append(Correspondent.Arrival(message: message, validated: validated, method: method)) }
+                    }
+                    return .none
+                }
+                LXMFNode()
+            }, activity: activity)
         } withDependencies: {
             wiring.apply(&$0)
             $0.uuid = .incrementing
         }
         store.exhaustivity = .off
-        let correspondent = Correspondent(name: name, identity: identity, store: store, port: port, world: self)
+        let correspondent = Correspondent(name: name, identity: identity, store: store, port: port, world: self,
+                                          received: received)
         correspondents.append(correspondent)
         return correspondent
     }
@@ -1250,6 +1266,7 @@ final class AppWorld {
                         }
                     }
                     await quiet()
+                    afterEachCarry?()
                 }
             }
             if await carryLAN(from: sender) { moved = true }
@@ -1304,6 +1321,7 @@ final class AppWorld {
                 theirs.deliver(event)
             }
             await quiet()
+            afterEachCarry?()
         }
         return moved
     }
@@ -1540,6 +1558,7 @@ final class AppWorld {
             target.wiring.listener?.deliver(.data(TCPConnID(end.conn), frame))
             noteArrival(frame, at: target, on: .listener)
             await quiet()
+            afterEachCarry?()
         }
         return moved
     }
@@ -1562,6 +1581,7 @@ final class AppWorld {
             end.socket.input.yield(.data(frame))
             noteArrival(frame, at: end.dialer, on: .listener)
             await quiet()
+            afterEachCarry?()
         }
         func endDialerSide(_ conn: UInt64, reason: String) {
             guard let end = listenerEnds[sender.name]?.removeValue(forKey: conn) else { return }
@@ -2182,6 +2202,34 @@ final class AppWorld {
             var deframer = HDLCDeframer()
             return deframer.ingest(frame).compactMap(Packet.init(raw:)).map { ($0, sinceStart(writtenAt)) }
         }
+    }
+
+    /// Every packet the store on `port` wrote, on every medium it has, whether or not it arrived:
+    /// its hub connection and its dial of a listener (`.hub`, `.listener`), its LAN data datagrams
+    /// (`.lan`), and what its own listener wrote to the connections it accepted (`.listener`); each
+    /// with when it was written (time since the world began). In order within a medium, not between
+    /// media. The size-boundary suite reads a message's method and cost from it.
+    func packetsWrittenOnEveryMedium(by port: WorldPort) -> [(packet: Packet, medium: AppMedium, at: Duration)] {
+        var out: [(packet: Packet, medium: AppMedium, at: Duration)] = []
+        for socket in port.wiring.sockets.values.sorted(by: { $0.key < $1.key }) {
+            let medium: AppMedium = socket.role == .uplink ? .hub : .listener
+            if case .downlink = socket.role { continue }
+            out += packets(in: socket).map { ($0.packet, medium, $0.at) }
+        }
+        if let lan = port.wiring.lan {
+            for (datagram, writtenAt) in lan.out.value {
+                guard case let .unicast(_, dataPort, payload) = datagram, dataPort == AutoInterfaceWire.defaultDataPort,
+                      let packet = Packet(raw: payload) else { continue }
+                out.append((packet, .lan, sinceStart(writtenAt)))
+            }
+        }
+        if let listener = port.wiring.listener {
+            for (_, frame, writtenAt) in listener.sends.value {
+                var deframer = HDLCDeframer()
+                out += deframer.ingest(frame).compactMap(Packet.init(raw:)).map { ($0, .listener, sinceStart(writtenAt)) }
+            }
+        }
+        return out
     }
 
     /// Link requests `phone` wrote for the world's propagation node: one for every sync that had
@@ -2946,13 +2994,23 @@ final class Correspondent {
     let store: TestStoreOf<LXMFNode>
     let port: WorldPort
     private unowned let world: AppWorld
+    /// One message their app was handed (`LXMFNode.Action.Delegate.messageReceived`).
+    struct Arrival: Sendable {
+        let message: LXMessage
+        let validated: Bool
+        let method: LXMFRouter.DeliveryMethod
+    }
+    /// Every message their app was handed, in order: what their inbox shows.
+    let received: LockIsolated<[Arrival]>
 
-    fileprivate init(name: String, identity: Identity, store: TestStoreOf<LXMFNode>, port: WorldPort, world: AppWorld) {
+    fileprivate init(name: String, identity: Identity, store: TestStoreOf<LXMFNode>, port: WorldPort, world: AppWorld,
+                     received: LockIsolated<[Arrival]>) {
         self.name = name
         self.identity = identity
         self.store = store
         self.port = port
         self.world = world
+        self.received = received
     }
 
     /// Their `lxmf.delivery` address, which the app files their messages under.
@@ -2971,8 +3029,9 @@ final class Correspondent {
 
     /// They announce themselves (their delivery destination, with a display name): whoever is
     /// online hears who they are, so a message from them can be checked and filed.
-    func announce() async {
-        await store.send(.setDisplayName(name, stampCost: nil))
+    /// `stampCost`: their app demands a delivery stamp of that cost, and says so in the announce.
+    func announce(stampCost: Double? = nil) async {
+        await store.send(.setDisplayName(name, stampCost: stampCost))
         await store.send(.registerDelivery)
         await world.settle()
     }
@@ -4189,5 +4248,98 @@ enum TextSize: Int, CaseIterable, CustomTestStringConvertible, Sendable {
         while packed(text) < size { text += "x" }
         precondition(packed(text) == size, "no text starting \"\(tag)\" packs to \(size) bytes")
         return text
+    }
+}
+
+/// What the composer holds for one send: a caption and, for the larger sizes, a file the person
+/// picked (`PickedItem` of kind file, which `AttachmentPreparation.prepare` passes through
+/// unchanged, PendingAttachment.swift:127-130). Sized so that the message, packed as the app packs it
+/// at Send (`AppFeature.outgoingFields`: the one file field, no reply, timer, photo or name;
+/// AppFeature.swift:4452-4467, `outgoing` :4472-4484), is exactly `packed` bytes; the stored row's
+/// `wireSize` says the same, which every size cell checks.
+struct ComposedMessage: Sendable {
+    /// What the file's bytes are made of.
+    enum Payload: String, Sendable, CustomTestStringConvertible {
+        /// Text only, no file ('x' filler after the tag): bz2 shrinks it.
+        case text
+        /// A file of 'x' bytes: bz2 shrinks it to almost nothing.
+        case compressible
+        /// A file of xorshift bytes, which bz2 cannot shrink (its output is larger than its input).
+        case incompressible
+        var testDescription: String { rawValue }
+    }
+
+    static let fileName = "f.bin"
+    let caption: String
+    /// nil for a text-only message.
+    let file: Data?
+    let packed: Int
+
+    /// `count` bytes bz2 cannot shrink (the xorshift stream of AppSizeScenarioTests).
+    static func incompressible(_ count: Int) -> Data {
+        var x: UInt64 = 0x9E37_79B9_7F4A_7C15
+        var bytes = [UInt8](repeating: 0, count: count)
+        for i in 0..<count {
+            x ^= x << 13
+            x ^= x >> 7
+            x ^= x << 17
+            bytes[i] = UInt8(truncatingIfNeeded: x >> 24)
+        }
+        return Data(bytes)
+    }
+
+    static func bytes(_ count: Int, _ payload: Payload) -> Data {
+        payload == .incompressible ? incompressible(count) : Data(repeating: UInt8(ascii: "x"), count: count)
+    }
+
+    /// The message the app builds at Send for this caption and file, from `source` to `destination`.
+    static func message(caption: String, file: Data?, source: Identity, destination: Data) -> LXMessage {
+        let fields = AppFeature.outgoingFields(
+            attachment: file.map { (kind: AttachmentKind.file, name: fileName, data: $0) },
+            replyTo: nil, replyQuote: nil, expirySeconds: nil, photo: ProfilePhotoOutbox.Plan())
+        return LXMessage.create(source: source, destinationHash: destination,
+                                timestamp: AppWorld.base.timeIntervalSince1970, title: Data(),
+                                content: Data(caption.utf8), fields: fields)
+    }
+
+    /// A message of exactly `size` bytes packed: a text (`TextSize.text`'s rule, 'x' after `tag`)
+    /// for `.text`, else a caption `tag` (plus 'x' where a msgpack length step would skip `size`)
+    /// and a file of `payload` bytes.
+    @MainActor
+    static func make(packing size: Int, _ payload: Payload, source: Identity, destination: Data,
+                     tag: String) -> ComposedMessage {
+        if payload == .text {
+            func packed(_ text: String) -> Int {
+                message(caption: text, file: nil, source: source, destination: destination).packed.count
+            }
+            var text = tag
+            while packed(text) < size { text += "x" }
+            precondition(packed(text) == size, "no text starting \"\(tag)\" packs to \(size) bytes")
+            return ComposedMessage(caption: text, file: nil, packed: size)
+        }
+        // A file's length is a msgpack bin: bin8 up to 255 B, bin16 up to 65,535 B, bin32 above.
+        // Within one class the packed size grows one for one with the file, so one probe in the
+        // class gives the length, and one full pack checks it.
+        var caption = tag
+        for _ in 0..<8 {
+            for (probe, lengths) in [(0, 0...255), (256, 256...65_535), (65_536, 65_536...Int.max)] {
+                let base = message(caption: caption, file: Data(count: probe), source: source,
+                                   destination: destination).packed.count - probe
+                let count = size - base
+                guard lengths.contains(count) else { continue }
+                let file = bytes(count, payload)
+                if message(caption: caption, file: file, source: source, destination: destination).packed.count == size {
+                    return ComposedMessage(caption: caption, file: file, packed: size)
+                }
+            }
+            caption += "x"
+        }
+        preconditionFailure("no file after the caption \"\(tag)\" packs to \(size) bytes")
+    }
+
+    @MainActor
+    static func make(packing size: Int, _ payload: Payload, from sender: Phone, to recipient: Phone,
+                     tag: String) -> ComposedMessage {
+        make(packing: size, payload, source: sender.identity, destination: recipient.address, tag: tag)
     }
 }
