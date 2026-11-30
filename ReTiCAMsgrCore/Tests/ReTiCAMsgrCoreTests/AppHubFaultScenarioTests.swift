@@ -35,9 +35,12 @@ import ReTiCATransport
 //
 // These scenarios need ReTiCA fix/rows-4-8 (the probe that keeps asking, the node's reconnect
 // announce and check, the quiet refresh); against library main several of them fail.
+//
+// Comprehensive (docs/comprehensive-tests.md): the app-tier family of the library's hub-fault fixes,
+// whose one regression scenario each is in the library's main run (`HubFaultTests`).
 
 @MainActor
-@Suite(.serialized)
+@Suite(.comprehensive, .tags(.comprehensive), .serialized)
 struct AppHubFaultScenarioTests {
     /// The app's unprompted re-announce interval, in seconds.
     private static let tenHours = Int(AppFeature.reannounceInterval.components.seconds)

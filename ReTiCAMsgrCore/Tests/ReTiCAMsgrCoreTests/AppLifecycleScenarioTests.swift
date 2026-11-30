@@ -110,7 +110,13 @@ struct AppLifecycleScenarioTests {
     /// they would fire on resume instead. The send is held, so its retries count nothing either
     /// way, and the clock has moved on by the foreground in both: what the row shows during the
     /// minute and after the foreground is the same.
-    @Test(arguments: Grant.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: Array((Grant.allCases).dropFirst()))
+    func aMessageSentJustBeforeBackgroundingWithNoTimeGoesOutOnReturnFamily(grant: Grant) async throws {
+        try await aMessageSentJustBeforeBackgroundingWithNoTimeGoesOutOnReturn(grant: grant)
+    }
+
+    /// The main run keeps the first case; the others are `aMessageSentJustBeforeBackgroundingWithNoTimeGoesOutOnReturnFamily` (comprehensive).
+    @Test(arguments: Array((Grant.allCases).prefix(1)))
     func aMessageSentJustBeforeBackgroundingWithNoTimeGoesOutOnReturn(grant: Grant) async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob, _) = await twoPhones()
@@ -677,7 +683,13 @@ struct AppLifecycleScenarioTests {
     /// minute's slack). Exactly once, and his tapping Sync afterwards adds nothing.
     ///
     /// No store is backgrounded.
-    @Test(arguments: QuietRecipient.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: Array((QuietRecipient.allCases).dropFirst()))
+    func aStoredMessageReachesAnOnlineMacOrUnregisteredIPhoneWithoutAReconnectFamily(recipient: QuietRecipient) async throws {
+        try await aStoredMessageReachesAnOnlineMacOrUnregisteredIPhoneWithoutAReconnect(recipient: recipient)
+    }
+
+    /// The main run keeps the first case; the others are `aStoredMessageReachesAnOnlineMacOrUnregisteredIPhoneWithoutAReconnectFamily` (comprehensive).
+    @Test(arguments: Array((QuietRecipient.allCases).prefix(1)))
     func aStoredMessageReachesAnOnlineMacOrUnregisteredIPhoneWithoutAReconnect(recipient: QuietRecipient) async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob, node, text, hash) = try await aMessageStoredWhileTheRecipientIsOnline(
@@ -721,7 +733,13 @@ struct AppLifecycleScenarioTests {
     /// push.
     ///
     /// No store is backgrounded.
-    @Test(arguments: [true, false])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: Array(([true, false]).dropFirst()))
+    func anOnlineMacGetsStoredMailOnThePushNotTheTimerFamily(pushes: Bool) async throws {
+        try await anOnlineMacGetsStoredMailOnThePushNotTheTimer(pushes: pushes)
+    }
+
+    /// The main run keeps the first case; the others are `anOnlineMacGetsStoredMailOnThePushNotTheTimerFamily` (comprehensive).
+    @Test(arguments: Array(([true, false]).prefix(1)))
     func anOnlineMacGetsStoredMailOnThePushNotTheTimer(pushes: Bool) async throws {
         try await withMainSerialExecutor {
             let world = AppWorld()
@@ -781,7 +799,13 @@ struct AppLifecycleScenarioTests {
     /// syncs). Before the fix the second message waited for the next tick (901 s in the reviewer's
     /// run). Bob's store is backgrounded in the third case; its timers run, but his periodic sync is
     /// off.
-    @Test(arguments: TwoPushRecipient.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: Array((TwoPushRecipient.allCases).dropFirst()))
+    func twoMessagesAFriendSendsThroughTheNodeSecondsApartBothArriveOnThePushesFamily(recipient: TwoPushRecipient) async throws {
+        try await twoMessagesAFriendSendsThroughTheNodeSecondsApartBothArriveOnThePushes(recipient: recipient)
+    }
+
+    /// The main run keeps the first case; the others are `twoMessagesAFriendSendsThroughTheNodeSecondsApartBothArriveOnThePushesFamily` (comprehensive).
+    @Test(arguments: Array((TwoPushRecipient.allCases).prefix(1)))
     func twoMessagesAFriendSendsThroughTheNodeSecondsApartBothArriveOnThePushes(recipient: TwoPushRecipient) async throws {
         try await withMainSerialExecutor {
             let world = AppWorld()

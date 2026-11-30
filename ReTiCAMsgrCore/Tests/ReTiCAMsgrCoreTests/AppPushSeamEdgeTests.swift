@@ -403,7 +403,17 @@ struct AppPushSeamEdgeTests {
     /// either way every row he has came from the node (a row made from the pushed link request
     /// would not). Not registered: the hub pushes him nothing, and his app fetches it when he
     /// opens it.
-    @Test(arguments: LongPayload.allCases, Registration.allCases)
+    ///
+    /// The main run keeps `(longText, registered)`; the other three cases are the family, in the
+    /// comprehensive run (docs/comprehensive-tests.md).
+    @Test(.comprehensive, .tags(.comprehensive),
+          arguments: [(LongPayload.longText, Registration.unregistered), (.photo, .registered), (.photo, .unregistered)])
+    func aLongMessageOrPhotoToABackgroundedPhoneArrivesOnceFromTheNodeFamily(payload: LongPayload,
+                                                                          registration: Registration) async throws {
+        try await aLongMessageOrPhotoToABackgroundedPhoneArrivesOnceFromTheNode(payload: payload, registration: registration)
+    }
+
+    @Test(arguments: [(LongPayload.longText, Registration.registered)])
     func aLongMessageOrPhotoToABackgroundedPhoneArrivesOnceFromTheNode(payload: LongPayload,
                                                                     registration: Registration) async throws {
         try await withMainSerialExecutor {

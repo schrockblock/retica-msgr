@@ -44,7 +44,13 @@ struct AppMessagingScenarioTests {
 
     /// Alice writes Bob a message while both are online. It shows as delivered on her phone, Bob
     /// sees it once, and the propagation node was never handed a copy.
-    @Test(arguments: TextSize.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: Array((TextSize.allCases).dropFirst()))
+    func aMessageOfThisSizeIsDeliveredAndShownOnceFamily(size: TextSize) async throws {
+        try await aMessageOfThisSizeIsDeliveredAndShownOnce(size: size)
+    }
+
+    /// The main run keeps the first case; the others are `aMessageOfThisSizeIsDeliveredAndShownOnceFamily` (comprehensive).
+    @Test(arguments: Array((TextSize.allCases).prefix(1)))
     func aMessageOfThisSizeIsDeliveredAndShownOnce(size: TextSize) async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob, node) = await twoPhones()
@@ -76,7 +82,13 @@ struct AppMessagingScenarioTests {
     /// Bob's phone is off. Alice writes to him: her message is stored for pickup on the node. When
     /// Bob turns his phone on, his app fetches it and he sees it once; Alice's message never shows
     /// as not sent.
-    @Test(arguments: TextSize.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: Array((TextSize.allCases).dropFirst()))
+    func aMessageToAPhoneThatIsOffIsStoredAndArrivesWhenItReturnsFamily(size: TextSize) async throws {
+        try await aMessageToAPhoneThatIsOffIsStoredAndArrivesWhenItReturns(size: size)
+    }
+
+    /// The main run keeps the first case; the others are `aMessageToAPhoneThatIsOffIsStoredAndArrivesWhenItReturnsFamily` (comprehensive).
+    @Test(arguments: Array((TextSize.allCases).prefix(1)))
     func aMessageToAPhoneThatIsOffIsStoredAndArrivesWhenItReturns(size: TextSize) async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob, node) = await twoPhones()
@@ -296,7 +308,13 @@ struct AppMessagingScenarioTests {
     /// Alice, Bob and Carol are in a group Alice made. Alice posts while Carol is away; Bob sees the
     /// post at once. When Carol's phone comes on, she sees it once, in the group, and Alice's post
     /// shows each member's copy as delivered or stored, none still waiting or sending.
-    @Test(arguments: Away.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: Array((Away.allCases).dropFirst()))
+    func aGroupPostReachesAMemberWhoWasAwayExactlyOnceFamily(away: Away) async throws {
+        try await aGroupPostReachesAMemberWhoWasAwayExactlyOnce(away: away)
+    }
+
+    /// The main run keeps the first case; the others are `aGroupPostReachesAMemberWhoWasAwayExactlyOnceFamily` (comprehensive).
+    @Test(arguments: Array((Away.allCases).prefix(1)))
     func aGroupPostReachesAMemberWhoWasAwayExactlyOnce(away: Away) async throws {
         try await withMainSerialExecutor {
             let world = AppWorld()
@@ -472,9 +490,14 @@ struct AppMessagingScenarioTests {
     /// unverified on arrival, so filed one-to-one with no group; once Alice announces and her
     /// signatures check, Carol has the group and the post is in it, verified. With a quit and
     /// relaunch in between, the same: what the re-check needs is in the database.
-    @Test(arguments: UntilVerified.allCases)
-    func aNewGroupsFirstPostFromASenderNotYetHeardEndsInTheGroupOnceTheSenderAnnounces(
-        until: UntilVerified) async throws {
+    @Test(.comprehensive, .tags(.comprehensive), arguments: Array((UntilVerified.allCases).dropFirst()))
+    func aNewGroupsFirstPostFromASenderNotYetHeardEndsInTheGroupOnceTheSenderAnnouncesFamily(until: UntilVerified) async throws {
+        try await aNewGroupsFirstPostFromASenderNotYetHeardEndsInTheGroupOnceTheSenderAnnounces(until: until)
+    }
+
+    /// The main run keeps the first case; the others are `aNewGroupsFirstPostFromASenderNotYetHeardEndsInTheGroupOnceTheSenderAnnouncesFamily` (comprehensive).
+    @Test(arguments: Array((UntilVerified.allCases).prefix(1)))
+    func aNewGroupsFirstPostFromASenderNotYetHeardEndsInTheGroupOnceTheSenderAnnounces(until: UntilVerified) async throws {
         try await withMainSerialExecutor {
             let (world, hub, alice, carol, groupHex, post, _) = try await aGroupFromASenderNotYetHeard()
             if until == .relaunched {
@@ -630,7 +653,13 @@ struct AppMessagingScenarioTests {
     /// no group to go to and waits. When Alice is back and opens the group, her app finds Carol's
     /// path and sends the invitation: Carol has the group, and Bob's post moves into it. With a
     /// quit and relaunch of Carol's app between the post and the invitation, the same.
-    @Test(arguments: UntilVerified.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: Array((UntilVerified.allCases).dropFirst()))
+    func aVerifiedPostThatComesBeforeItsInvitationEndsInTheGroupFamily(until: UntilVerified) async throws {
+        try await aVerifiedPostThatComesBeforeItsInvitationEndsInTheGroup(until: until)
+    }
+
+    /// The main run keeps the first case; the others are `aVerifiedPostThatComesBeforeItsInvitationEndsInTheGroupFamily` (comprehensive).
+    @Test(arguments: Array((UntilVerified.allCases).prefix(1)))
     func aVerifiedPostThatComesBeforeItsInvitationEndsInTheGroup(until: UntilVerified) async throws {
         try await withMainSerialExecutor {
             let world = AppWorld()
@@ -714,7 +743,13 @@ struct AppMessagingScenarioTests {
     /// Alice through that invitation. Seconds later the app ends. Alice posts while Carol is away;
     /// the node keeps the post. When Carol opens the app again it fetches the post: she sees it
     /// once, in the group.
-    @Test(arguments: Ending.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: Array((Ending.allCases).dropFirst()))
+    func aMemberWhoseAppDiedRightAfterFirstHearingTheSenderStillGetsPostsInTheGroupFamily(ending: Ending) async throws {
+        try await aMemberWhoseAppDiedRightAfterFirstHearingTheSenderStillGetsPostsInTheGroup(ending: ending)
+    }
+
+    /// The main run keeps the first case; the others are `aMemberWhoseAppDiedRightAfterFirstHearingTheSenderStillGetsPostsInTheGroupFamily` (comprehensive).
+    @Test(arguments: Array((Ending.allCases).prefix(1)))
     func aMemberWhoseAppDiedRightAfterFirstHearingTheSenderStillGetsPostsInTheGroup(ending: Ending) async throws {
         try await withMainSerialExecutor {
             let world = AppWorld()

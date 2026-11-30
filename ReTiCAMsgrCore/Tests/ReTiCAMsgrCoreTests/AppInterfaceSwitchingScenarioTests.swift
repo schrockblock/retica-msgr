@@ -190,7 +190,18 @@ struct AppInterfaceSwitchingScenarioTests {
     /// stored on the node (the propagation hand-off, ReTiCA Task 2 concern M4); Bob has it and
     /// Alice's row is Delivered at 20 s in every hub setup. Before the fix it was never pushed
     /// (IS-1) and only stored on the node at 20 s.
-    @Test(arguments: Since.allCases, HubSetup.allCases)
+    ///
+    /// The main run keeps `(justNow, noStoreWatcher)`, the user's report with no rescue by the store
+    /// watcher (4 IS-1 issues before the fix); the other five cases are the family, in the
+    /// comprehensive run (docs/comprehensive-tests.md).
+    @Test(.comprehensive, .tags(.comprehensive),
+          arguments: Since.allCases.flatMap { since in HubSetup.allCases.map { (since, $0) } }
+              .filter { $0 != (.justNow, .noStoreWatcher) })
+    func aMessageFromAMacToAPhoneThatWentToSleepOnTheSameWiFiIsPushedFamily(_ since: Since, hub: HubSetup) async throws {
+        try await aMessageFromAMacToAPhoneThatWentToSleepOnTheSameWiFiIsPushed(since, hub: hub)
+    }
+
+    @Test(arguments: [(Since.justNow, HubSetup.noStoreWatcher)])
     func aMessageFromAMacToAPhoneThatWentToSleepOnTheSameWiFiIsPushed(_ since: Since, hub: HubSetup) async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob) = await Self.net(bindsQuietAnnounces: hub == .watchesStoreBindsQuietAnnounces)
@@ -283,7 +294,7 @@ struct AppInterfaceSwitchingScenarioTests {
     /// woken phone's announce does in scenario 1's `watchesStore` cases. Before the stale-route fix
     /// this was "never Delivered" (IS-1); measured with it: Delivered at 20 s (`justNow`) and 0 s
     /// (`longEnoughToBeEvicted`), over the hub. A walk-off is unmodelled, see AppWorld's LAN limits.
-    @Test(arguments: Since.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: Since.allCases)
     func aMessageToAPhoneWhoseLANWentQuietWhileItsHubConnectionStayedUpArrivesOverTheHub(_ since: Since) async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob) = await Self.net()
@@ -343,7 +354,7 @@ struct AppInterfaceSwitchingScenarioTests {
     /// the two apps find each other on the LAN, Alice's route moves onto it, and her next message
     /// shows Delivered and reached Bob over the LAN, not the hub. The guard (`lanComesBack` false):
     /// Bob stays away, and the hub path keeps working for the next message.
-    @Test(arguments: [true, false])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: [true, false])
     func aPhoneThatComesHomeIsReachedOnTheLANAgain(lanComesBack: Bool) async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob) = await Self.net(bobStartsOffLAN: true)
@@ -408,7 +419,7 @@ struct AppInterfaceSwitchingScenarioTests {
     /// (the third attempt hands it over, `propagationFallbackAfterAttempts`; ReTiCA Task 2
     /// `aRecipientWhoLeftBoth`): her row shows Stored for pickup, not Failed. Bob's sleeping phone
     /// shows nothing; when he opens the app it syncs ((a)) and shows the message once.
-    @Test func anUnregisteredPhoneAsleepWithAStaleLANPathGetsTheMessageFromTheNode() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func anUnregisteredPhoneAsleepWithAStaleLANPathGetsTheMessageFromTheNode() async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob) = await Self.net(bobRegistered: false)
             await Self.onTheLANWithTheChatOpen(world, alice, bob)
@@ -449,7 +460,7 @@ struct AppInterfaceSwitchingScenarioTests {
     /// without Bob opening it. Measured: stored at 22 s, before Alice's Mac evicted Bob's LAN peer,
     /// so every link request went into the LAN and none reached the hub; for a message that cannot
     /// be pushed the node is where reference ends too.
-    @Test func aLongMessageToASleepingPhoneWithAStaleLANPathIsStoredAndCollected() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aLongMessageToASleepingPhoneWithAStaleLANPathIsStoredAndCollected() async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob) = await Self.net()
             await Self.onTheLANWithTheChatOpen(world, alice, bob)
@@ -495,7 +506,7 @@ struct AppInterfaceSwitchingScenarioTests {
     /// right after the launch her route to Bob is not the LAN's. She opens the chat and writes to
     /// him, and her row shows Delivered within 5 s, over the hub. Reference loads no path whose
     /// interface is gone (Transport.py:555, 565), and it had culled this one anyway.
-    @Test func aRouteCulledBeforeTheMacRestartsDoesNotComeBackFromItsDatabase() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aRouteCulledBeforeTheMacRestartsDoesNotComeBackFromItsDatabase() async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob) = await Self.net()
             await Self.onTheLANWithTheChatOpen(world, alice, bob)
