@@ -48,7 +48,7 @@ struct AppSizeScenarioTests {
 
     /// Alice sends Bob a 1.5 MB file while both are online. It is delivered, Bob has it once, and
     /// its file is on his phone. (Reference's limit would refuse it.)
-    @Test func aFileOver1MBBetweenReTiCAMsgrPhonesIsDeliveredAndShownOnce() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aFileOver1MBBetweenReTiCAMsgrPhonesIsDeliveredAndShownOnce() async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob, node) = await twoPhones()
             await alice.openChat(with: bob)
@@ -85,7 +85,7 @@ struct AppSizeScenarioTests {
     /// Guard: a message over the recipient's limit is refused. Bob's phone is set to a 1 000 KB
     /// limit (a 64 MB message is too slow for the harness; the limit is the same value in the app),
     /// so Alice's 1.5 MB file is rejected, and Bob has nothing.
-    @Test func aFileOverTheRecipientsLimitIsRejectedAndNeverShown() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aFileOverTheRecipientsLimitIsRejectedAndNeverShown() async throws {
         try await withMainSerialExecutor {
             let (world, alice, bob, _) = await twoPhones(bobLimitKB: 1000)
             await alice.openChat(with: bob)

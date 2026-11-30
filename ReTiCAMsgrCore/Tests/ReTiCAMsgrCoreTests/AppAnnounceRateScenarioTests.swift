@@ -132,7 +132,7 @@ struct AppAnnounceRateScenarioTests {
     /// Alice has been in and out of the app, so her last flood is minutes old. She changes her
     /// name: the network hears it at once (a full announce, whatever the governor's interval), and
     /// Bob's app has her new name within 5 s.
-    @Test func aNameChangeAnnouncesAtOnce() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aNameChangeAnnouncesAtOnce() async throws {
         try await withMainSerialExecutor {
             let net = await net()
             let (world, alice, bob) = (net.world, net.alice, net.bob)
@@ -160,7 +160,7 @@ struct AppAnnounceRateScenarioTests {
     }
 
     /// Alice taps Announce minutes after her last flood: the network hears it at once.
-    @Test func theAnnounceTapAnnouncesAtOnce() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func theAnnounceTapAnnouncesAtOnce() async throws {
         try await withMainSerialExecutor {
             let net = await net()
             let (world, alice) = (net.world, net.alice)
@@ -181,7 +181,7 @@ struct AppAnnounceRateScenarioTests {
     /// phone out, his return binds the new connection, and it is a quiet announce that binds it:
     /// Alice's line 12 s later (past the hub's re-pin tick) comes over the live connection, not by
     /// push. The network still heard one announce of his.
-    @Test func aRegisteredPhoneIsReboundOnEveryForeground() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aRegisteredPhoneIsReboundOnEveryForeground() async throws {
         try await withMainSerialExecutor {
             let net = await net(pushHubBindsQuietAnnounces: true)
             let (world, alice, bob) = (net.world, net.alice, net.bob)
@@ -212,7 +212,7 @@ struct AppAnnounceRateScenarioTests {
     /// the hub's re-pin tick, Alice writes again. Five times. Nothing is lost: every line is in
     /// Bob's list, each written while he was away by the time he is back, and each written while
     /// he is on the screen within 5 s, over the live connection with no push.
-    @Test func aPhoneBehindAHubWithoutTask2StillGetsItsMessages() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aPhoneBehindAHubWithoutTask2StillGetsItsMessages() async throws {
         try await withMainSerialExecutor {
             let net = await net(pushHubBindsQuietAnnounces: false)
             let (world, alice, bob) = (net.world, net.alice, net.bob)
@@ -264,7 +264,7 @@ struct AppAnnounceRateScenarioTests {
     /// quiet announce. Each return sends that hub a FULL announce (which binds), so the network
     /// hears one per return; the governor stays quiet only where it may. A relaunch inside the
     /// interval announces full as well: the app still knows it is registered.
-    @Test func aPushHubWithoutTheCapabilityGetsFullAnnounces() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aPushHubWithoutTheCapabilityGetsFullAnnounces() async throws {
         try await withMainSerialExecutor {
             let net = await net(pushHubBindsQuietAnnounces: false)
             let (world, alice, bob) = (net.world, net.alice, net.bob)
@@ -307,7 +307,7 @@ struct AppAnnounceRateScenarioTests {
     /// The same with a hub whose `/register` response says `binds_path_responses`: each return
     /// sends a quiet announce, which binds, and the network heard only the launch's. So does a
     /// relaunch: the app kept what the hub said.
-    @Test func aPushHubWithTheCapabilityGetsQuietOnes() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aPushHubWithTheCapabilityGetsQuietOnes() async throws {
         try await withMainSerialExecutor {
             let net = await net(pushHubBindsQuietAnnounces: true)
             let (world, alice, bob) = (net.world, net.alice, net.bob)
@@ -348,7 +348,7 @@ struct AppAnnounceRateScenarioTests {
     /// where she is with a quiet announce (the app saved when it last flooded), the network hears
     /// nothing new, and Bob's line reaches her directly. Killed again and opened 31 minutes later,
     /// past the interval, the relaunch floods.
-    @Test func aRelaunchInsideTheIntervalDoesNotFlood() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aRelaunchInsideTheIntervalDoesNotFlood() async throws {
         try await withMainSerialExecutor {
             let net = await net()
             let (world, alice, bob) = (net.world, net.alice, net.bob)

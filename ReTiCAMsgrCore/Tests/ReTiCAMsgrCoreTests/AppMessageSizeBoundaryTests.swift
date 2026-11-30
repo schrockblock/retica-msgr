@@ -1255,50 +1255,55 @@ enum SizeScenario {
 }
 
 // MARK: - Suites (each its own process, in parallel)
+//
+// The size cells are comprehensive (`.comprehensive`, docs/comprehensive-tests.md): the size family at
+// the app tier. The fixes they re-check are the library's (IS-10, IS-11, IS-12, IS-14, IS-31), whose
+// regression scenarios are in the library's main run. The composer-note and derivation tests below
+// stay in the main run.
 
-@MainActor @Suite(.serialized) struct AppSizeOnlineHub {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppSizeOnlineHub {
     @Test(arguments: OnlineSizeCell.on(.hub))
     func edge(_ cell: OnlineSizeCell) async throws {
         try await withMainSerialExecutor { try await SizeScenario.runOnline(cell) }
     }
 }
 
-@MainActor @Suite(.serialized) struct AppSizeOnlineLAN {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppSizeOnlineLAN {
     @Test(arguments: OnlineSizeCell.on(.lan))
     func edge(_ cell: OnlineSizeCell) async throws {
         try await withMainSerialExecutor { try await SizeScenario.runOnline(cell) }
     }
 }
 
-@MainActor @Suite(.serialized) struct AppSizeOnlineListener {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppSizeOnlineListener {
     @Test(arguments: OnlineSizeCell.on(.listener))
     func edge(_ cell: OnlineSizeCell) async throws {
         try await withMainSerialExecutor { try await SizeScenario.runOnline(cell) }
     }
 }
 
-@MainActor @Suite(.serialized) struct AppSizeToReferenceApp {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppSizeToReferenceApp {
     @Test(arguments: ReferenceAppSizeCell.all)
     func edge(_ cell: ReferenceAppSizeCell) async throws {
         try await withMainSerialExecutor { try await SizeScenario.runReferenceApp(cell) }
     }
 }
 
-@MainActor @Suite(.serialized) struct AppSizeAsleep {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppSizeAsleep {
     @Test(arguments: AsleepSizeCell.all)
     func edge(_ cell: AsleepSizeCell) async throws {
         try await withMainSerialExecutor { try await SizeScenario.runAsleep(cell) }
     }
 }
 
-@MainActor @Suite(.serialized) struct AppSizeOff {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppSizeOff {
     @Test(arguments: OffSizeCell.all)
     func edge(_ cell: OffSizeCell) async throws {
         try await withMainSerialExecutor { try await SizeScenario.runOff(cell) }
     }
 }
 
-@MainActor @Suite(.serialized) struct AppSizeSplitMailbox {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppSizeSplitMailbox {
     @Test(arguments: SplitMailboxCell.all)
     func mailbox(_ cell: SplitMailboxCell) async throws {
         try await withMainSerialExecutor { try await SizeScenario.runSplitMailbox(cell) }

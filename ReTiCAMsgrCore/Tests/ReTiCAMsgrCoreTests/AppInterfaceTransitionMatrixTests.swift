@@ -2141,9 +2141,14 @@ enum AppTransitionScenario {
 
 // MARK: - Suites (split by pair and family so that each runs as its own process, in parallel; see the
 // report for the measured times: no uncontended run has shown each under 20 minutes yet)
+//
+// Every matrix suite is comprehensive (`.comprehensive`, docs/comprehensive-tests.md): a plain
+// `swift test` lists them as skipped; `RETICAMSGR_COMPREHENSIVE=1` (`scripts/comprehensive/run.sh`)
+// runs them. The cells that are the one scenario of a fixed regression run in the main run too, in
+// `AppTransitionRegressionCells`.
 
 /// The world's faults, hub → listener.
-@MainActor @Suite(.serialized) struct AppTransitionsHubToListener {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsHubToListener {
     @Test(arguments: AppTransitionMatrix.cells(.world, first: .hub, second: .listener))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2156,7 +2161,7 @@ enum AppTransitionScenario {
 }
 
 /// The world's faults, hub → lan.
-@MainActor @Suite(.serialized) struct AppTransitionsHubToLAN {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsHubToLAN {
     @Test(arguments: AppTransitionMatrix.cells(.world, first: .hub, second: .lan))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2169,7 +2174,7 @@ enum AppTransitionScenario {
 }
 
 /// The world's faults, listener → hub.
-@MainActor @Suite(.serialized) struct AppTransitionsListenerToHub {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsListenerToHub {
     @Test(arguments: AppTransitionMatrix.cells(.world, first: .listener, second: .hub))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2182,7 +2187,7 @@ enum AppTransitionScenario {
 }
 
 /// The world's faults, listener → lan.
-@MainActor @Suite(.serialized) struct AppTransitionsListenerToLAN {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsListenerToLAN {
     @Test(arguments: AppTransitionMatrix.cells(.world, first: .listener, second: .lan))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2195,7 +2200,7 @@ enum AppTransitionScenario {
 }
 
 /// The world's faults, lan → hub.
-@MainActor @Suite(.serialized) struct AppTransitionsLANToHub {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsLANToHub {
     @Test(arguments: AppTransitionMatrix.cells(.world, first: .lan, second: .hub))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2208,7 +2213,7 @@ enum AppTransitionScenario {
 }
 
 /// The world's faults, lan → listener.
-@MainActor @Suite(.serialized) struct AppTransitionsLANToListener {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsLANToListener {
     @Test(arguments: AppTransitionMatrix.cells(.world, first: .lan, second: .listener))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2221,7 +2226,7 @@ enum AppTransitionScenario {
 }
 
 /// Alice changes network.
-@MainActor @Suite(.serialized) struct AppTransitionsChangeNetwork {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsChangeNetwork {
     @Test(arguments: AppTransitionMatrix.cells(.network, only: [.changeNetwork]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2229,7 +2234,7 @@ enum AppTransitionScenario {
 }
 
 /// Bob changes network (review I5).
-@MainActor @Suite(.serialized) struct AppTransitionsBobChangesNetwork {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsBobChangesNetwork {
     @Test(arguments: AppTransitionMatrix.cells(.network, only: [.bobChangesNetwork]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2237,7 +2242,7 @@ enum AppTransitionScenario {
 }
 
 /// The app's own paths: the listener's switches (review I1).
-@MainActor @Suite(.serialized) struct AppTransitionsListenerSettings {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsListenerSettings {
     @Test(arguments: AppTransitionMatrix.cells(.settings, first: .listener))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2245,7 +2250,7 @@ enum AppTransitionScenario {
 }
 
 /// The app's own paths: the hub entry and the LAN toggle (review I1).
-@MainActor @Suite(.serialized) struct AppTransitionsHubAndLANSettings {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsHubAndLANSettings {
     @Test(arguments: AppTransitionMatrix.cells(.settings, only: [.hubEntryDisabled, .autoInterfaceOff]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2253,7 +2258,7 @@ enum AppTransitionScenario {
 }
 
 /// The sender quits and relaunches between the cut of hub and the send (review I1).
-@MainActor @Suite(.serialized) struct AppTransitionsRelaunchFromHub {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsRelaunchFromHub {
     @Test(arguments: AppTransitionMatrix.cells(.relaunch, first: .hub))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2261,7 +2266,7 @@ enum AppTransitionScenario {
 }
 
 /// The sender quits and relaunches between the cut of listener and the send (review I1).
-@MainActor @Suite(.serialized) struct AppTransitionsRelaunchFromListener {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsRelaunchFromListener {
     @Test(arguments: AppTransitionMatrix.cells(.relaunch, first: .listener))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2269,7 +2274,7 @@ enum AppTransitionScenario {
 }
 
 /// The sender quits and relaunches between the cut of lan and the send (review I1).
-@MainActor @Suite(.serialized) struct AppTransitionsRelaunchFromLAN {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsRelaunchFromLAN {
     @Test(arguments: AppTransitionMatrix.cells(.relaunch, first: .lan))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2278,7 +2283,7 @@ enum AppTransitionScenario {
 
 /// Alice's orphan resent at launch, the culled first medium the listener, before the flush
 /// (review fix round 3, B).
-@MainActor @Suite(.serialized) struct AppTransitionsOrphanFromListenerBeforeFlush {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsOrphanFromListenerBeforeFlush {
     @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .listener, only: [.orphanResentBeforeFlush]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2286,7 +2291,7 @@ enum AppTransitionScenario {
 }
 
 /// Alice's orphan resent at launch, the culled first medium the listener, after the flush.
-@MainActor @Suite(.serialized) struct AppTransitionsOrphanFromListenerAfterFlush {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsOrphanFromListenerAfterFlush {
     @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .listener, only: [.orphanResentAfterFlush]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2294,7 +2299,7 @@ enum AppTransitionScenario {
 }
 
 /// Alice's orphan resent at launch, the culled first medium the LAN, before the flush.
-@MainActor @Suite(.serialized) struct AppTransitionsOrphanFromLANBeforeFlush {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsOrphanFromLANBeforeFlush {
     @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .lan, only: [.orphanResentBeforeFlush]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2302,7 +2307,7 @@ enum AppTransitionScenario {
 }
 
 /// Alice's orphan resent at launch, the culled first medium the LAN, after the flush.
-@MainActor @Suite(.serialized) struct AppTransitionsOrphanFromLANAfterFlush {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsOrphanFromLANAfterFlush {
     @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .lan, only: [.orphanResentAfterFlush]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2311,7 +2316,7 @@ enum AppTransitionScenario {
 
 /// Alice's orphan after her app was KILLED, the first medium the listener (and the reused-id row)
 /// (review fix round 4, G: IS-30).
-@MainActor @Suite(.serialized) struct AppTransitionsOrphanKilledFromListener {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsOrphanKilledFromListener {
     @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .listener,
                                                only: [.orphanKilledBeforeFlush, .orphanKilledAfterFlush, .orphanKilledReusedConn,
                                                       .orphanKilledCarolFirst]))
@@ -2321,7 +2326,7 @@ enum AppTransitionScenario {
 }
 
 /// Alice's orphan after her app was KILLED, the first medium the LAN (review fix round 4, G: IS-30).
-@MainActor @Suite(.serialized) struct AppTransitionsOrphanKilledFromLAN {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsOrphanKilledFromLAN {
     @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .lan, only: [.orphanKilledBeforeFlush, .orphanKilledAfterFlush]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2330,7 +2335,7 @@ enum AppTransitionScenario {
 
 /// Alice's orphan after her ordinary Mac QUIT (`.terminating`, no endpoint stop), the first medium
 /// the listener (review of fix round 6, finding 1: IS-30 on any Mac quit).
-@MainActor @Suite(.serialized) struct AppTransitionsOrphanQuitFromListener {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsOrphanQuitFromListener {
     @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .listener, only: [.orphanQuitBeforeFlush, .orphanQuitAfterFlush]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2338,7 +2343,7 @@ enum AppTransitionScenario {
 }
 
 /// Alice's orphan after her ordinary Mac QUIT, the first medium the LAN.
-@MainActor @Suite(.serialized) struct AppTransitionsOrphanQuitFromLAN {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsOrphanQuitFromLAN {
     @Test(arguments: AppTransitionMatrix.cells(.orphan, first: .lan, only: [.orphanQuitBeforeFlush, .orphanQuitAfterFlush]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2346,7 +2351,7 @@ enum AppTransitionScenario {
 }
 
 /// Recovery at the send (review I2).
-@MainActor @Suite(.serialized) struct AppTransitionsUnannounced {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsUnannounced {
     @Test(arguments: AppTransitionMatrix.cells(.recovery, only: [.silentLongAgoUnannounced, .movedUnannounced]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }
@@ -2354,7 +2359,7 @@ enum AppTransitionScenario {
 }
 
 /// A recipient who wakes mid-send (review M1).
-@MainActor @Suite(.serialized) struct AppTransitionsWakesMidSend {
+@MainActor @Suite(.comprehensive, .tags(.comprehensive), .serialized) struct AppTransitionsWakesMidSend {
     @Test(arguments: AppTransitionMatrix.cells(.recovery, only: [.bobWakesMidSend]))
     func transition(_ cell: AppTransitionCell) async throws {
         try await withMainSerialExecutor { try await AppTransitionScenario.run(cell) }

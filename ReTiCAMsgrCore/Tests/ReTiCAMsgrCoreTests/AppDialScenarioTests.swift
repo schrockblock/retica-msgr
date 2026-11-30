@@ -39,7 +39,7 @@ struct AppDialScenarioTests {
 
     /// The hub cannot be reached (each dial stays connecting). Returning to the app 3 s and 8 s
     /// after launch, while the launch's dial is young, does not dial again.
-    @Test func aForegroundWhileConnectingDoesNotDialAgain() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aForegroundWhileConnectingDoesNotDialAgain() async throws {
         try await withMainSerialExecutor {
             let (world, hub, alice) = await Self.world()
             hub.stall(alice, forSeconds: 120)
@@ -59,7 +59,7 @@ struct AppDialScenarioTests {
     /// The launch's dial is stuck connecting (no route to the hub, then the route comes back).
     /// Returning to the app once the dial has been connecting longer than `stuckDialTimeout`
     /// dials again, and that dial connects.
-    @Test func aForegroundAfterADialStuckConnectingRedials() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aForegroundAfterADialStuckConnectingRedials() async throws {
         try await withMainSerialExecutor {
             let (world, hub, alice) = await Self.world()
             hub.stall(alice, forSeconds: 10)
@@ -80,7 +80,7 @@ struct AppDialScenarioTests {
     /// The hub resets the phone's connection; the person returns to the app a second later. The
     /// foreground dials once, at once, and the library's own reconnect (armed for 5 s after the drop) does
     /// not dial a second connection on top of it.
-    @Test func aForegroundAfterADropDialsOnce() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aForegroundAfterADropDialsOnce() async throws {
         try await withMainSerialExecutor {
             let (world, hub, alice) = await Self.world()
             await alice.launch()
@@ -100,7 +100,7 @@ struct AppDialScenarioTests {
     }
 
     /// A push wakes the app while its socket to the hub is up: nothing is dialed.
-    @Test func aPushWakeWhileConnectedDoesNotDial() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aPushWakeWhileConnectedDoesNotDial() async throws {
         try await withMainSerialExecutor {
             let (world, hub, alice) = await Self.world()
             await alice.launch()
@@ -113,7 +113,7 @@ struct AppDialScenarioTests {
 
     /// Twenty times the person leaves the app (it closes its socket) and comes back. Each return
     /// dials once: twenty dials after the launch's, not forty.
-    @Test func twentyForegroundBackgroundCyclesMakeTwentyDialsNotForty() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func twentyForegroundBackgroundCyclesMakeTwentyDialsNotForty() async throws {
         try await withMainSerialExecutor {
             let (world, hub, alice) = await Self.world()
             await alice.launch()
@@ -141,7 +141,7 @@ struct AppDialScenarioTests {
     /// resets the connection and refuses the app's first redial. The shared diagnostics list each
     /// dial with the time it was made, the node, why, how it ended and the network: the launch,
     /// the foreground, the refused reconnect and the reconnect that came up.
-    @Test func theExportListsALaunchAForegroundAndAReconnectWithTheirOutcomes() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func theExportListsALaunchAForegroundAndAReconnectWithTheirOutcomes() async throws {
         try await withMainSerialExecutor {
             let (world, hub, alice) = await Self.world()
             let launchedAt = world.now
@@ -195,7 +195,7 @@ struct AppDialScenarioTests {
     ///    TCPInterface.py:80, would connect at +10 s);
     ///  - on an iPhone it goes over cellular, which reaches the hub, and connects at +10 s.
     /// The dial history words each ending as the product does. A minute later nothing more was dialed.
-    @Test(arguments: [Phone.Platform.mac, .iOS])
+    @Test(.comprehensive, .tags(.comprehensive), arguments: [Phone.Platform.mac, .iOS])
     func aRefusedRedialOverWiFiMakesTheNextDialAvoidWiFi(on platform: Phone.Platform) async throws {
         try await withMainSerialExecutor {
             let (world, hub, alice) = await Self.world(platform: platform)
@@ -241,7 +241,7 @@ struct AppDialScenarioTests {
     /// The dial history survives the app's process: what the export listed before two relaunches
     /// is still listed after them, oldest first, with the dial the second process was making when
     /// it ended (the hub could not be reached) closed by the app, not left connecting.
-    @Test func theDialHistoryWrittenBeforeARelaunchIsStillExported() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func theDialHistoryWrittenBeforeARelaunchIsStillExported() async throws {
         try await withMainSerialExecutor {
             let (world, hub, alice) = await Self.world()
             await alice.launch()
@@ -332,7 +332,7 @@ struct AppDialScenarioTests {
     /// Bob's phone is locked (the app closed its hub connection) and one push wakes the app: the
     /// wake dials the hub once, takes in the message, and then, the phone staying locked for an
     /// hour, the app dials nothing more.
-    @Test(arguments: Wake.allCases)
+    @Test(.comprehensive, .tags(.comprehensive), arguments: Wake.allCases)
     func aPushWakeToALockedPhoneDialsOnceAndThenStaysQuiet(_ wake: Wake) async throws {
         try await withMainSerialExecutor {
             let net = await Self.pushNet()
@@ -373,7 +373,7 @@ struct AppDialScenarioTests {
 
     /// Bob's phone lies locked on Wi-Fi for an hour and nobody writes to him: the app dials
     /// nothing. Then one push wakes it, and in the hour after it has dialed once.
-    @Test func aLockedPhoneOnWiFiDoesNotDialEveryMinute() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aLockedPhoneOnWiFiDoesNotDialEveryMinute() async throws {
         try await withMainSerialExecutor {
             let net = await Self.pushNet()
             let (world, hub, alice, bob) = (net.world, net.hub, net.alice, net.bob)
@@ -440,7 +440,7 @@ struct AppDialScenarioTests {
 
     /// A push wakes the app and the person opens it before the hold runs out: the end of the hold
     /// leaves the connection open.
-    @Test func aPushWakeEndingAfterThePersonOpenedTheAppKeepsTheConnection() async throws {
+    @Test(.comprehensive, .tags(.comprehensive)) func aPushWakeEndingAfterThePersonOpenedTheAppKeepsTheConnection() async throws {
         try await withMainSerialExecutor {
             let net = await Self.pushNet()
             let (world, bob) = (net.world, net.bob)
