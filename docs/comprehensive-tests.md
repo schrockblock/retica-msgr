@@ -5,7 +5,8 @@ The app package's tests (`ReTiCAMsgrCore`) run in two tiers, as the library's do
 
 - **The main run** is a plain `swift test --package-path ReTiCAMsgrCore`. It keeps every unit and
   component test, the `AppWorld` harness self-tests, every app scenario that is the one scenario of
-  an app fix, and the first case of each such scenario's parameter list. Its budget is 5 minutes.
+  an app fix, and the first case of each such scenario's parameter list. Its target was 5 minutes;
+  it measures about 470 s (below), and it never runs a matrix cell.
 - **The comprehensive run** adds the rest of each regression's family: the interface-transition
   matrix, the size edges, the other cases of each parameterized scenario, the guards and twins of a
   fix, and the app-tier reruns of the library's hub-fault fixes. It is opt-in, behind
@@ -20,7 +21,7 @@ name, every other case in a `…Family` twin that calls it.
 
 | Family | Dimension | Comprehensive tests | Expands |
 |---|---|---|---|
-| Interfaces: the app transition matrix | hub, listener, LAN pairs × the library's transitions, change of network, the Settings paths, relaunches, orphans after a resend, kill or quit, recovery at the send, a wake mid-send × recipient × size; bursts | the 23 `AppTransitions*` suites (876 cells) | IS-1, IS-30, IS-33 at the app tier. Main: the header test, and one cell each for IS-30 and IS-33 (`AppTransitionRegressionCells`) |
+| Interfaces: the app transition matrix | hub, listener, LAN pairs × the library's transitions, change of network, the Settings paths, relaunches, orphans after a resend, kill or quit, recovery at the send, a wake mid-send × recipient × size; bursts | the 23 `AppTransitions*` suites (876 cells); `AppTransitionRegressionCells` (the IS-30 and IS-33 cells again, on their own) | IS-1, IS-30, IS-33 at the app tier. Main: the header test; IS-30 and IS-33 by their library guards (below) |
 | Interfaces: a stale LAN path | since × hub setup; a LAN gone quiet; coming home; unregistered; long; a restart after the cull | `AppInterfaceSwitchingScenarioTests` (all but one case) | IS-1. Main: `aMessageFromAMacToAPhoneThatWentToSleepOnTheSameWiFiIsPushed(justNow, noStoreWatcher)` |
 | Sizes | both sides of every threshold the app reaches, on the hub, LAN and listener; to a reference app; asleep; off; the split mailbox; 1.5 MB and over the limit between ReTiCAMsgr phones | `AppSizeOnlineHub`, `AppSizeOnlineLAN`, `AppSizeOnlineListener`, `AppSizeToReferenceApp`, `AppSizeAsleep`, `AppSizeOff`, `AppSizeSplitMailbox`, `AppSizeScenarioTests` (two scenarios) | the library's IS-10, IS-11, IS-12, IS-14, IS-31, and the app limit (ruling S15). Main: the composer notes and the derivations (`AppMessageSizeBoundaryTests`), `theAppRaisesItsDeliveryLimitTo64MB` |
 | Hub faults at the app tier | restarts, deaf hubs, a week, a hub that forgets unused paths | `AppHubFaultScenarioTests` | the library's probe and node-announce fixes, whose regression scenarios are in the library's main run |
@@ -38,8 +39,8 @@ lifecycle, push seam, periodic sync: `AppMessagingScenarioTests`, `AppLifecycleS
 | Fix | Scenario in the main run |
 |---|---|
 | IS-1 (library `d526fad`…`2a54182`; the app's wrappers removed in `b3b8d17`) | `AppInterfaceSwitchingScenarioTests.aMessageFromAMacToAPhoneThatWentToSleepOnTheSameWiFiIsPushed(justNow, noStoreWatcher)` |
-| IS-30 (library `842a968`; app wrappings removed `0ef68bd`) | `AppTransitionRegressionCells.transition("lan→hub orphanKilledAfterFlush online tiny")` |
-| IS-33 (app `cec186e`, ruling S42) | `AppTransitionRegressionCells.transition("lan→listener orphanResentAfterFlush online tiny")` |
+| IS-30 (library `842a968`; app wrappings removed `0ef68bd`) | main-run guard: the library's `RestoredSpawnedRouteTests` (ReTiCATransportTests, the library's main run); scenario: comprehensive (`AppTransitionRegressionCells.transition("lan→hub orphanKilledAfterFlush online tiny")`, and its matrix suite). With `Transport.restoredRouteUsable` keeping every restored route (the fix undone), 9 of its 11 tests fail with 50 issues; restored, all 11 pass (2026-11-30) |
+| IS-33 (library `cec186e`, ruling S42) | main-run guard: the library's `aFailedWiFiDialAvoidsWiFiNextOnlyForAHostCellularCanReach` (ReTiCAInterfacesTests, the library's main run); scenario: comprehensive (`AppTransitionRegressionCells.transition("lan→listener orphanResentAfterFlush online tiny")`, and its matrix suite). With `DialRoute.next`'s local-address check removed (the fix undone, S42's own mutation), it fails 17 issues over its 38 cases; restored, all 38 pass (2026-11-30) |
 | `3657bf7` (one dial per node per launch) | `AppDialScenarioTests.aColdLaunchDialsEachNodeOnce` |
 | `ecee10e` (a dial before the path monitor's report is unknown) | `AppDialScenarioTests.aDialBeforeThePathMonitorReportsIsListedAsUnknownNotNone` |
 | `6d3d3bb` (close the hub socket when a wake's hold ends) | `AppDialScenarioTests.aPushWakeEndingWhileLockedClosesTheHubConnectionSoTheNextMessageIsPushed` |
@@ -60,11 +61,26 @@ One test alone: `RETICAMSGR_COMPREHENSIVE=1 swift test --package-path ReTiCAMsgr
 The package refers to ReTiCA at `../../../pods/ReTiCA`: the comprehensive run tests the app against
 whatever that checkout holds.
 
-Measured on this Mac (2026-11-29), nothing else running: {{COMPREHENSIVE_WALL}}.
+Measured on this Mac (2026-11-30), load about 3 before it (the user's Mac build of the app was
+running): 2,017 s (34 minutes) for its 39 processes. `AppSizeOff` (2,017 s) and
+`AppSizeSplitMailbox` (1,611 s) are the longest; every `AppTransitions*` suite took 126 s to 1,088 s.
 
-The main run's budget is checked with `scripts/check-main-run-time.sh <scratch>` after a build: it
-prints the wall time and the 5 slowest suites and exits non-zero over 5 minutes. Measured
-2026-11-29: {{MAIN_WALLS}}.
+The main run's time is checked with `scripts/check-main-run-time.sh <scratch>` after a build: it
+prints the wall time and the 5 slowest suites and exits non-zero over `BUDGET` (default 300 s, the
+original target). Measured 2026-11-30 with the regression cells gated: 470 s (load 3.7) and 473 s
+(load 2.9); earlier unsplit full runs took about 729 s. The slowest suites are the kept world
+scenarios (`AppLifecycleScenarioTests` about 465 s, `AppWorldMediaTests`, `AppPushSeamTests`,
+`AppWorldDeterminismTests`, `AppMessagingScenarioTests`), each time including its wait on the main
+actor.
+
+Failures in those runs, none in a gated or changed test:
+- The same five as the unsplit full runs (`working-set/final-app.log`): `mcLiveScanMapsEachRadio`,
+  `rnLiveScanMapsEachRadio`, `mcSecretsKeepsRetiredWithoutTheEvent`,
+  `mcSecretsForwardsTheClearedEvent` and `PeriodicSyncTests.aWakeDuringASyncStillAsks(tcpUp: false)`.
+- Once, the kept `AppAnnounceRateScenarioTests.aConversationWithTwentyBackgroundingsFloodsOneAnnounce`:
+  the MainSerial Issue (AppWorldQuiet.swift) that took the regression cells out of the main run
+  (below). It is the same mechanism, in a scenario that was in the main run before the split: any
+  `AppWorld` scenario in a plain parallel `swift test` can meet it, until the app has a world gate.
 
 ## When to run it
 
@@ -77,9 +93,27 @@ prints the wall time and the 5 slowest suites and exits non-zero over 5 minutes.
 
 Each suite's log (`<log-dir>/<Suite>.log`) ends with `exit <code> wall <s> s` and its `Test run
 with N tests … passed` line; `run.sh` prints both for every suite at the end. Compare the counts and
-the failures suite by suite with the last recorded run: {{LAST_RUN}}. The matrix cells print one
+the failures suite by suite with the last recorded run: 2026-11-30, branch `test/comprehensive-split`,
+built against ReTiCA main at `5c32727`, logs in `/tmp/ReTiCAMsgr/comprehensive-logs/comp` (not kept
+in the repo). All 39 suites passed (`AppHubFaultScenarioTests` with its 1 known issue). The case
+counts reconcile against the final fix wave's per-suite run (`ffa-logs/run1`): for each of its 165
+tests, the main run's cases plus those of its `…Family` twin, or of the test itself where it is
+gated whole, equal its cases; the one name that differs, `AppWorldMediaTests`'
+`aDialOfAPhoneWhoseAppIsNotRunningIsRefusedAtOnceAndTheNextAvoidsWiFi`, was renamed by S42
+(`…AndRedialledOnWiFi`) and runs its 2 cases in the main run. The matrix cells print one
 line per cell (`ORPHAN`, `WALL` and the cell's own lines) that can be diffed between two log
 directories.
+
+### Why the IS-30 and IS-33 cells are not in the main run
+
+They were, as `AppTransitionRegressionCells`, until 2026-11-30. In a plain parallel `swift test`,
+other tests turn the process-global main serial executor off during a matrix cell's quiet, and the
+world's MainSerial check (AppWorldQuiet.swift) records an Issue: the IS-30 cell failed that way in
+one of two main runs. The matrix runs each suite in its own process, so it never meets this, and
+the app has no world gate like the library's `WorldExclusive`. By the ruling of 2026-11-30 the cells
+are comprehensive, and each fix keeps a main-run guard that fails with it undone (the table
+above), as the library's IS-31 does. A regression scenario of the app that builds an `AppWorld`
+and is sensitive to the main serial executor belongs here too, unless the app gains a world gate.
 
 ## The rule for new tests
 

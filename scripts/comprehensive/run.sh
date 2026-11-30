@@ -32,7 +32,7 @@ all=(
   AppTransitionsOrphanFromListenerAfterFlush AppTransitionsOrphanFromListenerBeforeFlush
   AppInterfaceSwitchingScenarioTests AppSizeOnlineLAN AppSizeOnlineHub AppSizeOnlineListener
   AppAnnounceRateScenarioTests AppPushSeamEdgeTests AppDialScenarioTests AppSizeAsleep
-  AppSizeToReferenceApp
+  AppSizeToReferenceApp AppTransitionRegressionCells
 )
 
 suites=()
