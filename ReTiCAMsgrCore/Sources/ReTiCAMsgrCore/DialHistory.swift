@@ -135,6 +135,27 @@ public struct DialRecord: Codable, Equatable, Sendable {
     public var network: NetworkType
     /// Nil while the dial is still connecting.
     public var outcome: Outcome?
+    /// Where the connection came up (`TCPEvent.path`), as opposed to `network`, the default route
+    /// when the dial was issued. Nil when no path was reported, and in records stored before this
+    /// field existed.
+    public var via: Via? = nil
+
+    /// `TCPPath`, stored (it is not `Codable`).
+    public struct Via: Codable, Equatable, Sendable {
+        /// `"wifi"`, `"cellular"`, `"wired"`, `"loopback"` or `"other"`.
+        public var interface: String
+        /// The dial kept off Wi-Fi won the race against the Wi-Fi dial.
+        public var viaFallback: Bool
+
+        public init(interface: String, viaFallback: Bool) {
+            self.interface = interface
+            self.viaFallback = viaFallback
+        }
+
+        init(_ path: TCPPath) {
+            self.init(interface: path.interface, viaFallback: path.viaFallback)
+        }
+    }
 
     /// How many dials the history keeps, the newest.
     public static let historyLimit = 200
@@ -222,6 +243,14 @@ extension AppFeature.State {
         setDialOutcome(serial: dial.serial, outcome(dial))
     }
 
+    /// Notes where the connection of the dial that just came up on `id` runs.
+    mutating func setDialVia(serial: Int, _ via: DialRecord.Via) {
+        $dialHistory.withLock { history in
+            guard let index = history.lastIndex(where: { $0.serial == serial }) else { return }
+            history[index].via = via
+        }
+    }
+
     /// The TCP slots a foreground or push wake dials: those not online, except one whose dial in
     /// flight is younger than `stuckDialTimeout` (connecting, or issued and still on its way to
     /// the interface, as a launch's dial is while the launch's reads run).
@@ -262,6 +291,7 @@ extension AppFeature {
         guard case let .node(.client(.endpoint(endpoint))) = action else { return }
         switch endpoint {
         case let .tcpClients(.element(id, .interface(.connect))):
+            state.lastOnlineDial[id] = nil
             if var dial = state.dialsInFlight[id], !dial.reached {
                 // The dial the app recorded when it issued it.
                 dial.reached = true
@@ -273,12 +303,19 @@ extension AppFeature {
             }
         case let .tcpClients(.element(id, .interface(.connectionEvent(.connected)))):
             let now = date.now
+            // The path arrives right after this, when the dial is no longer in flight.
+            state.lastOnlineDial[id] = state.dialsInFlight[id].flatMap { $0.reached ? $0.serial : nil }
             state.endDial(id) { .online(after: max(0, now.timeIntervalSince($0.issuedAt))) }
+        case let .tcpClients(.element(id, .interface(.connectionEvent(.path(path))))):
+            if let serial = state.lastOnlineDial[id] { state.setDialVia(serial: serial, DialRecord.Via(path)) }
         case let .tcpClients(.element(id, .interface(.connectionEvent(.disconnected(reason))))):
+            state.lastOnlineDial[id] = nil
             state.endDial(id) { _ in .failed(reason ?? "disconnected") }
         case let .tcpClients(.element(id, .interface(.disconnect))):
+            state.lastOnlineDial[id] = nil
             state.endDial(id) { _ in .failed("closed by the app") }
         case let .removeTCPClient(id):
+            state.lastOnlineDial[id] = nil
             if let dial = state.dialsInFlight.removeValue(forKey: id) {
                 state.setDialOutcome(serial: dial.serial, .failed("node removed"))
             }

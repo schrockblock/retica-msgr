@@ -174,6 +174,9 @@ public struct AppFeature {
         /// The dial of each TCP slot that has no outcome yet. Session-only: a dial of an earlier
         /// process is closed at launch (`DialRecord.endedWithTheApp`).
         var dialsInFlight: [InterfaceID: DialInFlight] = [:]
+        /// The serial of the dial that just came up on each TCP slot, until the slot's next dial
+        /// or drop: `TCPEvent.path` follows `.connected` and says where that connection runs.
+        var lastOnlineDial: [InterfaceID: Int] = [:]
         /// When a radio going down last re-announced us over TCP (`radioDownAnnounceInterval`).
         var lastRadioDownAnnounceAt: Date? = nil
         /// Set when the BLE adapter is terminally unavailable (permission denied / no radio); drives
