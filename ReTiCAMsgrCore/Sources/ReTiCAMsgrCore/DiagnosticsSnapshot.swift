@@ -1103,7 +1103,8 @@ extension DiagnosticsSnapshot {
         rows += listed.map { dial in
             Row(timestamp.string(from: dial.at),
                 "node=\(dial.node) reason=\(dial.reason.rawValue) "
-                + "outcome=\(describe(dial.outcome, since: dial.at, now: date)) net=\(dial.network.rawValue)")
+                + "outcome=\(describe(dial.outcome, since: dial.at, now: date)) net=\(dial.network.rawValue)"
+                + describe(via: dial.via))
         }
 
         // Counted over the whole history, listed or not.
@@ -1117,6 +1118,13 @@ extension DiagnosticsSnapshot {
                          rows: rows)
         }
         return Layer(title: title, health: .ok, reason: nil, rows: rows)
+    }
+
+    /// ` via=<interface>`, plus ` (fallback)` when the dial kept off Wi-Fi won; empty when no path
+    /// was reported.
+    static func describe(via: DialRecord.Via?) -> String {
+        guard let via else { return "" }
+        return " via=\(via.interface)" + (via.viaFallback ? " (fallback)" : "")
     }
 
     /// `online(0.4s)`, `failed(<reason>)`, `superseded`, or `connecting(12s)` while in flight.
