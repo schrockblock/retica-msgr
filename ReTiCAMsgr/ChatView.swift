@@ -370,7 +370,7 @@ struct ChatView: View {
         .inlineNavigationTitle()
         .sheet(item: $explaining) { ExplainerSheet(topic: $0) }
         .sheet(item: $pickerTarget) { target in
-            EmojiPickerSheet { emoji in
+            EmojiPickerSheet(recent: store.recentReactions) { emoji in
                 store.send(.reactionSelected(messageHash: target.messageHash, emoji: emoji))
             }
             .macSheetFrame()

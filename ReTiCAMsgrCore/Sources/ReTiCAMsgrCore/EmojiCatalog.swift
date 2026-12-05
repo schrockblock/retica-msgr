@@ -48,4 +48,11 @@ public struct EmojiCatalog: Sendable {
         guard !q.isEmpty else { return [] }
         return groups.flatMap(\.emojis).filter { $0.name.lowercased().contains(q) }
     }
+
+    /// The entries for `emojis`, in that order. One the catalog lacks (a peer's emoji from a newer
+    /// Unicode version) keeps the emoji itself as its name.
+    public func entries(for emojis: [String]) -> [Entry] {
+        let names = Dictionary(groups.flatMap(\.emojis).map { ($0.emoji, $0.name) }, uniquingKeysWith: { first, _ in first })
+        return emojis.map { Entry(emoji: $0, name: names[$0] ?? $0) }
+    }
 }

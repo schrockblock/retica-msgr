@@ -1,8 +1,10 @@
 import SwiftUI
 import ReTiCAMsgrCore
 
-/// Full emoji picker for reactions: grouped grid, searchable by name.
+/// Full emoji picker for reactions: grouped grid, searchable by name, with the user's recently used
+/// reactions (other than the always-shown quick ones) in a section at the top.
 struct EmojiPickerSheet: View {
+    var recent: [String] = []
     let onPick: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -20,15 +22,18 @@ struct EmojiPickerSheet: View {
                     ScrollView {
                         LazyVGrid(columns: columns, spacing: 4) {
                             if query.isEmpty {
+                                if !recent.isEmpty {
+                                    Section {
+                                        cells(catalog.entries(for: recent))
+                                    } header: {
+                                        sectionHeader("Recently Used")
+                                    }
+                                }
                                 ForEach(catalog.groups) { group in
                                     Section {
                                         cells(group.emojis)
                                     } header: {
-                                        Text(group.name)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.secondary)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .padding(.top, 8)
+                                        sectionHeader(group.name)
                                     }
                                 }
                             } else {
@@ -55,6 +60,14 @@ struct EmojiPickerSheet: View {
         .presentationDetents([.medium, .large])
     }
 
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 8)
+    }
+
     private func cells(_ entries: [EmojiCatalog.Entry]) -> some View {
         ForEach(entries) { entry in
             Button {
@@ -73,5 +86,5 @@ struct EmojiPickerSheet: View {
 }
 
 #Preview {
-    EmojiPickerSheet { print("picked", $0) }
+    EmojiPickerSheet(recent: ["🔥", "🙏", "🎉"]) { print("picked", $0) }
 }

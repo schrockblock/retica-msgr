@@ -86,4 +86,14 @@ public enum ReactionWire {
 
 public enum QuickReactions {
     public static let `default`: [String] = ["❤️", "👍", "👎", "😂", "😮", "😢"]
+
+    /// How many recently used reactions the picker keeps.
+    public static let recentLimit = 16
+
+    /// `recent` after reacting with `emoji`: moved (or added) to the front, capped at
+    /// `recentLimit`. A removal (empty) or one of the always-shown `default` emoji leaves it as is.
+    public static func noting(_ emoji: String, in recent: [String]) -> [String] {
+        guard !emoji.isEmpty, !Self.default.contains(emoji) else { return recent }
+        return Array(([emoji] + recent.filter { $0 != emoji }).prefix(recentLimit))
+    }
 }

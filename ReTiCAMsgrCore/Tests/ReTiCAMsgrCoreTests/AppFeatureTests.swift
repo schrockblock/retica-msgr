@@ -5440,6 +5440,19 @@ let heardAnnounce = LXMFNode.LearnedPeer(displayName: nil, stampCost: nil, suppo
     #expect(store.state.threadReactions[postId]?.first?.includesMe == true)
 }
 
+/// Recently used reactions (RecentReactionsTests) record a group reaction too, but not one the group
+/// path rejects.
+@MainActor @Test func groupReactionIsRecordedAsRecentlyUsed() async throws {
+    let db = try AppDatabase.makeInMemory()
+    let store = await groupStore(db, identity: Identity(), members: [memberC], reachable: [memberC]) {
+        $0.$recentReactions = Shared(value: [])
+    }
+    await store.send(.reactionSelected(messageHash: String(repeating: "9", count: 64), emoji: "🎉"))
+    #expect(store.state.recentReactions.isEmpty, "a rejected group reaction was recorded")
+    await store.send(.reactionSelected(messageHash: String(repeating: "5e", count: 16), emoji: "🔥"))
+    #expect(store.state.recentReactions == ["🔥"])
+}
+
 /// A reaction in a group whose target is not a 16-byte post id sends nothing.
 @MainActor @Test func groupSendReactionRejectsNonPostTarget() async throws {
     let db = try AppDatabase.makeInMemory()

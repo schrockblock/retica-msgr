@@ -211,6 +211,9 @@ public struct AppFeature {
         /// The image size last chosen in the composer's size menu (spec 2026-11-22): every new
         /// photo, in any conversation, is first encoded at it. High until the user picks another.
         @Shared(.appStorage("imageSendSize")) public var imageSendSize: ImageEncoder.Preset = .high
+        /// Emoji this user reacted with that are not among `QuickReactions.default`, most recent
+        /// first, at most `QuickReactions.recentLimit`. The picker's Recently Used section.
+        @Shared(.appStorage("recentReactions")) public var recentReactions: [String] = []
         /// Outgoing transfer progress by message hash hex, from `deliveryProgress`: monotonic, and
         /// cleared by every terminal delivery outcome. Session-only.
         public var outgoingProgress: [String: Double] = [:]
@@ -2667,6 +2670,7 @@ public struct AppFeature {
                     let me = state.myAddressHex
                     let mine = state.threadReactionRows.first { $0.messageHash == messageHash && $0.reactorHex == me }
                     let newEmoji = mine?.emoji == emoji ? "" : emoji
+                    state.$recentReactions.withLock { $0 = QuickReactions.noting(newEmoji, in: $0) }
                     let sentAt = max(date.now.timeIntervalSince1970, (mine?.sentAt ?? 0) + 0.001)
                     let recipients = state.openGroupOthers.filter { state.reachablePeers.contains($0) }
                     let copies: [LXMessage] = recipients.compactMap { hex in
@@ -2695,6 +2699,7 @@ public struct AppFeature {
                 let mine = state.threadReactionRows.first { $0.messageHash == messageHash && $0.reactorHex == me }
                 // Same emoji again = remove (Signal/iMessage toggle).
                 let newEmoji = mine?.emoji == emoji ? "" : emoji
+                state.$recentReactions.withLock { $0 = QuickReactions.noting(newEmoji, in: $0) }
                 // Strictly monotonic per reactor so two taps in one clock tick still apply in order
                 // on both ends (Reaction.apply ignores equal timestamps).
                 let sentAt = max(date.now.timeIntervalSince1970, (mine?.sentAt ?? 0) + 0.001)
