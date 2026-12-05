@@ -273,6 +273,9 @@ private func wsSeedPropagationPeer(_ db: any DatabaseWriter) async throws {
         s.openPeerHex = hash.hexString
         s.draft = "hi"
     }
+    // The stamp is this test's subject, so the search is the real one (ReTiCA's test default
+    // reports an issue instead of searching).
+    store.dependencies.lxmfStampGenerator = .liveValue
     await wsLaunch(store)
     #expect(store.state.node.client.endpoint.transport.recallRatchet(destinationHash: hash, now: wsT0) == wsRatchet)
     await wsConnect(store)
