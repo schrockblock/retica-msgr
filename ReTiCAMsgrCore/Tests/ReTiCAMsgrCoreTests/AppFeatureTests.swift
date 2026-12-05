@@ -1438,6 +1438,9 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
         s.draft = "hi"
         s.reachablePeers.insert(peerDeliveryHex)
     }
+    // The stamp is this test's subject, so the search is the real one (ReTiCA's test default
+    // reports an issue instead of searching).
+    store2.dependencies.lxmfStampGenerator = .liveValue
     await store2.send(.onLaunch)
     await store2.receive { if case let .node(.client(.delegate(.destinationsLoaded(hashes)))) = $0 { return hashes.contains(peerDeliveryHash) }; return false }
     try await Task.sleep(nanoseconds: 50_000_000)

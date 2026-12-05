@@ -923,11 +923,13 @@ private struct Wiring: Sendable {
         values.date = now
         values.transportDate = now
         // Stamp searches run in real time; the world waits for each to end before a step does
-        // (AppWorldQuiet.swift), so a search takes no virtual time.
+        // (AppWorldQuiet.swift), so a search takes no virtual time. The live generators are named
+        // because ReTiCA's test default reports an issue instead of searching: a world's messages
+        // go to real nodes that check the stamp.
         let activity = worldClock.activity
-        values.lxmfStampGenerator = WorldActivity.counting(values.lxmfStampGenerator, activity)
-        values.pathRequestStampGenerator = WorldActivity.counting(values.pathRequestStampGenerator, activity)
-        values.destinationStampGenerator = WorldActivity.counting(values.destinationStampGenerator, activity)
+        values.lxmfStampGenerator = WorldActivity.counting(LXMFStampGenerator.liveValue, activity)
+        values.pathRequestStampGenerator = WorldActivity.counting(PathRequestStampGenerator.liveValue, activity)
+        values.destinationStampGenerator = WorldActivity.counting(DestinationStampGenerator.liveValue, activity)
         values.withRandomNumberGenerator = WithRandomNumberGenerator(SystemRandomNumberGenerator())
         // The test default is a fixed ramp, which gives every path request the same tag, and a hub
         // drops a request whose (destination, tag) it has already seen: a second request for a
