@@ -2112,7 +2112,7 @@ public struct AppFeature {
             case let .node(.client(.endpoint(.auto(.interface(.delegate(delegate)))))):
                 // AutoInterface's hatch-only signals (spec 2026-11-10 §6). The endpoint has already
                 // registered or deregistered the peer (child reducers run first).
-                return reduceAutoInterfaceDelegate(delegate, &state)
+                return reduceAutoInterfaceDelegate(delegate, &state, network: networkPath.current())
 
             case .node(.client(.endpoint(.auto(.interface(.driverStopped))))):
                 // A `.removeAuto` may have just finished (the container dropped the slot).

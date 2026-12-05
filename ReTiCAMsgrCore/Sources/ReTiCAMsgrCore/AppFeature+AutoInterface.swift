@@ -159,7 +159,8 @@ func autoInterfaceToggleChanged(_ state: inout AppFeature.State) -> Effect<AppFe
 /// The interface's hatch-only delegates (spec §6). Peer registration itself is the endpoint's;
 /// the app sees each peer as an `interfaceConnected` like any other interface.
 func reduceAutoInterfaceDelegate(_ delegate: AutoInterface.Action.Delegate,
-                                 _ state: inout AppFeature.State) -> Effect<AppFeature.Action> {
+                                 _ state: inout AppFeature.State,
+                                 network: NetworkType) -> Effect<AppFeature.Action> {
     switch delegate {
     case .peerAdded:
         // Someone answered: the local network is plainly not denied.
@@ -176,6 +177,12 @@ func reduceAutoInterfaceDelegate(_ delegate: AutoInterface.Action.Delegate,
         // (`autoInterfaceMulticastUnavailable`).
         state.autoInterfaceNotices.multicastUnavailable.insert(nic)    case let .dataPortInUse(nic):
         state.autoInterfaceNotices.dataPortInUse.insert(nic)
+    case .localNetworkDenied where !network.hasLocalNetwork:
+        // On cellular, or with no network at all, there is no LAN to send to: the interface's
+        // announces fail with the same errnos a denied permission gives (on a NIC with a link-local
+        // address but no network behind it), so the report is no evidence of denial. Without this
+        // gate the alert went up every time the phone was off Wi-Fi.
+        break
     case .localNetworkDenied:
         state.autoInterfaceNotices.localNetworkDenied = true
         presentLocalNetworkAlert(.denied, &state)

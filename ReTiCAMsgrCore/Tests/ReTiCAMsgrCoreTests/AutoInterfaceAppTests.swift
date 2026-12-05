@@ -71,6 +71,7 @@ final class AutoDriverHarness: Sendable {
 /// the node list empty, so AutoInterface is the only thing that can dial. `.off` exhaustivity.
 @MainActor
 private func autoStore(_ auto: AutoDriverHarness, clock: TestClock<Duration> = TestClock(),
+                       network: NetworkType = .other,
                        configure: ((inout AppFeature.State) -> Void)? = nil) -> TestStoreOf<AppFeature> {
     let defaults = UserDefaults.inMemory
     var initial = withDependencies {
@@ -105,6 +106,7 @@ private func autoStore(_ auto: AutoDriverHarness, clock: TestClock<Duration> = T
                                        unregisterForRemoteNotifications: {})
         $0.radioScanner = RadioScanner(scan: { AsyncStream { _ in } })
         $0.autoInterfaceDriver = auto.driver
+        $0.networkPath = NetworkPathClient(current: { network })
     }
     store.exhaustivity = .off
     return store
@@ -375,6 +377,44 @@ private func autoBringPeerOnline(_ store: TestStoreOf<AppFeature>, _ auto: AutoD
     await store.send(autoDelegate(.localNetworkDenied))
     #expect(store.state.localNetworkAlert == nil, "the alert came back within one launch")
     #expect(AutoInterfaceText.alertMessage(.denied).contains("Local Network"))
+}
+
+/// Reported 2026-12-04: on cellular the app asked the user to turn on Local Network access. With no
+/// LAN, announces fail with the same errnos a denied permission gives, so the interface reports
+/// `.localNetworkDenied`. Off a LAN (cellular, or no network) that report is no evidence: no alert,
+/// no Settings or Diagnostics line, and it does not drop the slot out of `somethingWillDial`. On
+/// every network that may have a LAN the alert still goes up, once.
+@MainActor @Test(arguments: [
+    (NetworkType.cellular, false), (.noNetwork, false),
+    (.wifi, true), (.wired, true), (.other, true), (.unknown, true),
+])
+func autoLocalNetworkDeniedAlertsOnlyWhereThereIsALAN(network: NetworkType, alerts: Bool) async {
+    let auto = AutoDriverHarness()
+    let store = autoStore(auto, network: network)
+    await store.send(.connectTapped)
+    await auto.waitForRuns(1)
+    await store.send(autoDelegate(.localNetworkDenied))
+    #expect((store.state.presentedLocalNetworkAlert == .denied) == alerts, "alert on \(network)")
+    #expect(store.state.autoInterfaceLocalNetworkDenied == alerts, "Settings line on \(network)")
+    #expect(store.state.somethingWillDial == !alerts, "somethingWillDial on \(network)")
+    let health = DiagnosticsSnapshot.autoInterfaceLayer(store.state, at: autoNow).health
+    #expect((health == .problem) == alerts, "Diagnostics on \(network)")
+}
+
+/// A denial ignored on cellular does not use up the once-per-launch alert: the same launch's next
+/// session, on Wi-Fi, still shows it.
+@MainActor @Test func autoDenialIgnoredOnCellularStillAlertsLaterOnWiFi() async {
+    let auto = AutoDriverHarness()
+    let network = LockIsolated(NetworkType.cellular)
+    let store = autoStore(auto)
+    store.dependencies.networkPath = NetworkPathClient(current: { network.value })
+    await store.send(.connectTapped)
+    await auto.waitForRuns(1)
+    await store.send(autoDelegate(.localNetworkDenied))
+    #expect(store.state.presentedLocalNetworkAlert == nil)
+    network.setValue(.wifi)
+    await store.send(autoDelegate(.localNetworkDenied))
+    #expect(store.state.presentedLocalNetworkAlert == .denied)
 }
 
 /// Multicast failing never raises the Local Network alert: with the permission granted it is a

@@ -34,6 +34,16 @@ public enum NetworkType: String, Codable, Equatable, Sendable {
             self = .other
         }
     }
+
+    /// False only when the device is known to have no LAN to search: on cellular alone, or with no
+    /// network. Wi-Fi, wired, a VPN alone (`other`, whose underlying network is not visible here)
+    /// and a path not yet reported (`unknown`) all may have one.
+    public var hasLocalNetwork: Bool {
+        switch self {
+        case .cellular, .noNetwork: false
+        case .wifi, .wired, .other, .unknown: true
+        }
+    }
 }
 
 /// Reads the network the device is on now. The live value runs one `NWPathMonitor` for the life of
