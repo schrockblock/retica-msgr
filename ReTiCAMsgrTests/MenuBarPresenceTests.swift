@@ -33,34 +33,98 @@ struct MenuBarPresenceTests {
         return defaults
     }
 
-    @Test func firstRunAddsTheLoginItem() {
+    // MARK: Launch at login is asked for, once (App Review guideline 2.4.5 (iii))
+
+    /// A first run owes the question and adds nothing by itself, however often it is checked.
+    @Test func firstRunAsksAndAddsNothingUntilAnswered() {
         let defaults = scratchDefaults()
         let service = FakeLoginItem()
-        LaunchAtLogin.registerOnFirstRun(defaults: defaults, service: service)
-        #expect(service.isEnabled)
-        #expect(defaults.bool(forKey: LaunchAtLogin.didSetDefaultKey))
+        #expect(LaunchAtLogin.shouldAsk(defaults: defaults, service: service, isTestHost: false))
+        #expect(LaunchAtLogin.shouldAsk(defaults: defaults, service: service, isTestHost: false))
+        #expect(service.registerCalls == 0)
+        #expect(!service.isEnabled)
     }
 
-    @Test func turnedOffInSystemSettingsStaysOff() {
+    @Test func sayingYesAddsTheLoginItemAndIsNeverAskedAgain() {
         let defaults = scratchDefaults()
         let service = FakeLoginItem()
-        LaunchAtLogin.registerOnFirstRun(defaults: defaults, service: service)
+        #expect(LaunchAtLogin.answer(true, defaults: defaults, service: service))
+        #expect(service.isEnabled)
+        #expect(service.registerCalls == 1)
+        #expect(!LaunchAtLogin.shouldAsk(defaults: defaults, service: service, isTestHost: false))
+    }
+
+    @Test func sayingNoLeavesItOffAndIsNeverAskedAgain() {
+        let defaults = scratchDefaults()
+        let service = FakeLoginItem()
+        #expect(LaunchAtLogin.answer(false, defaults: defaults, service: service))
+        #expect(!service.isEnabled)
+        #expect(service.registerCalls == 0)
+        #expect(!LaunchAtLogin.shouldAsk(defaults: defaults, service: service, isTestHost: false))
+    }
+
+    /// An instance from before the question existed already ran the old first-run default: it is
+    /// not asked, whatever its login item is set to now.
+    @Test func anInstanceThatAlreadyRanTheOldDefaultIsNotAsked() {
+        let defaults = scratchDefaults()
+        defaults.set(true, forKey: LaunchAtLogin.didSetDefaultKey)
+        let service = FakeLoginItem()
+        #expect(!LaunchAtLogin.shouldAsk(defaults: defaults, service: service, isTestHost: false))
+        service.isEnabled = true
+        #expect(!LaunchAtLogin.shouldAsk(defaults: defaults, service: service, isTestHost: false))
+        #expect(service.registerCalls == 0)
+    }
+
+    /// Yes, then off again in System Settings: the app neither asks nor turns it back on.
+    @Test func turnedOffInSystemSettingsStaysOffAndUnasked() {
+        let defaults = scratchDefaults()
+        let service = FakeLoginItem()
+        LaunchAtLogin.answer(true, defaults: defaults, service: service)
         try? service.unregister()
-        LaunchAtLogin.registerOnFirstRun(defaults: defaults, service: service)
+        #expect(!LaunchAtLogin.shouldAsk(defaults: defaults, service: service, isTestHost: false))
         #expect(!service.isEnabled)
         #expect(service.registerCalls == 1)
     }
 
-    @Test func aRefusedRegistrationIsTriedAgainNextLaunch() {
+    /// Already a login item before the question came up (added by hand in System Settings): the
+    /// user has decided, so there is nothing to ask, now or after they turn it off again.
+    @Test func alreadyALoginItemIsNotAsked() {
+        let defaults = scratchDefaults()
+        let service = FakeLoginItem()
+        service.isEnabled = true
+        #expect(!LaunchAtLogin.shouldAsk(defaults: defaults, service: service, isTestHost: false))
+        try? service.unregister()
+        #expect(!LaunchAtLogin.shouldAsk(defaults: defaults, service: service, isTestHost: false))
+        #expect(service.registerCalls == 0)
+    }
+
+    /// macOS refusing the registration is reported to the caller, and still counts as asked.
+    @Test func aRefusedRegistrationIsReportedAndNotAskedAgain() {
         let defaults = scratchDefaults()
         let service = FakeLoginItem()
         service.failRegister = true
-        LaunchAtLogin.registerOnFirstRun(defaults: defaults, service: service)
+        #expect(!LaunchAtLogin.answer(true, defaults: defaults, service: service))
+        #expect(!service.isEnabled)
+        #expect(!LaunchAtLogin.shouldAsk(defaults: defaults, service: service, isTestHost: false))
+        #expect(service.registerCalls == 1)
+    }
+
+    /// Hosted tests run inside the app: they are never asked, and that leaves no mark behind.
+    @Test func aTestHostIsNeverAsked() {
+        let defaults = scratchDefaults()
+        let service = FakeLoginItem()
+        #expect(!LaunchAtLogin.shouldAsk(defaults: defaults, service: service, isTestHost: true))
+        service.isEnabled = true
+        #expect(!LaunchAtLogin.shouldAsk(defaults: defaults, service: service, isTestHost: true))
         #expect(!defaults.bool(forKey: LaunchAtLogin.didSetDefaultKey))
-        service.failRegister = false
-        LaunchAtLogin.registerOnFirstRun(defaults: defaults, service: service)
-        #expect(service.isEnabled)
-        #expect(service.registerCalls == 2)
+        #expect(service.registerCalls == 0)
+    }
+
+    /// The wording says what is being agreed to and where to change it later.
+    @Test func theQuestionNamesTheAppAndWhereToChangeIt() {
+        #expect(LaunchAtLogin.Question.title.contains("ReTiCAMsgr"))
+        #expect(LaunchAtLogin.Question.title.contains("log in"))
+        #expect(LaunchAtLogin.Question.message.contains("Settings › Mac"))
     }
 
     @Test func dotOnlyWhileSomethingIsUnread() {
