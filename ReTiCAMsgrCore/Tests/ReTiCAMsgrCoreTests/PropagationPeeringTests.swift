@@ -474,6 +474,53 @@ struct PropagationPeeringTests {
         #expect(PNPeerCodec.decode(Data([0xC1, 0x00])) == nil)
     }
 
+    /// A row lists its peer's ids in byte order, whatever order the set gives them in, so equal
+    /// peers make equal rows and a row written by one build compares equal to another build's. The
+    /// codec sorts on each id's first eight bytes; the cases that alone would get wrong are here:
+    /// ids that share their first eight bytes, an id that is the start of another, ids shorter than
+    /// eight bytes, and bytes above 0x7F.
+    @Test func aRowListsItsPeersIdsInByteOrder() throws {
+        let shared = Data(repeating: 0xCD, count: 8)
+        var ordered: [Data] = [
+            Data(),
+            Data([0x00]),
+            Data([0x01]),
+            Data([0x01, 0x00]),
+            Data([0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+            Data([0x01, 0x00, 0x05]),
+            Data([0x02]),
+            Data([0x7F]) + Data(repeating: 0xFF, count: 31),
+            Data([0x80]) + Data(repeating: 0x00, count: 31),
+        ]
+        // 200 ids alike in their first eight bytes: only the bytes after decide.
+        for i in 0..<200 {
+            ordered.append(shared + Data([UInt8(i / 16), UInt8(i % 16)]) + Data(repeating: UInt8(255 - i), count: 22))
+        }
+        ordered.append(shared + Data(repeating: 0xFF, count: 24))
+        ordered.append(Data(repeating: 0xFF, count: 32))
+        // The fixture is in byte order, by the plain comparison.
+        #expect(ordered == ordered.sorted { $0.lexicographicallyPrecedes($1) })
+        #expect(Set(ordered).count == ordered.count)
+
+        func ids(_ field: String, in blob: Data) throws -> [Data] {
+            guard case let .map(pairs)? = MsgPack.decodeValue(blob),
+                  case let .array(items)? = pairs.first(where: { $0.key == field })?.value
+            else { throw CancellationError() }
+            return try items.map {
+                guard case let .bin(id) = $0 else { throw CancellationError() }
+                return id
+            }
+        }
+        var peer = PNPeerTable.Peer(destinationHash: Data(repeating: 9, count: 16))
+        peer.handled = Set(ordered)
+        peer.unhandled = Set(ordered.reversed().dropFirst(3))
+        let blob = PNPeerCodec.encode(peer)
+        let handled = try ids("handled", in: blob), unhandled = try ids("unhandled", in: blob)
+        #expect(handled == ordered)
+        #expect(unhandled == Array(ordered.dropLast(3)))
+        #expect(PNPeerCodec.decode(blob) == peer)
+    }
+
     // MARK: Settings
 
     @Test func autopeerToggleSendsSetAutopeer() async throws {

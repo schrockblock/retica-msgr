@@ -29,9 +29,7 @@ public enum PNPeerCodec {
         func int(_ v: Int) -> MsgPackValue { v >= 0 ? .uint(UInt64(v)) : .int(Int64(v)) }
         func date(_ d: Date) -> MsgPackValue { .double(d.timeIntervalSince1970) }
         func bin(_ d: Data?) -> MsgPackValue { d.map { .bin($0) } ?? .null }
-        func sorted(_ s: Set<Data>) -> MsgPackValue {
-            .array(s.sorted { $0.lexicographicallyPrecedes($1) }.map { .bin($0) })
-        }
+        func sorted(_ s: Set<Data>) -> MsgPackValue { .array(byteOrdered(s).map { .bin($0) }) }
         let announce: MsgPackValue
         if let a = p.announce {
             announce = .array([int(a.timebase), .bool(a.nodeState), int(a.perTransferLimit), int(a.perSyncLimit),
@@ -62,6 +60,28 @@ public enum PNPeerCodec {
             .init("outgoing", int(p.outgoing)),
             .init("incoming", int(p.incoming)),
         ]))
+    }
+
+    /// The ids in byte order: the order `lexicographicallyPrecedes` gives, which the stored rows
+    /// have always been in. Sorting 38,000 ids by comparing `Data` byte by byte took most of a
+    /// peer's encoding time, so each id is first reduced to its first eight bytes as one integer
+    /// and the ids are sorted on that; two ids alike there (or one the start of the other) fall
+    /// back to the full comparison.
+    static func byteOrdered(_ ids: Set<Data>) -> [Data] {
+        var keyed = ids.map { (key: prefixKey($0), id: $0) }
+        keyed.sort { $0.key != $1.key ? $0.key < $1.key : $0.id.lexicographicallyPrecedes($1.id) }
+        return keyed.map(\.id)
+    }
+
+    /// An id's first eight bytes, most significant first; a shorter id is padded with zeros, which
+    /// keeps it before every longer id it is the start of once the tie falls back.
+    private static func prefixKey(_ id: Data) -> UInt64 {
+        if id.count >= 8 {
+            return id.withUnsafeBytes { UInt64(bigEndian: $0.loadUnaligned(as: UInt64.self)) }
+        }
+        var key: UInt64 = 0
+        for byte in id { key = key << 8 | UInt64(byte) }
+        return key << (8 * UInt64(8 - id.count))
     }
 
     /// Nil for bytes that are not a peer this build wrote (a corrupt row is skipped, not fatal).
