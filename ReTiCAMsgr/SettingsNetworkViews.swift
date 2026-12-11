@@ -50,6 +50,16 @@ struct NodesSettingsView: View {
     @State private var showingAddNode = false
     @State private var editingNode: NodeEntry? = nil
 
+    /// How a node is edited and deleted: a tap and a swipe on iOS, a click and the right-click menu
+    /// on the Mac (`rowActions`).
+    private static var editAndDeleteHint: String {
+        #if os(macOS)
+        "Click a node to edit it, right-click to delete."
+        #else
+        "Tap a node to edit it, swipe to delete."
+        #endif
+    }
+
     var body: some View {
         Form {
             Section {
@@ -61,7 +71,7 @@ struct NodesSettingsView: View {
                         onTap: node.isBuiltIn ? nil : { editingNode = node },
                         onToggle: { store.send(.setNodeEnabled(id: node.id, enabled: $0)) }
                     )
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    .rowActions(allowsFullSwipe: false) {
                         if !node.isBuiltIn {
                             Button("Delete", role: .destructive) { store.send(.removeNode(id: node.id)) }
                         }
@@ -73,8 +83,8 @@ struct NodesSettingsView: View {
                     Text("No node is enabled. The app reaches peers only over Bluetooth or direct "
                          + "connections.")
                 } else {
-                    Text("Connect and Disconnect act on every enabled node. Tap a node to edit it, "
-                         + "swipe to delete. The node marked Push delivers notifications; changing it "
+                    Text("Connect and Disconnect act on every enabled node. \(Self.editAndDeleteHint) "
+                         + "The node marked Push delivers notifications; changing it "
                          + "re-registers with the new hub as soon as it is reachable.")
                 }
             }
@@ -340,7 +350,7 @@ struct RunAsPropagationNodeSettingsView: View {
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
-                            .swipeActions {
+                            .rowActions {
                                 Button("Delete", role: .destructive) {
                                     store.send(.removeStaticPeer(hex))
                                 }

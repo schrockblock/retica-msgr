@@ -101,6 +101,22 @@ extension View {
         #endif
     }
 
+    /// A row's swipe actions and, on the Mac, the same actions in its right-click menu: a mouse
+    /// cannot swipe, so an action offered only by swiping would be out of reach there. A row whose
+    /// `actions` produce nothing gets no menu. iOS is `swipeActions` and nothing more.
+    func rowActions<Actions: View>(
+        allowsFullSwipe: Bool = true,
+        @ViewBuilder _ actions: () -> Actions
+    ) -> some View {
+        let buttons = actions()
+        #if os(iOS)
+        return swipeActions(edge: .trailing, allowsFullSwipe: allowsFullSwipe) { buttons }
+        #else
+        return swipeActions(edge: .trailing, allowsFullSwipe: allowsFullSwipe) { buttons }
+            .contextMenu { buttons }
+        #endif
+    }
+
     func insetGroupedListStyle() -> some View {
         #if os(iOS)
         listStyle(.insetGrouped)
