@@ -94,8 +94,9 @@ import Testing
 /// The radio's own button (or Connect) applies a change, and so does any reconnect the app makes by
 /// itself (a foreground or a push wake re-syncs the slot).
 @Test func rnCopyFooterSaysWhatAppliesAChange() {
-    #expect(RNodeCopy.changesApply == "Changes take effect when you tap Connect RNode, Apply changes or Connect, "
-            + "or when this app reconnects by itself.")
+    // "tap" on an iPhone, "click" on a Mac (`DeviceWordingTests` pins both).
+    #expect(RNodeCopy.changesApply == "Changes take effect when you \(DeviceWording.current.tap) Connect RNode, "
+            + "Apply changes or Connect, or when this app reconnects by itself.")
     #expect(RNodeCopy.changesApply.contains(RNodeCopy.applyChanges))
     #expect(RNodeCopy.footer.hasSuffix(" " + RNodeCopy.changesApply))
     #expect(RNodeCopy.changesApply.contains(RNodeCopy.connectButton))
@@ -106,5 +107,5 @@ import Testing
     #expect(RNodeCopy.connectButton == "Connect RNode")
     #expect(RNodeCopy.connecting == "Connecting…")
     #expect(RNodeCopy.applyChanges == "Apply changes")
-    #expect(RNodeCopy.pairingNotice.contains("tap Connect RNode"))
+    #expect(RNodeCopy.pairingNotice.contains("\(DeviceWording.current.tap) Connect RNode"))
 }

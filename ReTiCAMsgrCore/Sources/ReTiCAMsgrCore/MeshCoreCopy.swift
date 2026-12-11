@@ -16,9 +16,12 @@ public enum MeshCoreCopy {
 
     /// The footer's last sentence: what applies a change. Turning MeshCore off acts at once, so it
     /// names only what waits.
-    public static let changesApply =
-        "Turning this on or changing the radio or key takes effect when you tap Connect MeshCore radio, "
+    public static let changesApply = changesApply(.current)
+
+    static func changesApply(_ wording: DeviceWording) -> String {
+        "Turning this on or changing the radio or key takes effect when you \(wording.tap) Connect MeshCore radio, "
         + "Apply changes or Connect, or when this app reconnects by itself."
+    }
 
     public static let keyRow = "Channel key"
     public static let keySet = "Set"

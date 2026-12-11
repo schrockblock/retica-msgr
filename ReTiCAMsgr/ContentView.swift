@@ -30,7 +30,7 @@ private struct LocalNetworkAlertModifier: ViewModifier {
             get: { store.state.presentedLocalNetworkAlert != nil },
             set: { if !$0 { store.send(.localNetworkAlertDismissed) } }
         )) {
-            Button("Open Settings") {
+            Button(SystemSettings.openTitle) {
                 if let url = SystemSettings.localNetworkURL { openURL(url) }
                 store.send(.localNetworkAlertDismissed)
             }

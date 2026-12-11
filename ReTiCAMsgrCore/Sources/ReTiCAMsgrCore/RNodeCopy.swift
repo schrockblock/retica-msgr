@@ -14,9 +14,12 @@ public enum RNodeCopy {
     public static let applyChanges = "Apply changes"
 
     /// The footer's last sentence: what applies a change.
-    public static let changesApply =
-        "Changes take effect when you tap Connect RNode, Apply changes or Connect, or when this app "
+    public static let changesApply = changesApply(.current)
+
+    static func changesApply(_ wording: DeviceWording) -> String {
+        "Changes take effect when you \(wording.tap) Connect RNode, Apply changes or Connect, or when this app "
         + "reconnects by itself."
+    }
 
     public static let frequencyRow = "Frequency (MHz)"
     public static let frequencyPrompt = "Required, e.g. 868.1"
@@ -41,10 +44,13 @@ public enum RNodeCopy {
         + "Seeed XIAO S3, RAK4631, LilyGO T-Echo and Heltec T114. RNodes with only Classic Bluetooth, such as "
         + "the original T-Beam, LoRa32, Heltec V2 and RNode NG, can't connect to this device."
 
-    public static let pairingNotice =
-        "To pair, hold the RNode's button for 5 to 10 seconds until it shows a PIN, then tap Connect RNode and "
+    public static let pairingNotice = pairingNotice(.current)
+
+    static func pairingNotice(_ wording: DeviceWording) -> String {
+        "To pair, hold the RNode's button for 5 to 10 seconds until it shows a PIN, then \(wording.tap) Connect RNode and "
         + "enter that PIN when asked. The RNode drops the connection once after pairing, and this app "
         + "reconnects by itself. An RNode without a screen can't show its PIN here."
+    }
 
     public static let footer =
         "Sends and receives messages over LoRa through an RNode paired with this device over Bluetooth. "

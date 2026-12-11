@@ -74,7 +74,15 @@ extension DependencyValues {
 public enum SendFailedNotification {
     public static let kind = "sendFailed"
     public static let title = "Message not sent"
-    public static let body = "Tap to retry."
+    public static let body = body(.current)
+
+    /// A notification is clicked on the Mac.
+    static func body(_ wording: DeviceWording) -> String {
+        switch wording {
+        case .phone: "Tap to retry."
+        case .mac: "Click to retry."
+        }
+    }
 
     /// The request id and thread id for `peerHex` (a peer's address or a group's id), in lower
     /// case so a post and its later removal always agree.

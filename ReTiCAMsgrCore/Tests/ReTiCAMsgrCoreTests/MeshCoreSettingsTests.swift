@@ -222,8 +222,10 @@ private func mcSettingsWillDialNeedsEveryCondition(_ c: MCDialCase) {
 /// The radio's own button (or Connect) applies a change, and so does any reconnect the app makes by
 /// itself (a foreground or a push wake re-syncs the slot).
 @Test func mcCopyFooterSaysWhatAppliesAChange() {
+    // "tap" on an iPhone, "click" on a Mac (`DeviceWordingTests` pins both).
     #expect(MeshCoreCopy.changesApply == "Turning this on or changing the radio or key takes effect when you "
-            + "tap Connect MeshCore radio, Apply changes or Connect, or when this app reconnects by itself.")
+            + "\(DeviceWording.current.tap) Connect MeshCore radio, Apply changes or Connect, or when this app "
+            + "reconnects by itself.")
     #expect(MeshCoreCopy.changesApply.contains(MeshCoreCopy.applyChanges))
     #expect(MeshCoreCopy.footer.hasSuffix(" " + MeshCoreCopy.changesApply))
     #expect(MeshCoreCopy.changesApply.contains(MeshCoreCopy.connectButton))
@@ -274,7 +276,7 @@ private func mcSettingsWillDialNeedsEveryCondition(_ c: MCDialCase) {
 
 @Test func mcCopyUserMessageForUnauthorized() {
     #expect(MeshCoreStatus(adapterUnavailable: .unauthorized).userMessage
-            == "Bluetooth permission is off for this app. Allow it in Settings.")
+            == "Bluetooth permission is off for this app. Allow it in \(DeviceWording.current.systemSettings).")
 }
 
 @Test func mcCopyUserMessageForUnsupported() {

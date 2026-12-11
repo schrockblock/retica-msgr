@@ -73,10 +73,10 @@ struct ContactsSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if store.contactMirrorEnabled, store.contactsAuthorization == .denied {
-                    Text("Contacts access is off, so nothing is written to cards. Allow it in Settings.")
+                    Text("Contacts access is off, so nothing is written to cards. Allow it in \(SystemSettings.name).")
                         .font(.caption)
                         .foregroundStyle(.red)
-                    Button("Open Settings") {
+                    Button(SystemSettings.openTitle) {
                         if let url = SystemSettings.url { openURL(url) }
                     }
                 } else if store.contactMirrorEnabled, store.contactsAuthorization == .limited {

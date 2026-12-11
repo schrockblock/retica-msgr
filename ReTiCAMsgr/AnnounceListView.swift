@@ -36,6 +36,19 @@ struct AnnounceListView: View {
     let onPick: (String) -> Void
     @Environment(\.dismiss) private var dismiss
 
+    /// What the list is, above its rows. The Mac is not a phone, and its rows are clicked.
+    private static var headerText: String {
+        #if os(macOS)
+        "Messaging apps on the network periodically announce themselves so others "
+            + "can find them. Everyone this Mac has heard from recently is listed "
+            + "here. Click someone to start a chat."
+        #else
+        "Messaging apps on the network periodically announce themselves so others "
+            + "can find them. Everyone this phone has heard from recently is listed "
+            + "here. Tap someone to start a chat."
+        #endif
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -66,9 +79,7 @@ struct AnnounceListView: View {
                             .frame(maxWidth: .infinity)
                     }
                 } header: {
-                    Text("Messaging apps on the network periodically announce themselves so others "
-                         + "can find them. Everyone this phone has heard from recently is listed "
-                         + "here. Tap someone to start a chat.")
+                    Text(Self.headerText)
                         .textCase(nil)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)

@@ -147,10 +147,10 @@ struct ContactLinkRow: View {
         if store.state.contactsAuthorization == .denied {
             Text(linked
                  ? "Contacts access is off for ReTiCAMsgr. The name shown is the one saved when you linked "
-                   + "it; allow access in Settings to update or change the contact."
-                 : "Contacts access is off for ReTiCAMsgr. Allow it in Settings to link a contact.")
+                   + "it; allow access in \(SystemSettings.name) to update or change the contact."
+                 : "Contacts access is off for ReTiCAMsgr. Allow it in \(SystemSettings.name) to link a contact.")
                 .font(.caption).foregroundStyle(.secondary)
-            Button("Open Settings") {
+            Button(SystemSettings.openTitle) {
                 if let url = SystemSettings.url { openURL(url) }
             }
         }
@@ -253,13 +253,13 @@ struct LinkPromptsModifier: ViewModifier {
                 get: { store.showingContactsDenied },
                 set: { if !$0 { store.send(.dismissContactsDenied) } }
             )) {
-                Button("Open Settings") {
+                Button(SystemSettings.openTitle) {
                     if let url = SystemSettings.url { openURL(url) }
                     store.send(.dismissContactsDenied)
                 }
                 Button("Cancel", role: .cancel) { store.send(.dismissContactsDenied) }
             } message: {
-                Text("Allow ReTiCAMsgr to use Contacts in Settings to link a contact.")
+                Text("Allow ReTiCAMsgr to use Contacts in \(SystemSettings.name) to link a contact.")
             }
     }
 
