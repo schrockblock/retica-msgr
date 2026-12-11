@@ -5,7 +5,7 @@ import ReTiCANode
 import SQLiteData
 
 /// One peered propagation node, mirrored from the service node's peer table so peering survives a
-/// relaunch (`peersChanged` writes it, `.rehydrate(entries:peers:)` reads it back). `peerHex` is the
+/// relaunch (`peersChanged` writes it, the launch's `.restore` puts it back). `peerHex` is the
 /// peer's destination hash; `blob` is the whole `PNPeerTable.Peer` as msgpack (see `PNPeerCodec`),
 /// including the cached peering key and the handled/unhandled sets. `position` is the peer's index
 /// in the table, which the library keeps in order.

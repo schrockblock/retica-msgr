@@ -59,17 +59,21 @@ struct PropagationPeeringTests {
     // MARK: Launch order
 
     /// A launch with three persisted peers and a stored entry hands BOTH to the library in the one
-    /// rehydrate action, and node mode starts after it (Review Focus 3 at the app seam).
+    /// restore action, and node mode starts after it (Review Focus 3 at the app seam). The first
+    /// peer has handled the stored entry and one that is no longer stored: it keeps the first.
     @Test func launchRehydratesStoreAndPeersBeforeNodeMode() async throws {
         let db = try AppDatabase.makeInMemory()
-        let peers = [peer(0x01, handled: [Data(repeating: 0xEE, count: 32)]), peer(0x02), peer(0x03)]
+        let tid = Data(repeating: 0x11, count: 32)
+        let peers = [peer(0x01, handled: [tid]), peer(0x02), peer(0x03)]
         let entry = Data(repeating: 0xAA, count: 16) + Data("stored".utf8)
         try await db.write { db in
-            for row in PNPeerRow.rows(for: peers) { try PNPeerRow.insert { row }.execute(db) }
+            let stored = [peer(0x01, handled: [tid, Data(repeating: 0xEE, count: 32)]), peers[1], peers[2]]
+            for row in PNPeerRow.rows(for: stored) { try PNPeerRow.insert { row }.execute(db) }
             try PropagationEntryRow.insert {
-                PropagationEntryRow(transientIdHex: Data(repeating: 0x11, count: 32).hexString,
+                PropagationEntryRow(transientIdHex: tid.hexString,
                                     destinationHashHex: Data(repeating: 0xAA, count: 16).hexString,
-                                    lxmfData: entry, storedAt: Date(timeIntervalSince1970: 1700000000))
+                                    lxmfData: entry, storedAt: Date(timeIntervalSince1970: 1700000000),
+                                    stampValue: 16)
             }.execute(db)
         }
         let store = makeStore(db) {
@@ -83,9 +87,13 @@ struct PropagationPeeringTests {
         // `receive` consumes in order, so each of these only matches AFTER the one before it.
         // After the full tables (node mode).
         await store.receive({ action in
-            if case let .node(.rehydrate(entries, got)) = action { return entries == [entry] && got == peers }
+            if case let .node(.restore(got)) = action {
+                return got.entryCount == 1 && got.peerHashes == peers.map(\.destinationHash)
+            }
             return false
         }, timeout: .seconds(10))
+        #expect(store.state.node.pn.store.entries(forTransientIds: [tid]).map(\.lxmfData) == [entry])
+        #expect(store.state.node.peering.persisted == peers)
         await store.receive { if case .node(.setAutopeer(true)) = $0 { return true }; return false }
         await store.receive { if case .node(.setStaticPeers(let s)) = $0 { return s.isEmpty }; return false }
         await store.receive { if case .node(.delegate(.peersChanged)) = $0 { return true }; return false }
@@ -113,10 +121,13 @@ struct PropagationPeeringTests {
         await store.skipReceivedActions(strict: false)
         #expect(!store.state.node.nodeModeEnabled)
         let peers = [peer(0x01)]
-        await store.send(.rehydratePropagationStore(entries: [], peers: peers))
+        await store.send(.rehydratePropagationStore(LXMFServiceNode.Restore(entries: [], peers: peers)))
 
         // Ordered receives: the chain ends with node mode, after the settings.
-        await store.receive { if case let .node(.rehydrate(_, got)) = $0 { return got == peers }; return false }
+        await store.receive {
+            if case let .node(.restore(got)) = $0 { return got.peerHashes == peers.map(\.destinationHash) }
+            return false
+        }
         await store.receive { if case .node(.setAutopeer(true)) = $0 { return true }; return false }
         await store.receive { if case .node(.setStaticPeers) = $0 { return true }; return false }
         await store.receive { if case .node(.setNodeMode(true)) = $0 { return true }; return false }
@@ -162,7 +173,10 @@ struct PropagationPeeringTests {
         await store.send(.onLaunch)
         await store.receive({ if case .propagationReadFailed = $0 { return true }; return false },
                             timeout: .seconds(10))
-        await store.receive { if case let .rehydratePropagationStore(_, got) = $0 { return got.isEmpty }; return false }
+        await store.receive {
+            if case let .rehydratePropagationStore(got) = $0 { return got.peerHashes.isEmpty && got.entryCount == 0 }
+            return false
+        }
         #expect(store.state.peerReadFailed)
 
         await store.send(.node(.delegate(.peersChanged([c]))))
@@ -186,9 +200,10 @@ struct PropagationPeeringTests {
         let store = makeStore(db) { $0.$nodeModeEnabled.withLock { $0 = true } }
         await store.send(.onLaunch)
         await store.receive({ action in
-            if case let .node(.rehydrate(_, got)) = action { return got == good }
+            if case let .node(.restore(got)) = action { return got.peerHashes == good.map(\.destinationHash) }
             return false
         }, timeout: .seconds(10))
+        #expect(store.state.node.peering.persisted == good)
         #expect(!store.state.awaitingPeeringRehydrate)
     }
 

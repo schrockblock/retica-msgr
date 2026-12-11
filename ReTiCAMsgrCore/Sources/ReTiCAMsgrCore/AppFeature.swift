@@ -1132,9 +1132,11 @@ public struct AppFeature {
         /// in the attachment bar and give the caption back. Internal.
         case attachmentSendFailed(draft: String)
         /// The propagation store read (once, when node mode first starts): the stored entries and the
-        /// persisted peers, handed to the library in one `.node(.rehydrate)` (entries first, peers
-        /// pruned to them).
-        case rehydratePropagationStore(entries: [Data], peers: [PNPeerTable.Peer])
+        /// persisted peers, built into the node's `Restore` away from the main thread and handed to
+        /// the library in one `.node(.restore)` (entries first, peers pruned to them). No stamp is
+        /// validated here; rows without a stamp value follow in `.node(.restoreBackfilled)`
+        /// (`PropagationRestore`).
+        case rehydratePropagationStore(LXMFServiceNode.Restore)
         /// The read of stored entries and peers failed: peer writes become upsert-only.
         case propagationReadFailed
         case setAutopeer(Bool)
@@ -3751,11 +3753,14 @@ public struct AppFeature {
                 })
 
             case let .node(.delegate(.messagesStored(entries))):
+                // The store's own received time and stamp value go with the bytes: a launch hands
+                // both back as they are, so it validates no stamp again (`PropagationRestore`).
                 let rows = entries.map {
                     PropagationEntryRow(transientIdHex: $0.transientId.hexString,
                                         destinationHashHex: $0.destinationHash.hexString,
                                         lxmfData: $0.lxmfData,
-                                        storedAt: date.now)
+                                        storedAt: $0.receivedAt,
+                                        stampValue: $0.stampValue)
                 }
                 return .run { [database] _ in
                     try await database.write { db in
@@ -3789,10 +3794,10 @@ public struct AppFeature {
                 state.peerReadFailed = true
                 return .none
 
-            case let .rehydratePropagationStore(entries, peers):
-                // One library action: entries ingested first, then the peers pruned to them. The
-                // peering settings follow, so they are in place before node mode starts (which the
-                // interface-connected handler sends later).
+            case let .rehydratePropagationStore(restore):
+                // One library action: the stored entries put back first (nothing validated), then
+                // the peers, already pruned to them. The peering settings follow, so they are in
+                // place before node mode starts (which the interface-connected handler sends later).
                 state.awaitingPeeringRehydrate = false
                 // An interface that came up before this ran skipped node mode; start it now, last.
                 // Turned on by the user: start it now in any case, as turning it on always has.
@@ -3801,7 +3806,7 @@ public struct AppFeature {
                     ? .send(.node(.setNodeMode(true))) : .none
                 state.nodeModeStartsAfterRead = false
                 return .concatenate(
-                    .send(.node(.rehydrate(entries: entries, peers: peers))),
+                    .send(.node(.restore(restore))),
                     .send(.node(.setAutopeer(state.autopeerEnabled))),
                     .send(.node(.setStaticPeers(Self.staticPeerSet(state.staticPeerHexes)))),
                     startNodeMode)
@@ -5331,24 +5336,32 @@ extension AppFeature {
     /// The propagation store's one read a run: the stored entries and the persisted peers, handed to
     /// `.rehydratePropagationStore` (which starts node mode if an interface is up). Node mode waits
     /// for it (`awaitingPeeringRehydrate`).
+    ///
+    /// Nothing here that grows with the stored rows runs on the main thread, and no stamp is
+    /// validated for a row that has its stamp value: `PropagationRestore` reads, decodes and builds
+    /// the node's `Restore` in child tasks, and the reducer applies it. Rows stored before the value
+    /// was kept are then admitted in the same effect, a batch at a time on a few utility-priority
+    /// tasks, each batch written back and sent as one `.restoreBackfilled`. That work happens once
+    /// per such row; node mode does not wait for it, and switching node mode off does not stop it.
     func readPropagationStoreEffect(_ state: inout State) -> Effect<Action> {
         state.propagationStoreRead = true
         state.awaitingPeeringRehydrate = true
+        // The costs the node's store admits at, as a back-filled row is admitted by its rule.
+        let targetStampCost = state.node.pn.store.targetStampCost
+        let stampCostFlexibility = state.node.pn.store.stampCostFlexibility
         return .run { [database] send in
-            // ORDER BY storedAt so eviction during rehydration is deterministic across
-            // launches: the oldest entries are ingested first, matching the order in which
-            // they were originally inserted, so the same entries are evicted at the cap.
-            // A failed read still sends the rehydrate (empty): node mode waits on it.
-            let read = try? await database.read {
-                (try PropagationEntryRow.all.order(by: \.storedAt).fetchAll($0),
-                 try PNPeerRow.all.order(by: \.position).fetchAll($0))
-            }
+            // A failed read still sends the restore (empty): node mode waits on it.
+            let read = try? await PropagationRestore.read(database)
             // The stored peers are unknown, not absent: later writes must not delete them.
             if read == nil { await send(.propagationReadFailed) }
-            let (rows, peerRows): ([PropagationEntryRow], [PNPeerRow]) = read ?? ([], [])
-            await send(.rehydratePropagationStore(
-                entries: rows.map(\.lxmfData),
-                peers: peerRows.compactMap { PNPeerCodec.decode($0.blob) }))
+            let plan = await PropagationRestore.plan(read ?? PropagationRestore.Stored())
+            await send(.rehydratePropagationStore(plan.restore))
+            await PropagationRestore.backfill(plan.unvalued, database: database, admit: { row in
+                PropagationRestore.admit(row, targetStampCost: targetStampCost,
+                                         stampCostFlexibility: stampCostFlexibility)
+            }, joined: { entries, refused in
+                await send(.node(.restoreBackfilled(entries, refused: refused)))
+            })
         }
     }
 }
