@@ -48,7 +48,9 @@ struct ReTiCAMsgrApp: App {
                 .task { delegate.runtime.build() }
                 .modifier(MainWindowLifecycle(delegate: delegate))
                 .environment(\.mainWindowRequests, delegate.windowRequests)
+                .mainWindowMinimumSize()
         }
+        .mainWindowInitialSize()
         .commands { MainWindowCommands(requests: delegate.windowRequests) }
 
         // The app lives here while its window is closed (brief 2026-10-31).
