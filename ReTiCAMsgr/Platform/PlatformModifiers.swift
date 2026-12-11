@@ -89,6 +89,18 @@ extension View {
         #endif
     }
 
+    /// For a small view that stands alone in the toolbar (the Chats status light). The Mac draws a
+    /// toolbar item's glass at the toolbar's control height (36 pt) but only as wide as the item's
+    /// content, so a 10 pt dot sits in a tall, narrow pill. Centred in a square of that height, it
+    /// gets a round glass, as iOS draws around it already. Nothing on iOS.
+    func roundToolbarGlass() -> some View {
+        #if os(iOS)
+        self
+        #else
+        frame(width: 36, height: 36)
+        #endif
+    }
+
     func insetGroupedListStyle() -> some View {
         #if os(iOS)
         listStyle(.insetGrouped)

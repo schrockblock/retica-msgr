@@ -106,6 +106,7 @@ struct ConversationListView: View {
             .toolbar {
                 ToolbarItem(placement: .barLeading) {
                     Circle().fill(connectionColor).frame(width: 10, height: 10)
+                        .roundToolbarGlass()
                 }
                 ToolbarItem(placement: .barTrailing) {
                     Button { showingAnnounces = true } label: {
