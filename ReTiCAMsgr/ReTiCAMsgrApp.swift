@@ -39,7 +39,7 @@ struct ReTiCAMsgrApp: App {
         }
         #elseif os(macOS)
         // One window: every window would share the one `StoreOf<AppFeature>`, and `Window` is single
-        // by nature; ⌘N opens none. The store is built at launch by the app delegate as well as
+        // by nature; ⌘N starts a conversation (`MainWindowCommands`). The store is built at launch by the app delegate as well as
         // here: a login launch closes this window straight away and must stay connected regardless.
         // The window's own scene phase drives foreground and activity (`MainWindowLifecycle`): the
         // app-wide one would also turn active when only the menu bar menu opens.
@@ -47,8 +47,9 @@ struct ReTiCAMsgrApp: App {
             RootView(runtime: delegate.runtime)
                 .task { delegate.runtime.build() }
                 .modifier(MainWindowLifecycle(delegate: delegate))
+                .environment(\.mainWindowRequests, delegate.windowRequests)
         }
-        .commands { CommandGroup(replacing: .newItem) {} }
+        .commands { MainWindowCommands(requests: delegate.windowRequests) }
 
         // The app lives here while its window is closed (brief 2026-10-31).
         MenuBarExtra {

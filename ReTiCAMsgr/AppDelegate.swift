@@ -18,6 +18,8 @@ final class AppDelegate: NSObject, UNUserNotificationCenterDelegate {
     #if os(macOS)
     /// Set when the system opened the app at login; the main window closes itself once and clears it.
     var launchedAsLoginItem = false
+    /// What the menu bar's Settings… and New items ask of the main window (`MainWindowCommands`).
+    let windowRequests = MainWindowRequests()
     #endif
 
     // MARK: Presentation and taps
