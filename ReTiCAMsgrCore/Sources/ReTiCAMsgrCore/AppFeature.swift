@@ -494,6 +494,17 @@ public struct AppFeature {
         /// The launch read failed, so what is stored is unknown: for the rest of the session
         /// `peersChanged` upserts and never deletes stored peer rows.
         var peerReadFailed = false
+        /// A write of the stored peer rows is out. They are written one list at a time, so a later
+        /// list never lands before an earlier one and a burst of changes costs one more write, not
+        /// one each. Session-only.
+        var peerWriteOut = false
+        /// The latest `peersChanged` list that arrived while a write was out: written when that one
+        /// ends. Session-only.
+        var peersAwaitingWrite: [PNPeerTable.Peer]?
+        /// The list the stored peer rows were last written from, so the next write tells which peers
+        /// changed without reading the rows back or encoding the rest. Nil when what is stored is
+        /// not known: before the first write of a run and after one that failed. Session-only.
+        var peersStored: [PNPeerTable.Peer]?
         @Shared(.appStorage("displayName")) public var displayName: String = ""
         /// The announce governor's memory, saved on every change and handed back at launch
         /// (`AnnounceGovernorSettings`): JSON of `[String: SavedFullAnnounce]` by interface id.
@@ -1139,6 +1150,9 @@ public struct AppFeature {
         case rehydratePropagationStore(LXMFServiceNode.Restore)
         /// The read of stored entries and peers failed: peer writes become upsert-only.
         case propagationReadFailed
+        /// A write of the stored peer rows ended: with the list it stored, or nil when it failed.
+        /// Internal.
+        case peersWritten([PNPeerTable.Peer]?)
         case setAutopeer(Bool)
         case addStaticPeer(String)
         case removeStaticPeer(String)
@@ -3782,13 +3796,20 @@ public struct AppFeature {
 
             case let .node(.delegate(.peersChanged(peers))):
                 state.pnPeerCount = peers.count
-                // Encoding is the expensive part (this fires on every peer change): off the reducer.
-                return .run { [database, upsertOnly = state.peerReadFailed] _ in
-                    let rows = PNPeerRow.rows(for: peers)
-                    try await database.write { db in
-                        try PNPeerRow.sync(rows, deletingAbsent: !upsertOnly, in: db)
-                    }
+                // One write at a time. This fires on every change to any peer, and a write encodes
+                // megabytes: a list that arrives while one is out waits, and only the latest waits.
+                guard !state.peerWriteOut else {
+                    state.peersAwaitingWrite = peers
+                    return .none
                 }
+                return writePeersEffect(&state, peers)
+
+            case let .peersWritten(stored):
+                state.peerWriteOut = false
+                state.peersStored = stored
+                guard let next = state.peersAwaitingWrite else { return .none }
+                state.peersAwaitingWrite = nil
+                return writePeersEffect(&state, next)
 
             case .propagationReadFailed:
                 state.peerReadFailed = true
@@ -5331,6 +5352,39 @@ extension AppFeature {
         guard !state.relayEnabled, !state.nodeModeEnabled, state.launchedAt != nil else { return .none }
         state.awaitingFullTables = false
         return .send(.node(.client(.endpoint(.transport(.setTableMode(.workingSet))))))
+    }
+
+    /// Writes the stored peer rows for a `peersChanged` list and reports with `.peersWritten`.
+    ///
+    /// Encoding is the expensive part (a row holds every id its peer has handled or has still to
+    /// get), so it happens here, off the reducer, and only for the peers that differ from the list
+    /// the rows were last written from (`State.peersStored`). When that list is not known (the
+    /// first write of a run, or the one after a write failed) every peer is encoded and compared
+    /// with the stored rows (`PNPeerRow.sync`). A failed write reports nil before it throws, so the
+    /// next one starts from the stored rows again.
+    func writePeersEffect(_ state: inout State, _ peers: [PNPeerTable.Peer]) -> Effect<Action> {
+        state.peerWriteOut = true
+        return .run { [database, stored = state.peersStored, upsertOnly = state.peerReadFailed] send in
+            do {
+                if let stored {
+                    let changes = PNPeerRow.changes(from: stored, to: peers)
+                    if !changes.isEmpty {
+                        try await database.write { db in
+                            try PNPeerRow.apply(changes, deletingAbsent: !upsertOnly, in: db)
+                        }
+                    }
+                } else {
+                    let rows = PNPeerRow.rows(for: peers)
+                    try await database.write { db in
+                        try PNPeerRow.sync(rows, deletingAbsent: !upsertOnly, in: db)
+                    }
+                }
+            } catch {
+                await send(.peersWritten(nil))
+                throw error
+            }
+            await send(.peersWritten(peers))
+        }
     }
 
     /// The propagation store's one read a run: the stored entries and the persisted peers, handed to

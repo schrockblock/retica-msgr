@@ -175,9 +175,65 @@ extension PNPeerRow {
         }
     }
 
+    /// What takes the stored rows from one `peersChanged` list to the next.
+    struct Changes: Equatable, Sendable {
+        /// The rows of peers that are new or differ, encoded.
+        var written: [PNPeerRow] = []
+        /// Peers that are the same at another index: only their position is stored again.
+        var moved: [Move] = []
+        /// Peers no longer in the list.
+        var gone: [String] = []
+
+        struct Move: Equatable, Sendable {
+            var peerHex: String
+            var position: Int
+        }
+
+        var isEmpty: Bool { written.isEmpty && moved.isEmpty && gone.isEmpty }
+    }
+
+    /// The changes from `stored`, the list the rows were last written from, to `peers`. Only a peer
+    /// that differs is encoded, so the cost follows what changed and not the size of the table: a
+    /// row holds every id its peer has handled or has still to get (over a megabyte a peer on a
+    /// node with a full store), and `peersChanged` fires on every change to any peer.
+    static func changes(from stored: [PNPeerTable.Peer], to peers: [PNPeerTable.Peer]) -> Changes {
+        var before: [Data: (position: Int, peer: PNPeerTable.Peer)] = [:]
+        before.reserveCapacity(stored.count)
+        for (i, p) in stored.enumerated() { before[p.destinationHash] = (i, p) }
+        var changes = Changes()
+        var kept = Set<Data>()
+        for (i, p) in peers.enumerated() {
+            kept.insert(p.destinationHash)
+            if let old = before[p.destinationHash], old.peer == p {
+                if old.position != i { changes.moved.append(.init(peerHex: p.destinationHash.hexString, position: i)) }
+            } else {
+                changes.written.append(PNPeerRow(peerHex: p.destinationHash.hexString, position: i,
+                                                 blob: PNPeerCodec.encode(p)))
+            }
+        }
+        changes.gone = stored.map(\.destinationHash).filter { !kept.contains($0) }.map(\.hexString)
+        return changes
+    }
+
+    /// Applies `changes` in the caller's write transaction, reading no stored row. With
+    /// `deletingAbsent` false the rows of peers that left stay (see `sync`).
+    static func apply(_ changes: Changes, deletingAbsent: Bool = true, in db: Database) throws {
+        if deletingAbsent && !changes.gone.isEmpty {
+            try PNPeerRow.where { $0.peerHex.in(changes.gone) }.delete().execute(db)
+        }
+        for row in changes.written {
+            try PNPeerRow.where { $0.peerHex.eq(row.peerHex) }.delete().execute(db)
+            try PNPeerRow.insert { row }.execute(db)
+        }
+        for move in changes.moved {
+            try PNPeerRow.where { $0.peerHex.eq(move.peerHex) }.update { $0.position = move.position }.execute(db)
+        }
+    }
+
     /// Makes the table equal `rows`: upserts the rows that are new or differ, deletes the rest, in
-    /// the caller's write transaction. Unchanged rows are not rewritten (`peersChanged` fires on
-    /// every peer state change).
+    /// the caller's write transaction. Unchanged rows are not rewritten. It reads every stored row
+    /// to compare, so it is for a write that does not know what is stored (the first of a run, or
+    /// the one after a write failed); the others go through `changes(from:to:)`.
     static func sync(_ rows: [PNPeerRow], deletingAbsent: Bool = true, in db: Database) throws {
         let existing = Dictionary(uniqueKeysWithValues:
             try PNPeerRow.all.fetchAll(db).map { ($0.peerHex, $0) })
