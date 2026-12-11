@@ -24,15 +24,18 @@ enum PropagationRestore {
     static let log = Logger(subsystem: "com.reticamsgr", category: "node")
 
     /// Rows admitted, written and handed to the node together: one write transaction and one
-    /// reducer action per batch. About 4.4 s of stamp work.
+    /// reducer action per batch. About 4.4 s of stamp work on a performance core; measured on the
+    /// Mac's own 39,807 rows at utility priority, a batch took 2.4 s of wall time on four workers
+    /// and its reducer action 4 ms (13 ms at most).
     static let batchSize = 256
 
     /// How many back-fill workers run at once: half the active cores, at most 4, at least 1; a
     /// single one in Low Power Mode or under serious thermal pressure. They run at utility
     /// priority, below anything the person is waiting for (the child tasks take the priority of
     /// the task `backfill` runs them in). The back-fill happens once per stored
-    /// row, so its total is bounded by the store's size cap (about 11 core-minutes for 40,000
-    /// rows); this bounds how much of the device it takes while it runs.
+    /// row, so its total is bounded by the store's size cap: about 11 core-minutes for 40,000 rows
+    /// on a performance core, and 23 measured at utility priority on a busy 8-core Mac (6 minutes
+    /// of wall time). This bounds how much of the device it takes while it runs.
     static func workerCount() -> Int {
         let info = ProcessInfo.processInfo
         if info.isLowPowerModeEnabled { return 1 }
