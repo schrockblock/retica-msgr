@@ -21,6 +21,16 @@ let package = Package(
         // RNode radio support (spec 2026-11-08 lane D): the app builds the session and the
         // scanner. Same checkout ReTiCA's `../RNodeKit` resolves to.
         .package(path: "../../../pods/RNodeKit"),
+        // The TCA every package in this build compiles: 1.26.2 with upstream PR #3972 applied (the
+        // same checkout ReTiCA's `../swift-composable-architecture` resolves to). Stock 1.26.2 keeps
+        // the task of every action a running effect has sent, so a receive loop or a timer gets
+        // slower and larger with each packet for as long as the app stays up. ReTiCAPush and FCB
+        // still name TCA by URL. SwiftPM 6.4 lets a path dependency anywhere in the graph win over
+        // a URL of the same identity (with a "Conflicting identity" warning it says will become an
+        // error), so ReTiCA's own path dependency would already pick this copy. It is named here,
+        // in the root of the app's build, so the choice does not rest on that. Remove it once a
+        // TCA release carries the fix.
+        .package(path: "../../../pods/swift-composable-architecture"),
         // sharing-grdb was deprecated and replaced by sqlite-data (1.x+).
         // sharing-grdb 0.8.0 (latest) is incompatible with Swift 6.3 due to a
         // ScalarDatabaseFunction.invoke API break in swift-structured-queries 0.22:
@@ -46,6 +56,7 @@ let package = Package(
                 .product(name: "ReTiCAPush", package: "ReTiCAPush"),
                 .product(name: "ReTiCAPushCore", package: "ReTiCAPush"),
                 .product(name: "SQLiteData", package: "sqlite-data"),
+                .product(name: "ComposableArchitecture", package: "swift-composable-architecture"),
             ],
             resources: [.process("Resources")]
         ),
