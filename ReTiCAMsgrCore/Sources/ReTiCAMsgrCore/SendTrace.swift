@@ -15,22 +15,32 @@ public struct SendTrace: Reducer {
     public typealias State = AppFeature.State
     public typealias Action = AppFeature.Action
 
-    private let sink: SendTraceSink?
+    private let write: (@Sendable (String) -> Void)?
 
     public init(fileURL: URL?) {
-        sink = fileURL.map(SendTraceSink.init)
+        var write: (@Sendable (String) -> Void)?
+        if let fileURL {
+            let sink = SendTraceSink(url: fileURL)
+            write = { sink.write($0) }
+        }
+        self.init(write: write)
+    }
+
+    /// The lines go to `write` instead of a file (a test reads them there); nil makes it inert.
+    init(write: (@Sendable (String) -> Void)?) {
+        self.write = write
     }
 
     public var body: some ReducerOf<Self> {
         Reduce { state, action in
-            guard let sink else { return .none }
+            guard let write else { return .none }
             let line: String?
             if case let .node(.client(nodeAction)) = action {
                 line = Self.line(for: nodeAction, state.node.client)
             } else {
                 line = Self.appLine(for: action, state)
             }
-            if let line { sink.write(line) }
+            if let line { write(line) }
             return .none
         }
     }
@@ -39,6 +49,8 @@ public struct SendTrace: Reducer {
     /// follows are recorded with what decides the inject's fate: the interface credited, whether
     /// Transport has it registered, and whether the delivery destination exists yet. (2026-11-17: a
     /// pushed message vanished between the inbox and the database with nothing to say where.)
+    /// An incoming propagation batch is recorded with what became of its entries
+    /// (`IncomingBatchTrace`).
     static func appLine(for action: AppFeature.Action, _ state: AppFeature.State) -> String? {
         switch action {
         case let .push(.inboxDrained(packets)):
@@ -48,6 +60,8 @@ public struct SendTrace: Reducer {
             let registered = state.node.client.endpoint.transport.interfaces[interfaceID] != nil
             return "pushInject n=\(packets.count) if=\(interfaceID.rawValue) registered=\(registered) "
                 + "delivery=\(state.node.client.deliveryDestinationHash != nil)"
+        case let .node(.delegate(.incomingBatchHandled(report))):
+            return IncomingBatchTrace.line(report)
         default:
             return nil
         }
