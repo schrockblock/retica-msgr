@@ -1,5 +1,5 @@
 {
-  "originHash" : "4e30be3a4ac1d0fe860542100597fbc27f22753dadaec948947c2717d4a0243d",
+  "originHash" : "cae7c6b1a08a09a83babb9c1a9c9699a2f80ecba11c4a63fb08782b1c0f17a44",
   "pins" : [
     {
       "identity" : "asn1",
@@ -38,6 +38,15 @@
       }
     },
     {
+      "identity" : "fcb",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/schrockblock/fcb.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "98dd4b9560f9ea6b9ba1eea8d0c3aada279663da"
+      }
+    },
+    {
       "identity" : "grdb.swift",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/groue/GRDB.swift",
@@ -53,6 +62,51 @@
       "state" : {
         "revision" : "1356e63ea8fc1d80d2e0f6e2f71ec1bd0956adda",
         "version" : "1.1.0"
+      }
+    },
+    {
+      "identity" : "meshcorekit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/schrockblock/meshcorekit.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "2e43cac2816825034008e7c40d1003410e26d435"
+      }
+    },
+    {
+      "identity" : "meshtastickit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/schrockblock/meshtastickit.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "12b7ac9bef072a8322c5236aefd43f61faee61c1"
+      }
+    },
+    {
+      "identity" : "retica",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/schrockblock/retica.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "7512042c7900f2515fedb3788e80de252795c012"
+      }
+    },
+    {
+      "identity" : "retica-push",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/schrockblock/retica-push.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "0742eeef4b29ef8baa342c68353bd9943a2b870e"
+      }
+    },
+    {
+      "identity" : "rnodekit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/schrockblock/rnodekit.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "9f3fcde95d0b1a023fcecec381fe163cc055d7b1"
       }
     },
     {
@@ -89,6 +143,15 @@
       "state" : {
         "revision" : "35a1edcb8ebd2bfe251d587f0b69e62af28f508c",
         "version" : "1.7.3"
+      }
+    },
+    {
+      "identity" : "swift-composable-architecture",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Reflow-AI/swift-composable-architecture",
+      "state" : {
+        "branch" : "release-finished-effect-tasks",
+        "revision" : "ef375433435ebe432d1e367e893ed869d96cfff0"
       }
     },
     {

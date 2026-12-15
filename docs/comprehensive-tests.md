@@ -58,8 +58,9 @@ SCRATCH=<scratch> scripts/comprehensive/run.sh <log-dir>
 It runs every suite that holds a comprehensive test as its own process, at most 9 at once
 (`PROCESSES`, ruling S35), the longest first. A mixed suite runs whole. Give suite names to run some.
 One test alone: `RETICAMSGR_COMPREHENSIVE=1 swift test --package-path ReTiCAMsgrCore --filter <name>`.
-The package refers to ReTiCA at `../../../pods/ReTiCA`: the comprehensive run tests the app against
-whatever that checkout holds.
+The package fetches ReTiCA's `main` branch from GitHub, at the commit `Package.resolved` pins. To
+test the app against a local ReTiCA checkout, swap that dependency for
+`.package(path: "../../../pods/ReTiCA")` first (see the README's "Dependencies").
 
 Measured on this Mac (2026-11-30), load about 3 before it (the user's Mac build of the app was
 running): 2,017 s (34 minutes) for its 39 processes. `AppSizeOff` (2,017 s) and

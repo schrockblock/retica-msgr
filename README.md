@@ -3,7 +3,7 @@
 ReTiCAMsgr is a messaging app for iPhone, iPad and Mac that runs over
 [Reticulum](https://reticulum.network), using the [LXMF](https://github.com/markqvist/LXMF)
 message format. It is built in SwiftUI with The Composable Architecture, on top of
-[ReTiCA](../../pods/ReTiCA), a Swift implementation of Reticulum and LXMF that lives in its own
+[ReTiCA](https://github.com/schrockblock/retica), a Swift implementation of Reticulum and LXMF that lives in its own
 repository.
 
 The app is not published on the App Store, and this repository has no license file.
@@ -203,7 +203,7 @@ Limits:
 - The hub only pushes to app bundle IDs on its allow-list and with its own APNs key, so a fork
   with a different bundle ID needs its own hub.
 
-The client side is the [ReTiCAPush](../../pods/ReTiCAPush) package. Its
+The client side is the [ReTiCAPush](https://github.com/schrockblock/retica-push) package. Its
 `docs/server-contract.md` is the exact contract a hub must follow. The design record is
 [docs/superpowers/specs/2026-10-01-push-relay-design.md](docs/superpowers/specs/2026-10-01-push-relay-design.md).
 
@@ -218,32 +218,34 @@ The client side is the [ReTiCAPush](../../pods/ReTiCAPush) package. Its
 - An Apple developer account to run on a device, because the app uses an app group, a shared
   Keychain access group and push notifications.
 
-### Sibling checkouts
+### Dependencies
 
-The app depends on several packages by local path, not by URL. `ReTiCAMsgrCore/Package.swift`
-expects this layout:
+Swift Package Manager fetches every dependency. `ReTiCAMsgrCore/Package.swift` names these by
+URL, each following its repository's `main` branch because none has a tagged release yet:
 
-```
-<root>/
-  apps/
-    ReTiCAMsgr/          this repository
-  pods/
-    ReTiCA/             Reticulum and LXMF in Swift
-    ReTiCAPush/         push wake-ups (depends on ../ReTiCA)
-    MeshtasticKit/      Meshtastic radio support
-    FCB/                Bluetooth helpers (ReTiCA and MeshtasticKit depend on ../FCB)
-```
+| Package | Repository | What it is |
+|---|---|---|
+| ReTiCA | <https://github.com/schrockblock/retica> | Reticulum and LXMF in Swift |
+| ReTiCAPush | <https://github.com/schrockblock/retica-push> | push wake-ups |
+| MeshtasticKit | <https://github.com/schrockblock/meshtastickit> | Meshtastic radio support |
+| MeshCoreKit | <https://github.com/schrockblock/meshcorekit> | MeshCore radio support |
+| RNodeKit | <https://github.com/schrockblock/rnodekit> | RNode radio support |
 
-ReTiCA's remote is `github.com/schrockblock/retica`. ReTiCAPush, MeshtasticKit and FCB have no
-published remote at the moment, so building outside the developer's machine needs copies of them.
+FCB (<https://github.com/schrockblock/fcb>, Bluetooth helpers) comes in through ReTiCA and the
+radio packages. swift-composable-architecture comes from the branch of upstream PR #3972 that
+ReTiCA uses (see the comment in `Package.swift`). Point-Free's
+[sqlite-data](https://github.com/pointfreeco/sqlite-data) and what the packages above pull in
+(swift-protobuf, IOS-CoreBluetooth-Mock, SwiftEdDSA) are fetched by version.
 
-Worktrees of this repository placed next to it (for example `apps/ReTiCAMsgr-feature`) resolve
-the same paths.
+To build against a local checkout of one of these, such as an unlanded ReTiCA branch, swap its
+line in `ReTiCAMsgrCore/Package.swift` for a path dependency
+(`.package(path: "../../../pods/ReTiCA")`). A path dependency in the root package takes the place
+of every URL dependency with the same identity in the graph. Don't commit the swap.
 
-The other dependencies are fetched by Swift Package Manager: Point-Free's
-[sqlite-data](https://github.com/pointfreeco/sqlite-data) and
-[swift-composable-architecture](https://github.com/pointfreeco/swift-composable-architecture),
-plus what ReTiCA and MeshtasticKit pull in (swift-protobuf, IOS-CoreBluetooth-Mock, SwiftEdDSA).
+The identity is the last component of the path or URL, ignoring case. ReTiCAPush's repository is
+`retica-push`, so a local checkout only replaces it from a directory of that name (a symlink
+`pods/retica-push` pointing at `pods/ReTiCAPush` works). From a directory named `ReTiCAPush`
+it would be a second, separate package.
 
 ### Running
 

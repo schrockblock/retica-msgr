@@ -10,27 +10,30 @@ let package = Package(
         .library(name: "ReTiCAMsgrPushService", targets: ["ReTiCAMsgrPushService"]),
     ],
     dependencies: [
-        .package(path: "../../../pods/ReTiCA"),
-        .package(path: "../../../pods/ReTiCAPush"),
+        // None of these has a tagged release yet, so each follows its repository's main branch. To
+        // build against a local checkout of one (an unlanded ReTiCA branch, say), swap its line for
+        // `.package(path: "../../../pods/<Name>")`: a root path dependency takes the place of every
+        // URL one with the same identity in the graph.
+        .package(url: "https://github.com/schrockblock/retica.git", branch: "main"),
+        // Identity `retica-push`, from the repository name: a local checkout replaces it only from a
+        // directory named `retica-push` (see the README's "Dependencies").
+        .package(url: "https://github.com/schrockblock/retica-push.git", branch: "main"),
         // Meshtastic radio support (spec 2026-10-16 §7 lane E): the app builds the session and the
-        // scanner. Same checkout ReTiCA's `../MeshtasticKit` resolves to.
-        .package(path: "../../../pods/MeshtasticKit"),
+        // scanner. The same package ReTiCA names.
+        .package(url: "https://github.com/schrockblock/meshtastickit.git", branch: "main"),
         // MeshCore radio support (spec 2026-11-07 lane D): the app builds the session and the
-        // scanner. Same checkout ReTiCA's `../MeshCoreKit` resolves to.
-        .package(path: "../../../pods/MeshCoreKit"),
+        // scanner. The same package ReTiCA names.
+        .package(url: "https://github.com/schrockblock/meshcorekit.git", branch: "main"),
         // RNode radio support (spec 2026-11-08 lane D): the app builds the session and the
-        // scanner. Same checkout ReTiCA's `../RNodeKit` resolves to.
-        .package(path: "../../../pods/RNodeKit"),
-        // The TCA every package in this build compiles: 1.26.2 with upstream PR #3972 applied (the
-        // same checkout ReTiCA's `../swift-composable-architecture` resolves to). Stock 1.26.2 keeps
-        // the task of every action a running effect has sent, so a receive loop or a timer gets
-        // slower and larger with each packet for as long as the app stays up. ReTiCAPush and FCB
-        // still name TCA by URL. SwiftPM 6.4 lets a path dependency anywhere in the graph win over
-        // a URL of the same identity (with a "Conflicting identity" warning it says will become an
-        // error), so ReTiCA's own path dependency would already pick this copy. It is named here,
-        // in the root of the app's build, so the choice does not rest on that. Remove it once a
-        // TCA release carries the fix.
-        .package(path: "../../../pods/swift-composable-architecture"),
+        // scanner. The same package ReTiCA names.
+        .package(url: "https://github.com/schrockblock/rnodekit.git", branch: "main"),
+        // The TCA every package in this build compiles: the branch of upstream PR #3972, the same
+        // one ReTiCA and ReTiCAPush name. Stock 1.26.2 keeps the task of every action a running
+        // effect has sent, so a receive loop or a timer gets slower and larger with each packet for
+        // as long as the app stays up. FCB and the radio kits still name the pointfreeco URL, so it
+        // is named here, in the root of the app's build, where the choice is explicit. Go back to
+        // the pointfreeco URL once a TCA release carries the fix.
+        .package(url: "https://github.com/Reflow-AI/swift-composable-architecture", branch: "release-finished-effect-tasks"),
         // sharing-grdb was deprecated and replaced by sqlite-data (1.x+).
         // sharing-grdb 0.8.0 (latest) is incompatible with Swift 6.3 due to a
         // ScalarDatabaseFunction.invoke API break in swift-structured-queries 0.22:
@@ -53,8 +56,8 @@ let package = Package(
                 .product(name: "MeshCoreKit", package: "MeshCoreKit"),
                 .product(name: "ReTiCARNodeLive", package: "ReTiCA"),
                 .product(name: "RNodeKit", package: "RNodeKit"),
-                .product(name: "ReTiCAPush", package: "ReTiCAPush"),
-                .product(name: "ReTiCAPushCore", package: "ReTiCAPush"),
+                .product(name: "ReTiCAPush", package: "retica-push"),
+                .product(name: "ReTiCAPushCore", package: "retica-push"),
                 .product(name: "SQLiteData", package: "sqlite-data"),
                 .product(name: "ComposableArchitecture", package: "swift-composable-architecture"),
             ],
@@ -63,7 +66,7 @@ let package = Package(
         .target(
             name: "ReTiCAMsgrPushService",
             dependencies: [
-                .product(name: "ReTiCAPushExtension", package: "ReTiCAPush"),
+                .product(name: "ReTiCAPushExtension", package: "retica-push"),
                 // The own ratchet ring's read-only Keychain read. ReTiCAPushExtension already links
                 // this module, so the extension links nothing new.
                 .product(name: "ReTiCAKeychain", package: "ReTiCA"),
@@ -76,8 +79,8 @@ let package = Package(
                 .product(name: "ReTiCAInterfaces", package: "ReTiCA"),
                 .product(name: "ReTiCATransport", package: "ReTiCA"),
                 .product(name: "ReTiCAKeychain", package: "ReTiCA"),
-                .product(name: "ReTiCAPush", package: "ReTiCAPush"),
-                .product(name: "ReTiCAPushCore", package: "ReTiCAPush"),
+                .product(name: "ReTiCAPush", package: "retica-push"),
+                .product(name: "ReTiCAPushCore", package: "retica-push"),
                 .product(name: "MeshtasticKit", package: "MeshtasticKit"),
                 .product(name: "ReTiCAMeshCoreLive", package: "ReTiCA"),
                 .product(name: "MeshCoreKit", package: "MeshCoreKit"),
