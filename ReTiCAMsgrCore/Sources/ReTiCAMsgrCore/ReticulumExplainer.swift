@@ -28,12 +28,13 @@ public enum ReticulumExplainer {
     private static let interfaces = URL(string: manual + "interfaces.html")!
     private static let lxmf = URL(string: "https://github.com/markqvist/LXMF")!
 
-    public static func explainer(for topic: ExplainerTopic) -> Explainer {
+    /// `wording` is the platform's by default; a test passes the other platform's.
+    public static func explainer(for topic: ExplainerTopic, wording w: DeviceWording = .current) -> Explainer {
         switch topic {
         case .direct:
             return Explainer(
                 title: "Direct",
-                body: "There's no company server in the middle. Your phone hands messages to theirs, through "
+                body: "There's no company server in the middle. Your \(w.device) hands messages to theirs, through "
                     + "whatever relays are nearby, and nobody stores your chats along the way. That's also why big "
                     + "things like photos move best when you're both online. Reticulum is the network underneath "
                     + "ReTiCAMsgr.",
@@ -41,42 +42,42 @@ public enum ReticulumExplainer {
         case .encrypted:
             return term(
                 "Encrypted by default",
-                "Every message is encrypted on your phone before it leaves, and only their phone can unlock it. "
+                "Every message is encrypted on your \(w.device) before it leaves, and only their \(w.theirDevice) can unlock it. "
                     + "Even the relays and pickup points that carry it can't read it.",
                 "end-to-end encryption to a destination", understanding)
         case .resilient:
             return term(
                 "Resilient",
-                "If they can't be reached, your phone keeps trying. If they're still away, it leaves an encrypted "
+                "If they can't be reached, your \(w.device) keeps trying. If they're still away, it leaves an encrypted "
                     + "copy at a pickup point that they collect next time they're online.",
                 "propagation", lxmf)
         case .anyConnection:
             return term(
                 "Any connection",
                 "ReTiCAMsgr can reach people over the internet, local Wi‑Fi, Bluetooth, or a LoRa radio, and can "
-                    + "switch between them. No phone signal is needed if another path exists.",
+                    + "switch between them. No \(w.signal) is needed if another path exists.",
                 "interfaces", interfaces)
         case .preparing:
             return term(
                 "Preparing",
-                "Your phone is doing a small calculation the recipient asks for, to prove it isn't sending spam. "
+                "Your \(w.device) is doing a small calculation the recipient asks for, to prove it isn't sending spam. "
                     + "It takes a moment and happens before the message leaves.",
                 "stamp", lxmf)
         case .waitingForConnection:
             return Explainer(
                 title: "Waiting for a connection",
-                body: "Your phone isn't connected to any network path right now. The message will go as soon as it is.",
+                body: "Your \(w.device) isn't connected to any network path right now. The message will go as soon as it is.",
                 learnMoreURL: whatIs)
         case .lookingForThem:
             return term(
                 "Looking for them",
-                "Your phone is asking the network which way leads to them. Nobody keeps a central directory, so "
+                "Your \(w.device) is asking the network which way leads to them. Nobody keeps a central directory, so "
                     + "the route is discovered as needed.",
                 "path request", understanding)
         case .connecting:
             return term(
                 "Connecting",
-                "Your phone is setting up a private, encrypted connection directly to theirs. Bigger messages "
+                "Your \(w.device) is setting up a private, encrypted connection directly to theirs. Bigger messages "
                     + "travel over it.",
                 "link", understanding)
         case .sending:
@@ -89,12 +90,12 @@ public enum ReticulumExplainer {
             return term(
                 "Trying again",
                 "The last try didn't get through, maybe because they're out of signal or the app is closed. Your "
-                    + "phone tries a few more times, then leaves a copy at your pickup point.",
+                    + "\(w.device) tries a few more times, then leaves a copy at your pickup point.",
                 "retry", lxmf)
         case .leavingForPickup:
             return term(
                 "Leaving it for pickup",
-                "They seem to be offline, so your phone is leaving an encrypted copy at your pickup point (a propagation node). They "
+                "They seem to be offline, so your \(w.device) is leaving an encrypted copy at your pickup point (a propagation node). They "
                     + "collect it next time they're online.",
                 "propagation node", lxmf)
         case .storedForPickup:
@@ -106,13 +107,13 @@ public enum ReticulumExplainer {
         case .notSent:
             return term(
                 "Not sent",
-                "Your phone couldn't reach them or a pickup point. Long-press the message and choose Retry to try "
+                "Your \(w.device) couldn't reach them or a pickup point. \(w.openMenu) the message and choose Retry to try "
                     + "again.",
                 "delivery failed", understanding)
         case .groupDelivery:
             return Explainer(
                 title: "Group messages",
-                body: "A group message goes separately to each member, straight from your phone. Each member's "
+                body: "A group message goes separately to each member, straight from your \(w.device). Each member's "
                     + "copy has its own progress.",
                 learnMoreURL: understanding)
         }

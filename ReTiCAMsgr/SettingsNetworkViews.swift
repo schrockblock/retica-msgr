@@ -50,6 +50,16 @@ struct NodesSettingsView: View {
     @State private var showingAddNode = false
     @State private var editingNode: NodeEntry? = nil
 
+    /// How a node is edited and deleted: a tap and a swipe on iOS, a click and the right-click menu
+    /// on the Mac (`rowActions`).
+    private static var editAndDeleteHint: String {
+        #if os(macOS)
+        "Click a node to edit it, right-click to delete."
+        #else
+        "Tap a node to edit it, swipe to delete."
+        #endif
+    }
+
     var body: some View {
         Form {
             Section {
@@ -61,7 +71,7 @@ struct NodesSettingsView: View {
                         onTap: node.isBuiltIn ? nil : { editingNode = node },
                         onToggle: { store.send(.setNodeEnabled(id: node.id, enabled: $0)) }
                     )
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    .rowActions(allowsFullSwipe: false) {
                         if !node.isBuiltIn {
                             Button("Delete", role: .destructive) { store.send(.removeNode(id: node.id)) }
                         }
@@ -73,8 +83,8 @@ struct NodesSettingsView: View {
                     Text("No node is enabled. The app reaches peers only over Bluetooth or direct "
                          + "connections.")
                 } else {
-                    Text("Connect and Disconnect act on every enabled node. Tap a node to edit it, "
-                         + "swipe to delete. The node marked Push delivers notifications; changing it "
+                    Text("Connect and Disconnect act on every enabled node. \(Self.editAndDeleteHint) "
+                         + "The node marked Push delivers notifications; changing it "
                          + "re-registers with the new hub as soon as it is reachable.")
                 }
             }
@@ -105,10 +115,18 @@ struct DirectConnectionsSettingsView: View {
                     .platformKeyboard(.numberPad)
                     .focused($listenPortFocused)
                     .disabled(!store.listenEnabled)
+                // A Mac is as often on Ethernet as on Wi-Fi.
+                #if os(macOS)
+                Text("Lets other Reticulum nodes on your local network connect directly to this "
+                     + "Mac — anyone on the same network can reach it. On by default.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                #else
                 Text("Lets other Reticulum nodes on your local Wi-Fi connect directly to this "
                      + "device — anyone on the same network can reach it. On by default.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                #endif
                 // AutoInterface (spec 2026-11-10 §5.8). Hidden where it can't run: an iOS build
                 // without the multicast entitlement (`AutoInterfaceAvailability.isEntitledOniOS`).
                 if store.autoInterfaceAvailable {
@@ -132,7 +150,7 @@ struct DirectConnectionsSettingsView: View {
             Text(AutoInterfaceText.localNetworkDenied)
                 .font(.caption)
                 .foregroundStyle(.red)
-            Button("Open Settings") {
+            Button(SystemSettings.openTitle) {
                 if let url = SystemSettings.localNetworkURL { openURL(url) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -145,7 +163,7 @@ struct DirectConnectionsSettingsView: View {
             Text(AutoInterfaceText.multicastUnavailable)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Button("Open Settings") {
+            Button(SystemSettings.openTitle) {
                 if let url = SystemSettings.localNetworkURL { openURL(url) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -180,11 +198,11 @@ struct BluetoothSettingsView: View {
                 // Standard Toggle in a Form row: the whole row is already hittable.
                 Toggle("Connect over Bluetooth", isOn: $store.bleEnabled)
                 if store.bluetoothAlert == .permissionDenied {
-                    Text("Bluetooth permission is denied. Allow it in Settings to connect to "
+                    Text("Bluetooth permission is denied. Allow it in \(SystemSettings.name) to connect to "
                          + "nearby devices.")
                         .font(.caption)
                         .foregroundStyle(.red)
-                    Button("Open Settings") {
+                    Button(SystemSettings.openTitle) {
                         if let url = SystemSettings.url {
                             openURL(url)
                         }
@@ -195,11 +213,20 @@ struct BluetoothSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                 } else {
+                    // "other iPhones" would call the Mac one.
+                    #if os(macOS)
+                    Text("Connects directly to nearby Reticulum devices (iPhones, other Macs, "
+                         + "Raspberry Pis) over Bluetooth to send and relay messages — no Wi-Fi "
+                         + "or shared server needed. Off by default.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    #else
                     Text("Connects directly to nearby Reticulum devices (other iPhones, "
                          + "Raspberry Pis) over Bluetooth to send and relay messages — no Wi-Fi "
                          + "or shared server needed. Off by default.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    #endif
                 }
             }
         }
@@ -323,7 +350,7 @@ struct RunAsPropagationNodeSettingsView: View {
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
-                            .swipeActions {
+                            .rowActions {
                                 Button("Delete", role: .destructive) {
                                     store.send(.removeStaticPeer(hex))
                                 }

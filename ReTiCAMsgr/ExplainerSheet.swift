@@ -70,6 +70,16 @@ struct ChatsWelcomeView: View {
         (.anyConnection, "Any connection", "Internet, Wi‑Fi, Bluetooth, radio", "antenna.radiowaves.left.and.right"),
     ]
 
+    /// Where to begin. The Mac has no QR scanner (an address is typed or pasted) and nothing to tap.
+    private static var startHint: String {
+        #if os(macOS)
+        "Start with a friend's address, or click the antenna to see who has announced themselves recently."
+        #else
+        "Start by scanning a friend's QR code, or tap the antenna to see who has announced "
+            + "themselves recently."
+        #endif
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 20) {
@@ -118,8 +128,7 @@ struct ChatsWelcomeView: View {
                 }
                 Button("New Conversation", action: onNewConversation)
                     .buttonStyle(.borderedProminent)
-                Text("Start by scanning a friend's QR code, or tap the antenna to see who has announced "
-                     + "themselves recently.")
+                Text(Self.startHint)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

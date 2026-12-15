@@ -5,7 +5,6 @@ import UIKit
 import AppKit
 #endif
 #if os(macOS)
-import ServiceManagement
 import ComposableArchitecture
 #endif
 import UserNotifications
@@ -19,6 +18,8 @@ final class AppDelegate: NSObject, UNUserNotificationCenterDelegate {
     #if os(macOS)
     /// Set when the system opened the app at login; the main window closes itself once and clears it.
     var launchedAsLoginItem = false
+    /// What the menu bar's Settings… and New items ask of the main window (`MainWindowCommands`).
+    let windowRequests = MainWindowRequests()
     #endif
 
     // MARK: Presentation and taps
@@ -126,10 +127,7 @@ extension AppDelegate: NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Connect now, window or not: a login launch starts in the menu bar only.
         runtime.build()
-        // Hosted tests run inside this app; they must never add it to the login items.
-        if !AppRuntime.Environment.isTestHost {
-            LaunchAtLogin.registerOnFirstRun(defaults: .standard, service: SMAppService.mainApp)
-        }
+        // Nothing is added to the login items here: the main window asks first (`LaunchAtLogin`).
     }
 
     /// Closing the window leaves the app in the menu bar, not quit.

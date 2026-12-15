@@ -39,10 +39,11 @@ enum IdentityRecoveryText {
         }
     }
 
-    static func unavailable(_ reason: IdentityFailureReason) -> Screen {
+    /// `wording` is the platform's ("tap" on an iPhone, "click" on a Mac); tests pass both.
+    static func unavailable(_ reason: IdentityFailureReason, wording: DeviceWording = .current) -> Screen {
         switch reason {
         case .locked:
-            return Screen(title: "Identity locked", message: "Your identity is locked. Unlock your device, then tap Retry.", detail: nil, showsRestore: false, showsAccept: false)
+            return Screen(title: "Identity locked", message: "Your identity is locked. Unlock your device, then \(wording.tap) Retry.", detail: nil, showsRestore: false, showsAccept: false)
         case let .strayItem(detail):
             return Screen(title: "Unexpected identity item", message: "Another Reticulum identity item is in an unexpected place on this device. ReTiCAMsgr won't guess which one to use.", detail: detail, showsRestore: false, showsAccept: false)
         case .corrupt:

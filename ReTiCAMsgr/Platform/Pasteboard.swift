@@ -1,4 +1,5 @@
 import Foundation
+import ReTiCAMsgrCore
 
 #if canImport(UIKit)
 import UIKit
@@ -56,6 +57,13 @@ enum Pasteboard {
 }
 
 enum SystemSettings {
+    /// What the system's settings app is called. On the Mac, plain "Settings" is the app's own
+    /// (app menu › Settings…), so text that sends the user to the system's must say so.
+    static var name: String { DeviceWording.current.systemSettings }
+
+    /// The title of a button that opens `url` or `localNetworkURL`.
+    static var openTitle: String { "Open \(name)" }
+
     /// Where the user can change privacy permissions. Callers open it with `openURL`.
     static var url: URL? {
         #if canImport(UIKit)

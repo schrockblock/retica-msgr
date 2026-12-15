@@ -325,7 +325,8 @@ private func failedGroupPost(_ db: any DatabaseWriter) async throws
     #expect(note.id == "send-failed-\(peer)")
     #expect(note.threadID == "send-failed-\(peer)")
     #expect(note.title == "Message not sent")
-    #expect(note.body == "Tap to retry.")
+    // "Tap to retry." on an iPhone, "Click to retry." on a Mac (`DeviceWordingTests` pins both).
+    #expect(note.body == SendFailedNotification.body(.current))
     #expect(note.userInfo == ["kind": "sendFailed", "peerHex": peer])
     // Privacy: no address and no text, anywhere a lock screen shows.
     for text in [note.title, note.body] {

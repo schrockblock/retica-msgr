@@ -103,7 +103,7 @@ struct BlockedAddressesView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
-                    .swipeActions {
+                    .rowActions {
                         Button("Unblock") { store.send(.unblockPeer(row.peerHex)) }.tint(.accentColor)
                     }
                 }

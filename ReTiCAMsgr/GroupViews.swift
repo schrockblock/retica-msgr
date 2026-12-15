@@ -261,7 +261,7 @@ struct GroupInfoView: View {
                                     .padding(.leading, 16)
                             }
                         }
-                        .swipeActions {
+                        .rowActions {
                             if isCreator, isActive, member.memberHex != store.myAddressHex {
                                 Button("Remove", role: .destructive) { store.send(.removeGroupMember(member.memberHex)) }
                             }

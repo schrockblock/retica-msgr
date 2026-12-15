@@ -73,6 +73,7 @@ struct MainWindowLifecycle: ViewModifier {
     let delegate: AppDelegate
     @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.scenePhase) private var scenePhase
+    @State private var askingAboutLogin = false
 
     func body(content: Content) -> some View {
         content
@@ -83,7 +84,12 @@ struct MainWindowLifecycle: ViewModifier {
                     return
                 }
                 NSApp.setActivationPolicy(.regular)
+                // Asked on a window the user can see, never on the one a login launch closes.
+                askingAboutLogin = LaunchAtLogin.shouldAsk(defaults: .standard,
+                                                           service: SMAppService.mainApp,
+                                                           isTestHost: AppRuntime.Environment.isTestHost)
             }
+            .modifier(LaunchAtLoginQuestion(isPresented: $askingAboutLogin))
             .onDisappear {
                 NSApp.setActivationPolicy(.accessory)
                 delegate.runtime.activityChanged(isActive: false)

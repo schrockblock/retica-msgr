@@ -21,6 +21,12 @@ import ReTiCAMsgrCore
     let locked = IdentityRecoveryText.screen(for: .unavailable(.locked))
     #expect(locked.message.contains("Unlock your device"))
     #expect(!locked.showsRestore && !locked.showsAccept)
+    // Retry is tapped on an iPhone and clicked on a Mac; the screen shows this platform's.
+    #expect(IdentityRecoveryText.unavailable(.locked, wording: .phone).message
+            == "Your identity is locked. Unlock your device, then tap Retry.")
+    #expect(IdentityRecoveryText.unavailable(.locked, wording: .mac).message
+            == "Your identity is locked. Unlock your device, then click Retry.")
+    #expect(locked == IdentityRecoveryText.unavailable(.locked, wording: .current))
     let stray = IdentityRecoveryText.screen(for: .unavailable(.strayItem("2 items at reticulum.identity")))
     #expect(stray.detail == "2 items at reticulum.identity")
     #expect(IdentityRecoveryText.screen(for: .unavailable(.accessDenied)).message.contains("not your data"))

@@ -106,6 +106,7 @@ struct ConversationListView: View {
             .toolbar {
                 ToolbarItem(placement: .barLeading) {
                     Circle().fill(connectionColor).frame(width: 10, height: 10)
+                        .roundToolbarGlass()
                 }
                 ToolbarItem(placement: .barTrailing) {
                     Button { showingAnnounces = true } label: {
@@ -178,6 +179,19 @@ struct ConversationListView: View {
             RadioPickerView(store: pickerStore)
                 .macSheetFrame()
         }
+        #if os(macOS)
+        // The menu bar's Settings…, New Conversation and New Group (`MainWindowCommands`). On the
+        // stack, so they keep working while a chat or Settings is pushed.
+        .modifier(MainWindowRequestHandlers(
+            openSettings: {
+                // Settings and a chat are never shown together (see the destination above).
+                if store.openPeerHex != nil { store.send(.closeConversation) }
+                showingSettings = true
+            },
+            newConversation: { showingCompose = true },
+            newGroup: { showingNewGroup = true }
+        ))
+        #endif
     }
 
     private static let newChatButtonSize: CGFloat = 56

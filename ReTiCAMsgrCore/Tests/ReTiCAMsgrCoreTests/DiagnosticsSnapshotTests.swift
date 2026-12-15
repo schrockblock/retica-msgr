@@ -1351,7 +1351,7 @@ private func rnDiagState(enabled: Bool = true, frequencyHz: Int? = 868_100_000, 
     #expect(RNodeStatus(adapterUnavailable: .poweredOff).userMessage
             == "Bluetooth is off. Turn it on to reach the radio.")
     #expect(RNodeStatus(adapterUnavailable: .unauthorized).userMessage
-            == "Bluetooth permission is off for this app. Allow it in Settings.")
+            == "Bluetooth permission is off for this app. Allow it in \(DeviceWording.current.systemSettings).")
     #expect(RNodeStatus(adapterUnavailable: .unsupported).userMessage
             == "This device has no Bluetooth LE radio.")
     #expect(RNodeStatus(adapterUnavailable: .other("x")).userMessage == "x")

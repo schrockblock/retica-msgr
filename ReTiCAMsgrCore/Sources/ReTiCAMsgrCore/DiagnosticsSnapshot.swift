@@ -205,7 +205,8 @@ extension DiagnosticsSnapshot {
         // First match wins, worst first.
         if state.autoInterfaceLocalNetworkDenied {
             return Layer(title: title, health: .problem,
-                         reason: "local network access denied — allow it in Settings", rows: rows)
+                         reason: "local network access denied — allow it in "
+                             + DeviceWording.current.systemSettings, rows: rows)
         }
         if !dataPortInUse.isEmpty {
             return Layer(title: title, health: .problem,
@@ -285,7 +286,8 @@ extension DiagnosticsSnapshot {
         switch status {
         case .unavailable(.unauthorized):
             return Layer(title: "Bluetooth", health: .problem,
-                         reason: "Bluetooth permission denied — allow it for this app in Settings",
+                         reason: "Bluetooth permission denied — allow it for this app in "
+                             + DeviceWording.current.systemSettings,
                          rows: rows)
         case .unavailable(.unsupported):
             return Layer(title: "Bluetooth", health: .problem,
