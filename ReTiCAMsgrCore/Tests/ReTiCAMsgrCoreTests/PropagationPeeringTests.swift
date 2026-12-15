@@ -52,6 +52,52 @@ private func storedPeerRows(_ db: any DatabaseWriter) throws -> [PNPeerRow] {
     try db.read { try PNPeerRow.all.order(by: \.position).fetchAll($0) }
 }
 
+private func storedPeers(_ db: any DatabaseWriter) throws -> [PNPeerTable.Peer] {
+    try storedPeerRows(db).compactMap { PNPeerCodec.decode($0.blob) }
+}
+
+/// A 32-byte id, distinct for each `n`.
+private func id(_ n: Int) -> Data {
+    withUnsafeBytes(of: UInt64(n).bigEndian) { Data($0) } + Data(repeating: 0x5A, count: 24)
+}
+
+private func hex(_ byte: UInt8) -> String { Data(repeating: byte, count: 16).hexString }
+
+/// What reaches the stored peer rows from here on: every statement that names their table, and
+/// (by trigger) the peer of every row whose blob is written, once per write.
+private struct PeerRowTraffic {
+    let statements = LockIsolated<[String]>([])
+    let db: any DatabaseWriter
+
+    init(_ db: any DatabaseWriter) async throws {
+        self.db = db
+        try await db.write { [statements] db in
+            try db.execute(sql: "CREATE TABLE peerWrites (peerHex TEXT)")
+            try db.execute(sql: """
+                CREATE TRIGGER peerInserted AFTER INSERT ON pnPeerRows
+                BEGIN INSERT INTO peerWrites VALUES (NEW.peerHex); END
+                """)
+            try db.execute(sql: """
+                CREATE TRIGGER peerBlobUpdated AFTER UPDATE OF blob ON pnPeerRows
+                BEGIN INSERT INTO peerWrites VALUES (NEW.peerHex); END
+                """)
+            db.trace(options: .statement) { event in
+                guard case let .statement(statement) = event else { return }
+                let sql = statement.sql
+                if sql.contains("pnPeerRows") { statements.withValue { $0.append(sql) } }
+            }
+        }
+    }
+
+    /// The reads of the stored rows so far. Take it before the test reads them itself.
+    var reads: [String] { statements.value.filter { $0.uppercased().hasPrefix("SELECT") } }
+
+    /// The peers whose rows were written, one entry per write, in order.
+    func written() throws -> [String] {
+        try db.read { try String.fetchAll($0, sql: "SELECT peerHex FROM peerWrites ORDER BY rowid") }
+    }
+}
+
 @MainActor
 @Suite("Propagation peering", .serialized)
 struct PropagationPeeringTests {
@@ -59,17 +105,21 @@ struct PropagationPeeringTests {
     // MARK: Launch order
 
     /// A launch with three persisted peers and a stored entry hands BOTH to the library in the one
-    /// rehydrate action, and node mode starts after it (Review Focus 3 at the app seam).
+    /// restore action, and node mode starts after it (Review Focus 3 at the app seam). The first
+    /// peer has handled the stored entry and one that is no longer stored: it keeps the first.
     @Test func launchRehydratesStoreAndPeersBeforeNodeMode() async throws {
         let db = try AppDatabase.makeInMemory()
-        let peers = [peer(0x01, handled: [Data(repeating: 0xEE, count: 32)]), peer(0x02), peer(0x03)]
+        let tid = Data(repeating: 0x11, count: 32)
+        let peers = [peer(0x01, handled: [tid]), peer(0x02), peer(0x03)]
         let entry = Data(repeating: 0xAA, count: 16) + Data("stored".utf8)
         try await db.write { db in
-            for row in PNPeerRow.rows(for: peers) { try PNPeerRow.insert { row }.execute(db) }
+            let stored = [peer(0x01, handled: [tid, Data(repeating: 0xEE, count: 32)]), peers[1], peers[2]]
+            for row in PNPeerRow.rows(for: stored) { try PNPeerRow.insert { row }.execute(db) }
             try PropagationEntryRow.insert {
-                PropagationEntryRow(transientIdHex: Data(repeating: 0x11, count: 32).hexString,
+                PropagationEntryRow(transientIdHex: tid.hexString,
                                     destinationHashHex: Data(repeating: 0xAA, count: 16).hexString,
-                                    lxmfData: entry, storedAt: Date(timeIntervalSince1970: 1700000000))
+                                    lxmfData: entry, storedAt: Date(timeIntervalSince1970: 1700000000),
+                                    stampValue: 16)
             }.execute(db)
         }
         let store = makeStore(db) {
@@ -83,9 +133,13 @@ struct PropagationPeeringTests {
         // `receive` consumes in order, so each of these only matches AFTER the one before it.
         // After the full tables (node mode).
         await store.receive({ action in
-            if case let .node(.rehydrate(entries, got)) = action { return entries == [entry] && got == peers }
+            if case let .node(.restore(got)) = action {
+                return got.entryCount == 1 && got.peerHashes == peers.map(\.destinationHash)
+            }
             return false
         }, timeout: .seconds(10))
+        #expect(store.state.node.pn.store.entries(forTransientIds: [tid]).map(\.lxmfData) == [entry])
+        #expect(store.state.node.peering.persisted == peers)
         await store.receive { if case .node(.setAutopeer(true)) = $0 { return true }; return false }
         await store.receive { if case .node(.setStaticPeers(let s)) = $0 { return s.isEmpty }; return false }
         await store.receive { if case .node(.delegate(.peersChanged)) = $0 { return true }; return false }
@@ -113,10 +167,13 @@ struct PropagationPeeringTests {
         await store.skipReceivedActions(strict: false)
         #expect(!store.state.node.nodeModeEnabled)
         let peers = [peer(0x01)]
-        await store.send(.rehydratePropagationStore(entries: [], peers: peers))
+        await store.send(.rehydratePropagationStore(LXMFServiceNode.Restore(entries: [], peers: peers)))
 
         // Ordered receives: the chain ends with node mode, after the settings.
-        await store.receive { if case let .node(.rehydrate(_, got)) = $0 { return got == peers }; return false }
+        await store.receive {
+            if case let .node(.restore(got)) = $0 { return got.peerHashes == peers.map(\.destinationHash) }
+            return false
+        }
         await store.receive { if case .node(.setAutopeer(true)) = $0 { return true }; return false }
         await store.receive { if case .node(.setStaticPeers) = $0 { return true }; return false }
         await store.receive { if case .node(.setNodeMode(true)) = $0 { return true }; return false }
@@ -162,13 +219,28 @@ struct PropagationPeeringTests {
         await store.send(.onLaunch)
         await store.receive({ if case .propagationReadFailed = $0 { return true }; return false },
                             timeout: .seconds(10))
-        await store.receive { if case let .rehydratePropagationStore(_, got) = $0 { return got.isEmpty }; return false }
+        await store.receive {
+            if case let .rehydratePropagationStore(got) = $0 { return got.peerHashes.isEmpty && got.entryCount == 0 }
+            return false
+        }
         #expect(store.state.peerReadFailed)
 
         await store.send(.node(.delegate(.peersChanged([c]))))
         await store.finish()
         let hexes = try storedPeerRows(db).map(\.peerHex)
         #expect(Set(hexes) == Set([a, b, c].map { $0.destinationHash.hexString }))
+
+        // And through the changes after the first, which are worked out from the list before
+        // them: a peer that leaves the table keeps its row, and one that changes is written.
+        let d = peer(0x0D)
+        await store.send(.node(.delegate(.peersChanged([d]))))
+        await store.finish()
+        let d2 = peer(0x0D, handled: [id(1)])
+        await store.send(.node(.delegate(.peersChanged([d2]))))
+        await store.finish()
+        let rows = try storedPeerRows(db)
+        #expect(Set(rows.map(\.peerHex)) == Set([a, b, c, d].map { $0.destinationHash.hexString }))
+        #expect(rows.compactMap { PNPeerCodec.decode($0.blob) }.contains(d2))
     }
 
     /// A corrupt peer row is skipped; the others load and launch is not blocked.
@@ -186,9 +258,10 @@ struct PropagationPeeringTests {
         let store = makeStore(db) { $0.$nodeModeEnabled.withLock { $0 = true } }
         await store.send(.onLaunch)
         await store.receive({ action in
-            if case let .node(.rehydrate(_, got)) = action { return got == good }
+            if case let .node(.restore(got)) = action { return got.peerHashes == good.map(\.destinationHash) }
             return false
         }, timeout: .seconds(10))
+        #expect(store.state.node.peering.persisted == good)
         #expect(!store.state.awaitingPeeringRehydrate)
     }
 
@@ -237,6 +310,135 @@ struct PropagationPeeringTests {
         #expect(written == [Data(repeating: 0x0B, count: 16).hexString])
     }
 
+    // MARK: What a change costs
+    //
+    // A peer's row holds every id that peer has handled or has still to get: over a megabyte a peer
+    // on a node with a full store. `peersChanged` arrives on every change to any peer. The rows it
+    // leaves alone and the rows it writes, and what it reads to tell them apart:
+    //
+    // | Change                                   | Rows written          | Stored rows read back | Test |
+    // |------------------------------------------|-----------------------|-----------------------|------|
+    // | first of a run (what is stored: unknown) | those that differ     | yes, once             | peersChangedUpsertsAndRemovesRows, syncDoesNotRewriteUnchangedRows |
+    // | one peer of three changes                | that one              | no                    | aChangedPeerIsWrittenAndTheOthersAreLeftAlone |
+    // | a peer leaves, one joins, one moves up   | the new one; the leaver deleted; the mover's position only | no | aPeerLeavingMovesTheRestWithoutRewritingThem |
+    // | several changes while a write is out     | one more write, of the last list | no         | aBurstOfChangesIsWrittenOnceAndTheLastListWins |
+    // | a change after a write failed            | all that differ       | yes, once             | aFailedWriteIsMadeGoodByTheNext |
+    // | a change after a failed launch read      | the changed; none deleted | first only        | failedLaunchReadKeepsStoredPeersThroughPeersChanged |
+    // | the same list again                      | none. Reason: the library sends `peersChanged` only when the list differs. |
+    //
+    // Not modelled: a database on disk (these run in memory, so no write-ahead log and no file
+    // sizes), blobs of the real size (the bench has those), and the library's own choice of when to
+    // send `peersChanged` (its tests).
+
+    /// One peer of three changes. Its row takes the new peer, the other two are not written, and
+    /// the stored rows are not read back to work that out.
+    @Test func aChangedPeerIsWrittenAndTheOthersAreLeftAlone() async throws {
+        let db = try AppDatabase.makeInMemory()
+        let store = makeStore(db)
+        let a = peer(0x0A, handled: [id(1)]), b = peer(0x0B, handled: [id(2)]), c = peer(0x0C)
+        await store.send(.node(.delegate(.peersChanged([a, b, c]))))
+        await store.finish()
+        let traffic = try await PeerRowTraffic(db)
+
+        let b2 = peer(0x0B, handled: [id(2), id(3)])
+        await store.send(.node(.delegate(.peersChanged([a, b2, c]))))
+        await store.finish()
+        let reads = traffic.reads
+        #expect(try traffic.written() == [hex(0x0B)], "only the changed peer's row is written")
+        #expect(reads.isEmpty, "the stored rows are not read back: \(reads)")
+        #expect(try storedPeers(db) == [a, b2, c])
+    }
+
+    /// The first peer leaves and a new one joins at the end: the leaver's row goes, the new row is
+    /// written, and the two that only moved up keep their rows, read back in the new order.
+    @Test func aPeerLeavingMovesTheRestWithoutRewritingThem() async throws {
+        let db = try AppDatabase.makeInMemory()
+        let store = makeStore(db)
+        let a = peer(0x0A), b = peer(0x0B, handled: [id(2)]), c = peer(0x0C, handled: [id(3)]), d = peer(0x0D)
+        await store.send(.node(.delegate(.peersChanged([a, b, c]))))
+        await store.finish()
+        let traffic = try await PeerRowTraffic(db)
+
+        await store.send(.node(.delegate(.peersChanged([b, c, d]))))
+        await store.finish()
+        let reads = traffic.reads
+        #expect(try traffic.written() == [hex(0x0D)], "only the new peer's row is written")
+        #expect(reads.isEmpty, "the stored rows are not read back: \(reads)")
+        let rows = try storedPeerRows(db)
+        #expect(rows.map(\.peerHex) == [hex(0x0B), hex(0x0C), hex(0x0D)])
+        #expect(rows.map(\.position) == [0, 1, 2])
+        #expect(rows.compactMap { PNPeerCodec.decode($0.blob) } == [b, c, d])
+    }
+
+    /// Ten changes arrive while the first write is still out (the database is busy). What is stored
+    /// in the end is the last list, and the ten cost one more write between them, not ten.
+    ///
+    /// Each change used to start a write of its own, all encoding at once: eleven writes here, each
+    /// landing when its own encoding finished, so nothing but timing kept the last list last. (The
+    /// first list has a peer that is slow to encode; in this test's runs it still landed first.)
+    @Test func aBurstOfChangesIsWrittenOnceAndTheLastListWins() async throws {
+        let db = try AppDatabase.makeInMemory()
+        let store = makeStore(db)
+        let traffic = try await PeerRowTraffic(db)
+
+        // Hold the database's writer until the burst is in.
+        let (held, holding) = AsyncStream<Void>.makeStream()
+        let release = DispatchSemaphore(value: 0)
+        let blocker = Task.detached {
+            try await db.write { _ in
+                holding.yield()
+                release.wait()
+            }
+        }
+        for await _ in held { break }
+
+        let slow = peer(0x0A, handled: Set((0..<20_000).map(id)))
+        await store.send(.node(.delegate(.peersChanged([slow, peer(0x0B)]))))
+        var last: [PNPeerTable.Peer] = []
+        for n in 1...10 {
+            last = [peer(0x0A), peer(0x0B, handled: Set((1...n).map(id)))]
+            await store.send(.node(.delegate(.peersChanged(last))))
+        }
+        release.signal()
+        try await blocker.value
+        await store.finish(timeout: .seconds(60))
+
+        #expect(try storedPeers(db) == last, "the last list is what is stored")
+        let written = try traffic.written()
+        #expect(written.filter { $0 == hex(0x0B) }.count == 2,
+                "eleven lists, two writes of the peer that changed in each: \(written)")
+    }
+
+    /// A write fails (the disk is full, say). The next change, though it is about another peer,
+    /// leaves the store holding the whole list: the peer whose write failed is not lost.
+    @Test func aFailedWriteIsMadeGoodByTheNext() async throws {
+        let db = try AppDatabase.makeInMemory()
+        let store = makeStore(db)
+        let a = peer(0x0A), b = peer(0x0B)
+        await store.send(.node(.delegate(.peersChanged([a, b]))))
+        await store.finish()
+
+        try await db.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER diskFull BEFORE INSERT ON pnPeerRows
+                BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END
+                """)
+        }
+        let a2 = peer(0x0A, handled: [id(1)])
+        // The effect reports the error it could not handle, as every effect here does.
+        await withKnownIssue {
+            await store.send(.node(.delegate(.peersChanged([a2, b]))))
+            await store.finish()
+        }
+        #expect(try storedPeers(db) == [a, b], "the failed write left the rows as they were")
+        try await db.write { try $0.execute(sql: "DROP TRIGGER diskFull") }
+
+        let b2 = peer(0x0B, handled: [id(2)])
+        await store.send(.node(.delegate(.peersChanged([a2, b2]))))
+        await store.finish()
+        #expect(try storedPeers(db) == [a2, b2])
+    }
+
     @Test func peerRoundTripsThroughTheRowBlob() throws {
         let when = Date(timeIntervalSince1970: 1_700_000_123.456)
         let announce = PNAnnounce(timebase: 1_700_000_000, nodeState: true, perTransferLimit: 256_000,
@@ -270,6 +472,53 @@ struct PropagationPeeringTests {
         }
         #expect(PNPeerCodec.encode(full) == PNPeerCodec.encode(full))
         #expect(PNPeerCodec.decode(Data([0xC1, 0x00])) == nil)
+    }
+
+    /// A row lists its peer's ids in byte order, whatever order the set gives them in, so equal
+    /// peers make equal rows and a row written by one build compares equal to another build's. The
+    /// codec sorts on each id's first eight bytes; the cases that alone would get wrong are here:
+    /// ids that share their first eight bytes, an id that is the start of another, ids shorter than
+    /// eight bytes, and bytes above 0x7F.
+    @Test func aRowListsItsPeersIdsInByteOrder() throws {
+        let shared = Data(repeating: 0xCD, count: 8)
+        var ordered: [Data] = [
+            Data(),
+            Data([0x00]),
+            Data([0x01]),
+            Data([0x01, 0x00]),
+            Data([0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+            Data([0x01, 0x00, 0x05]),
+            Data([0x02]),
+            Data([0x7F]) + Data(repeating: 0xFF, count: 31),
+            Data([0x80]) + Data(repeating: 0x00, count: 31),
+        ]
+        // 200 ids alike in their first eight bytes: only the bytes after decide.
+        for i in 0..<200 {
+            ordered.append(shared + Data([UInt8(i / 16), UInt8(i % 16)]) + Data(repeating: UInt8(255 - i), count: 22))
+        }
+        ordered.append(shared + Data(repeating: 0xFF, count: 24))
+        ordered.append(Data(repeating: 0xFF, count: 32))
+        // The fixture is in byte order, by the plain comparison.
+        #expect(ordered == ordered.sorted { $0.lexicographicallyPrecedes($1) })
+        #expect(Set(ordered).count == ordered.count)
+
+        func ids(_ field: String, in blob: Data) throws -> [Data] {
+            guard case let .map(pairs)? = MsgPack.decodeValue(blob),
+                  case let .array(items)? = pairs.first(where: { $0.key == field })?.value
+            else { throw CancellationError() }
+            return try items.map {
+                guard case let .bin(id) = $0 else { throw CancellationError() }
+                return id
+            }
+        }
+        var peer = PNPeerTable.Peer(destinationHash: Data(repeating: 9, count: 16))
+        peer.handled = Set(ordered)
+        peer.unhandled = Set(ordered.reversed().dropFirst(3))
+        let blob = PNPeerCodec.encode(peer)
+        let handled = try ids("handled", in: blob), unhandled = try ids("unhandled", in: blob)
+        #expect(handled == ordered)
+        #expect(unhandled == Array(ordered.dropLast(3)))
+        #expect(PNPeerCodec.decode(blob) == peer)
     }
 
     // MARK: Settings

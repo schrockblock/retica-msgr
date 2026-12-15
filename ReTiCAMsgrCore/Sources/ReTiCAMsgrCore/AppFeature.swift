@@ -494,6 +494,17 @@ public struct AppFeature {
         /// The launch read failed, so what is stored is unknown: for the rest of the session
         /// `peersChanged` upserts and never deletes stored peer rows.
         var peerReadFailed = false
+        /// A write of the stored peer rows is out. They are written one list at a time, so a later
+        /// list never lands before an earlier one and a burst of changes costs one more write, not
+        /// one each. Session-only.
+        var peerWriteOut = false
+        /// The latest `peersChanged` list that arrived while a write was out: written when that one
+        /// ends. Session-only.
+        var peersAwaitingWrite: [PNPeerTable.Peer]?
+        /// The list the stored peer rows were last written from, so the next write tells which peers
+        /// changed without reading the rows back or encoding the rest. Nil when what is stored is
+        /// not known: before the first write of a run and after one that failed. Session-only.
+        var peersStored: [PNPeerTable.Peer]?
         @Shared(.appStorage("displayName")) public var displayName: String = ""
         /// The announce governor's memory, saved on every change and handed back at launch
         /// (`AnnounceGovernorSettings`): JSON of `[String: SavedFullAnnounce]` by interface id.
@@ -1132,11 +1143,16 @@ public struct AppFeature {
         /// in the attachment bar and give the caption back. Internal.
         case attachmentSendFailed(draft: String)
         /// The propagation store read (once, when node mode first starts): the stored entries and the
-        /// persisted peers, handed to the library in one `.node(.rehydrate)` (entries first, peers
-        /// pruned to them).
-        case rehydratePropagationStore(entries: [Data], peers: [PNPeerTable.Peer])
+        /// persisted peers, built into the node's `Restore` away from the main thread and handed to
+        /// the library in one `.node(.restore)` (entries first, peers pruned to them). No stamp is
+        /// validated here; rows without a stamp value follow in `.node(.restoreBackfilled)`
+        /// (`PropagationRestore`).
+        case rehydratePropagationStore(LXMFServiceNode.Restore)
         /// The read of stored entries and peers failed: peer writes become upsert-only.
         case propagationReadFailed
+        /// A write of the stored peer rows ended: with the list it stored, or nil when it failed.
+        /// Internal.
+        case peersWritten([PNPeerTable.Peer]?)
         case setAutopeer(Bool)
         case addStaticPeer(String)
         case removeStaticPeer(String)
@@ -3751,11 +3767,14 @@ public struct AppFeature {
                 })
 
             case let .node(.delegate(.messagesStored(entries))):
+                // The store's own received time and stamp value go with the bytes: a launch hands
+                // both back as they are, so it validates no stamp again (`PropagationRestore`).
                 let rows = entries.map {
                     PropagationEntryRow(transientIdHex: $0.transientId.hexString,
                                         destinationHashHex: $0.destinationHash.hexString,
                                         lxmfData: $0.lxmfData,
-                                        storedAt: date.now)
+                                        storedAt: $0.receivedAt,
+                                        stampValue: $0.stampValue)
                 }
                 return .run { [database] _ in
                     try await database.write { db in
@@ -3777,22 +3796,29 @@ public struct AppFeature {
 
             case let .node(.delegate(.peersChanged(peers))):
                 state.pnPeerCount = peers.count
-                // Encoding is the expensive part (this fires on every peer change): off the reducer.
-                return .run { [database, upsertOnly = state.peerReadFailed] _ in
-                    let rows = PNPeerRow.rows(for: peers)
-                    try await database.write { db in
-                        try PNPeerRow.sync(rows, deletingAbsent: !upsertOnly, in: db)
-                    }
+                // One write at a time. This fires on every change to any peer, and a write encodes
+                // megabytes: a list that arrives while one is out waits, and only the latest waits.
+                guard !state.peerWriteOut else {
+                    state.peersAwaitingWrite = peers
+                    return .none
                 }
+                return writePeersEffect(&state, peers)
+
+            case let .peersWritten(stored):
+                state.peerWriteOut = false
+                state.peersStored = stored
+                guard let next = state.peersAwaitingWrite else { return .none }
+                state.peersAwaitingWrite = nil
+                return writePeersEffect(&state, next)
 
             case .propagationReadFailed:
                 state.peerReadFailed = true
                 return .none
 
-            case let .rehydratePropagationStore(entries, peers):
-                // One library action: entries ingested first, then the peers pruned to them. The
-                // peering settings follow, so they are in place before node mode starts (which the
-                // interface-connected handler sends later).
+            case let .rehydratePropagationStore(restore):
+                // One library action: the stored entries put back first (nothing validated), then
+                // the peers, already pruned to them. The peering settings follow, so they are in
+                // place before node mode starts (which the interface-connected handler sends later).
                 state.awaitingPeeringRehydrate = false
                 // An interface that came up before this ran skipped node mode; start it now, last.
                 // Turned on by the user: start it now in any case, as turning it on always has.
@@ -3801,7 +3827,7 @@ public struct AppFeature {
                     ? .send(.node(.setNodeMode(true))) : .none
                 state.nodeModeStartsAfterRead = false
                 return .concatenate(
-                    .send(.node(.rehydrate(entries: entries, peers: peers))),
+                    .send(.node(.restore(restore))),
                     .send(.node(.setAutopeer(state.autopeerEnabled))),
                     .send(.node(.setStaticPeers(Self.staticPeerSet(state.staticPeerHexes)))),
                     startNodeMode)
@@ -5328,27 +5354,68 @@ extension AppFeature {
         return .send(.node(.client(.endpoint(.transport(.setTableMode(.workingSet))))))
     }
 
+    /// Writes the stored peer rows for a `peersChanged` list and reports with `.peersWritten`.
+    ///
+    /// Encoding is the expensive part (a row holds every id its peer has handled or has still to
+    /// get), so it happens here, off the reducer, and only for the peers that differ from the list
+    /// the rows were last written from (`State.peersStored`). When that list is not known (the
+    /// first write of a run, or the one after a write failed) every peer is encoded and compared
+    /// with the stored rows (`PNPeerRow.sync`). A failed write reports nil before it throws, so the
+    /// next one starts from the stored rows again.
+    func writePeersEffect(_ state: inout State, _ peers: [PNPeerTable.Peer]) -> Effect<Action> {
+        state.peerWriteOut = true
+        return .run { [database, stored = state.peersStored, upsertOnly = state.peerReadFailed] send in
+            do {
+                if let stored {
+                    let changes = PNPeerRow.changes(from: stored, to: peers)
+                    if !changes.isEmpty {
+                        try await database.write { db in
+                            try PNPeerRow.apply(changes, deletingAbsent: !upsertOnly, in: db)
+                        }
+                    }
+                } else {
+                    let rows = PNPeerRow.rows(for: peers)
+                    try await database.write { db in
+                        try PNPeerRow.sync(rows, deletingAbsent: !upsertOnly, in: db)
+                    }
+                }
+            } catch {
+                await send(.peersWritten(nil))
+                throw error
+            }
+            await send(.peersWritten(peers))
+        }
+    }
+
     /// The propagation store's one read a run: the stored entries and the persisted peers, handed to
     /// `.rehydratePropagationStore` (which starts node mode if an interface is up). Node mode waits
     /// for it (`awaitingPeeringRehydrate`).
+    ///
+    /// Nothing here that grows with the stored rows runs on the main thread, and no stamp is
+    /// validated for a row that has its stamp value: `PropagationRestore` reads, decodes and builds
+    /// the node's `Restore` in child tasks, and the reducer applies it. Rows stored before the value
+    /// was kept are then admitted in the same effect, a batch at a time on a few utility-priority
+    /// tasks, each batch written back and sent as one `.restoreBackfilled`. That work happens once
+    /// per such row; node mode does not wait for it, and switching node mode off does not stop it.
     func readPropagationStoreEffect(_ state: inout State) -> Effect<Action> {
         state.propagationStoreRead = true
         state.awaitingPeeringRehydrate = true
+        // The costs the node's store admits at, as a back-filled row is admitted by its rule.
+        let targetStampCost = state.node.pn.store.targetStampCost
+        let stampCostFlexibility = state.node.pn.store.stampCostFlexibility
         return .run { [database] send in
-            // ORDER BY storedAt so eviction during rehydration is deterministic across
-            // launches: the oldest entries are ingested first, matching the order in which
-            // they were originally inserted, so the same entries are evicted at the cap.
-            // A failed read still sends the rehydrate (empty): node mode waits on it.
-            let read = try? await database.read {
-                (try PropagationEntryRow.all.order(by: \.storedAt).fetchAll($0),
-                 try PNPeerRow.all.order(by: \.position).fetchAll($0))
-            }
+            // A failed read still sends the restore (empty): node mode waits on it.
+            let read = try? await PropagationRestore.read(database)
             // The stored peers are unknown, not absent: later writes must not delete them.
             if read == nil { await send(.propagationReadFailed) }
-            let (rows, peerRows): ([PropagationEntryRow], [PNPeerRow]) = read ?? ([], [])
-            await send(.rehydratePropagationStore(
-                entries: rows.map(\.lxmfData),
-                peers: peerRows.compactMap { PNPeerCodec.decode($0.blob) }))
+            let plan = await PropagationRestore.plan(read ?? PropagationRestore.Stored())
+            await send(.rehydratePropagationStore(plan.restore))
+            await PropagationRestore.backfill(plan.unvalued, database: database, admit: { row in
+                PropagationRestore.admit(row, targetStampCost: targetStampCost,
+                                         stampCostFlexibility: stampCostFlexibility)
+            }, joined: { entries, refused in
+                await send(.node(.restoreBackfilled(entries, refused: refused)))
+            })
         }
     }
 }

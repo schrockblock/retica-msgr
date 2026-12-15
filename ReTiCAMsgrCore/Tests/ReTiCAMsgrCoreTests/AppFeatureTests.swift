@@ -1057,14 +1057,19 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
 
 // MARK: - Propagation persistence (Task 7)
 
-/// Ingested entries are mirrored to the database so they survive relaunch.
+/// Ingested entries are mirrored to the database so they survive relaunch, with the stamp value
+/// and the received time the store recorded: a launch hands both back instead of validating the
+/// stamp again. The received time is not the test's clock (1700000000), so a row stamped with
+/// "now" fails here.
 @MainActor @Test func storedPropagationEntriesArePersisted() async throws {
     let db = try AppDatabase.makeInMemory()
     let store = makeStore(db, identity: Identity())
     let tid = Data(repeating: 0x11, count: 32)
     let dest = Data(repeating: 0xAA, count: 16)
     let bytes = dest + Data("payload".utf8)
-    let entry = PropagationStore.Entry(transientId: tid, destinationHash: dest, lxmfData: bytes)
+    let received = Date(timeIntervalSince1970: 1699990000.25)
+    let entry = PropagationStore.Entry(transientId: tid, destinationHash: dest, lxmfData: bytes,
+                                       stampValue: 17.5, receivedAt: received)
 
     await store.send(.node(.delegate(.messagesStored(entries: [entry]))))
     try await Task.sleep(nanoseconds: 50_000_000)
@@ -1073,6 +1078,8 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     #expect(rows.count == 1)
     #expect(rows[0].transientIdHex == tid.hexString)
     #expect(rows[0].lxmfData == bytes)
+    #expect(rows[0].stampValue == 17.5)
+    #expect(rows[0].storedAt == received)
 }
 
 /// Purged entries are deleted from the mirror, so the database cannot drift from the store.
@@ -1093,10 +1100,12 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     #expect(rows.isEmpty)
 }
 
-/// The `onLaunch` rehydration fetch orders by `storedAt` (Important-1) so that when the store evicts
-/// over its cap it removes the oldest entries deterministically — the same entries each launch.
-/// Verification: seed two entries with different `storedAt`, confirm the `rehydratePropagationStore`
-/// action carries them oldest-first.
+/// The launch restore puts entries back oldest first by `storedAt` (Important-1), so that when the
+/// store evicts over its cap it removes the oldest entries deterministically — the same entries
+/// each launch — and each entry's received time is its `storedAt`, not the time of the launch.
+/// Rows stored at one time (the entries of one container) keep the order they were written in.
+/// Verification: seed two entries with different `storedAt`, newer first, then two at one later
+/// time; the restored store lists all four oldest-first.
 @MainActor @Test func propagationRehydrateUsesStoredAtOrder() async throws {
     let db = try AppDatabase.makeInMemory()
     // Stage 3: the propagation store is read only for node mode.
@@ -1109,33 +1118,34 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     let tidA = Data(repeating: 0x11, count: 32)
     let tidB = Data(repeating: 0x22, count: 32)
 
-    // Seed in reverse order (B first / newer storedAt, A second / older storedAt) so a naive
-    // "fetch all, no ORDER BY" would return B before A and the test would catch the regression.
+    // Two more at one later time, written D then C: the order they keep. (C's id sorts first.)
+    let tidC = Data(repeating: 0x33, count: 32)
+    let tidD = Data(repeating: 0x44, count: 32)
+    let older = Date(timeIntervalSince1970: 1700000001.0)
+    let newer = Date(timeIntervalSince1970: 1700000002.0)
+    let newest = Date(timeIntervalSince1970: 1700000003.0)
+
+    // Seed in reverse order (B first / newer storedAt, A second / older storedAt) so a restore in
+    // "fetch all, no ORDER BY" order that ignored `storedAt` would put B before A.
     try await db.write { db in
-        try PropagationEntryRow.insert {
-            PropagationEntryRow(transientIdHex: tidB.hexString,
-                                destinationHashHex: destB.hexString,
-                                lxmfData: bytesB,
-                                storedAt: Date(timeIntervalSince1970: 1700000002.0))  // newer
-        }.execute(db)
-        try PropagationEntryRow.insert {
-            PropagationEntryRow(transientIdHex: tidA.hexString,
-                                destinationHashHex: destA.hexString,
-                                lxmfData: bytesA,
-                                storedAt: Date(timeIntervalSince1970: 1700000001.0))  // older
-        }.execute(db)
+        for (tid, dest, bytes, at) in [(tidB, destB, bytesB, newer), (tidA, destA, bytesA, older),
+                                       (tidD, destB, bytesB, newest), (tidC, destA, bytesA, newest)] {
+            try PropagationEntryRow.insert {
+                PropagationEntryRow(transientIdHex: tid.hexString, destinationHashHex: dest.hexString,
+                                    lxmfData: bytes, storedAt: at, stampValue: 16)
+            }.execute(db)
+        }
     }
 
     await store.send(.onLaunch)
-    var receivedData: [Data] = []
     // After the full tables have loaded (node mode).
-    await store.receive({ action in
-        if case let .rehydratePropagationStore(data, _) = action { receivedData = data; return true }
-        return false
-    }, timeout: .seconds(10))
-    // Oldest first (storedAt=1700000001 < 1700000002), so bytesA must precede bytesB.
-    #expect(receivedData.first == bytesA, "Expected older entry first")
-    #expect(receivedData.last == bytesB, "Expected newer entry last")
+    await store.receive({ if case .node(.restore) = $0 { return true }; return false }, timeout: .seconds(10))
+    // Oldest first (storedAt=1700000001 < 1700000002), so A precedes B; then D and C as written.
+    let restored = store.state.node.pn.store
+    #expect(restored.transientIds == [tidA, tidB, tidD, tidC])
+    #expect(restored.entries(forTransientIds: [tidA, tidB, tidD, tidC]).map(\.receivedAt)
+            == [older, newer, newest, newest])
+    #expect(restored.entries(forDestination: destA).map(\.lxmfData) == [bytesA, bytesA])
 }
 
 /// On launch the persisted backlog is restored into the in-memory store, so the node serves it again.
@@ -1181,10 +1191,14 @@ private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
     // Wait for the rehydration action (after the full tables, node mode) to be dispatched and processed.
     await store.receive({ if case .rehydratePropagationStore = $0 { return true }; return false },
                         timeout: .seconds(10))
-    // Drain any remaining in-flight effects from the ingestContainer dispatch.
-    try await Task.sleep(nanoseconds: 50_000_000)
-    await store.skipReceivedActions(strict: false)
+    // The row was written without a stamp value (as every row was before the column existed), so
+    // it joins the store once the launch's back-fill has admitted it.
+    await store.receive({ if case .node(.restoreBackfilled) = $0 { return true }; return false },
+                        timeout: .seconds(10))
     #expect(store.state.node.pn.store.contains(transientId: tid))
+    // With the time it was stored at, not the time of this launch.
+    #expect(store.state.node.pn.store.entries(forTransientIds: [tid]).map(\.receivedAt)
+            == [Date(timeIntervalSince1970: 1700000000.5)])
 }
 
 // MARK: - Dedup durability (Task 3)

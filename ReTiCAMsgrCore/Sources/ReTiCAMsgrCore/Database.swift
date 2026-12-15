@@ -400,6 +400,14 @@ public enum AppDatabase {
             try db.create(index: "knownDestinationRows_lastHeard", on: "knownDestinationRows",
                           columns: ["lastHeard"])
         }
+        m.registerMigration("addPropagationEntryStampValue") { db in
+            // The stamp value the store recorded when it accepted the entry, kept so a launch puts
+            // the entry back without validating its stamp again (see PropagationEntryRow). Additive:
+            // rows stored before this have NULL, and the launch's back-fill sets each one once.
+            try db.alter(table: "propagationEntryRows") { t in
+                t.add(column: "stampValue", .double)
+            }
+        }
         return m
     }
 
