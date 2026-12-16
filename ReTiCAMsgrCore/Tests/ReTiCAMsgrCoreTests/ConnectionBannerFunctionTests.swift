@@ -222,11 +222,19 @@ private func chat(connectedAt: TimeInterval? = 0) -> AppFeature.State {
         #expect(s.conversationBanner(now: at(30), conversationOpenedAt: t0) == .noNetwork)
     }
 
-    @Test func aDisconnectedUserSeesNoHubBannerButStillTheRouteOne() {
+    @Test func aDisconnectedUserSeesNoBannerAtAll() {
         var s = chat()
         s.disconnectedByUser = true
-        // Spec: the hub banner is off; the route banner follows its own rule (needs an interface up).
-        #expect(s.conversationBanner(now: at(3), conversationOpenedAt: t0) == .findingRoute("aabb…99"))
+        // A radio can report offline late, so connectedSince may still be set after Disconnect.
+        #expect(s.conversationBanner(now: at(3), conversationOpenedAt: t0) == nil)
+        #expect(s.conversationBanner(now: at(30), conversationOpenedAt: t0) == nil)
+    }
+
+    @Test func greenConsidersOnlyHubsThatAreOnlineNow() {
+        var s = online(offWiFi: false)
+        s.node.client.endpoint.tcpClients.append(slot(hubB, .connecting))
+        s.hubOnline[hubB] = HubOnline(at: at(0), offWiFi: true)
+        #expect(s.hubBanner(now: at(1)) == nil)
     }
 
     @Test func peerNameIsTheDisplayNameWhenKnown() {

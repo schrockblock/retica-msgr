@@ -56,7 +56,7 @@ extension AppFeature.State {
         if slots.isEmpty { return nil }
         if slots.contains(where: { $0.interface.status == .online }) {
             let recent = hubOnline.contains { id, online in
-                slots[id: id] != nil && online.offWiFi
+                slots[id: id]?.interface.status == .online && online.offWiFi
                     && now.timeIntervalSince(online.at) < ConnectionBanner.cellularNoticeFor
             }
             return recent ? .connectedOverCellular : nil
@@ -74,6 +74,7 @@ extension AppFeature.State {
     /// The banner for the open conversation: the hub banner, else a route banner (states 6-7).
     /// `conversationOpenedAt`: when the conversation appeared on screen.
     public func conversationBanner(now: Date, conversationOpenedAt: Date) -> ConnectionBanner? {
+        if disconnectedByUser { return nil }
         if let hub = hubBanner(now: now) { return hub }
         let gateOpen = openConversationKind == .group
             ? anyGroupMemberReachable
@@ -90,6 +91,6 @@ extension AppFeature.State {
         if openConversationKind == .group { return openGroup?.name ?? "Group" }
         if let name = openPeerDisplayName { return name }
         guard let hex = openPeerHex else { return "Chat" }
-        return hex.count > 8 ? "\(hex.prefix(4))…\(hex.suffix(2))" : hex
+        return shortHexForReport(hex)
     }
 }
