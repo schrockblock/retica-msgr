@@ -232,6 +232,8 @@ public struct AppFeature {
         /// before it was left by a previous run: ReTiCA held it in memory only, so nothing will
         /// ever settle it. Session-only.
         public var launchedAt: Date? = nil
+        /// The network the device's default route goes over, from the path monitor. Session-only.
+        public var network: NetworkType = .unknown
         /// Whether this launch's orphans were resent: done once, on the first `interfaceConnected`
         /// after `onLaunch`, or on the next one if that rebuild threw. Session-only.
         public var orphansResent = false
@@ -905,6 +907,8 @@ public struct AppFeature {
         /// `reannounceInterval` has passed since launch or the last tick: announce again, so a
         /// hub that lost an earlier announce gets another without a relaunch.
         case reannounceDue
+        /// The path monitor reported this network.
+        case networkChanged(NetworkType)
         /// `propagationSyncInterval` has passed on the periodic sync timer of `generation`: sync
         /// from the propagation node unless a sync is already under way. Internal.
         case periodicSyncDue(generation: Int)
@@ -1235,6 +1239,8 @@ public struct AppFeature {
         case backgroundDeadline
         /// The periodic re-announce ticker, armed at launch for the life of the store.
         case reannounce
+        /// The subscription to the path monitor's reports, armed at launch for the life of the store.
+        case networkUpdates
         /// The periodic sync timer of one generation (`periodicSyncEffect`). Per generation, so a
         /// stale timer can be cancelled by its own tick even if a stop raced its start.
         case periodicSync(Int)
@@ -1498,6 +1504,12 @@ public struct AppFeature {
                     }
                 }
                 .cancellable(id: CancelID.reannounce, cancelInFlight: true)
+                let networkUpdates: Effect<Action> = .run { [networkPath] send in
+                    for await type in networkPath.updates() {
+                        await send(.networkChanged(type))
+                    }
+                }
+                .cancellable(id: CancelID.networkUpdates, cancelInFlight: true)
                 // Stored destination rows past their cut-offs are deleted at launch (before the
                 // working set's load below) and then every `destinationExpiryInterval` while the app runs.
                 let destinationExpiry: Effect<Action> = .run { [clock, date, destinationStore] _ in
@@ -1510,7 +1522,7 @@ public struct AppFeature {
                 // working set's rows are in state by then), and the modes wait for them.
                 let fullTables: Effect<Action> = state.awaitingFullTables
                     ? .send(.node(.client(.endpoint(.transport(.setTableMode(.full)))))) : .none
-                return .merge(reannounce, destinationExpiry, .concatenate(
+                return .merge(reannounce, networkUpdates, destinationExpiry, .concatenate(
                     // Normal mode first (stage 3): state holds the working set's rows only, and an
                     // announce for anyone else goes to the store.
                     .send(.node(.client(.endpoint(.transport(.setTableMode(.workingSet)))))),
@@ -3642,6 +3654,10 @@ public struct AppFeature {
                         ?? "\nSTORED ROWS\n  (the database could not be read)\n"
                     reply.deliver(head + stored)
                 }
+
+            case let .networkChanged(type):
+                state.network = type
+                return .none
 
             case .reannounceDue:
                 return .send(.node(.client(.announceDelivery)))

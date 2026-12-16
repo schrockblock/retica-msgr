@@ -50,14 +50,20 @@ public enum NetworkType: String, Codable, Equatable, Sendable {
 /// the process; tests set what it reports.
 public struct NetworkPathClient: Sendable {
     public var current: @Sendable () -> NetworkType
+    /// Every report of the monitor, the current value first if one is known. A test value finishes at once.
+    public var updates: @Sendable () -> AsyncStream<NetworkType>
 
-    public init(current: @escaping @Sendable () -> NetworkType) {
+    public init(
+        current: @escaping @Sendable () -> NetworkType,
+        updates: @escaping @Sendable () -> AsyncStream<NetworkType> = { AsyncStream { $0.finish() } }
+    ) {
         self.current = current
+        self.updates = updates
     }
 
     /// What `tracker` was last told; `unknown` until it is told anything.
     public static func tracking(_ tracker: NetworkPathTracker) -> NetworkPathClient {
-        NetworkPathClient(current: { tracker.current })
+        NetworkPathClient(current: { tracker.current }, updates: { tracker.updates() })
     }
 
     /// Starts the live path monitor now (the app calls this at start, before `.onLaunch`), so its
@@ -70,14 +76,40 @@ public struct NetworkPathClient: Sendable {
 /// The latest network a path monitor reported. Before the first report it reads `unknown`: a
 /// monitor's own `currentPath` at that point is not a reading of the network.
 public final class NetworkPathTracker: Sendable {
-    private let latest = LockIsolated<NetworkType?>(nil)
+    private struct Guarded {
+        var latest: NetworkType?
+        var nextID = 0
+        var continuations: [Int: AsyncStream<NetworkType>.Continuation] = [:]
+    }
+    private let guarded = LockIsolated(Guarded())
 
     public init() {}
 
-    /// The monitor reported `type`.
-    public func update(_ type: NetworkType) { latest.setValue(type) }
+    /// The monitor reported `type`: kept, and yielded to every open `updates()` stream.
+    public func update(_ type: NetworkType) {
+        let targets = guarded.withValue { g -> [AsyncStream<NetworkType>.Continuation] in
+            g.latest = type
+            return Array(g.continuations.values)
+        }
+        for continuation in targets { continuation.yield(type) }
+    }
 
-    public var current: NetworkType { latest.value ?? .unknown }
+    /// A stream of every report from now on, starting with the current value if one is known.
+    public func updates() -> AsyncStream<NetworkType> {
+        AsyncStream { continuation in
+            let id = guarded.withValue { g -> Int in
+                g.nextID += 1
+                g.continuations[g.nextID] = continuation
+                if let latest = g.latest { continuation.yield(latest) }
+                return g.nextID
+            }
+            continuation.onTermination = { [guarded] _ in
+                guarded.withValue { $0.continuations[id] = nil }
+            }
+        }
+    }
+
+    public var current: NetworkType { guarded.value.latest ?? .unknown }
 }
 
 /// One `NWPathMonitor`, started on first use (`NetworkPathClient.startLiveMonitor`), feeding a
@@ -95,7 +127,9 @@ private final class LivePathMonitor: @unchecked Sendable {
 }
 
 extension NetworkPathClient: DependencyKey {
-    public static let liveValue = NetworkPathClient(current: { LivePathMonitor.shared.tracker.current })
+    public static let liveValue = NetworkPathClient(
+        current: { LivePathMonitor.shared.tracker.current },
+        updates: { LivePathMonitor.shared.tracker.updates() })
     public static let testValue = NetworkPathClient(current: { .other })
 }
 
