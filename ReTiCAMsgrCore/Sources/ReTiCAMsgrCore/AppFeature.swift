@@ -177,6 +177,12 @@ public struct AppFeature {
         /// The serial of the dial that just came up on each TCP slot, until the slot's next dial
         /// or drop: `TCPEvent.path` follows `.connected` and says where that connection runs.
         var lastOnlineDial: [InterfaceID: Int] = [:]
+        /// Per TCP node: the dials since it was last online (the connection banner's facts).
+        public var hubAttempts: [InterfaceID: HubAttempt] = [:]
+        /// Per TCP node: when it came up, and whether over a connection kept off Wi-Fi.
+        public var hubOnline: [InterfaceID: HubOnline] = [:]
+        /// When `connectedInterfaces` last went from empty to non-empty; nil while it is empty.
+        public var connectedSince: Date? = nil
         /// When a radio going down last re-announced us over TCP (`radioDownAnnounceInterval`).
         var lastRadioDownAnnounceAt: Date? = nil
         /// Set when the BLE adapter is terminally unavailable (permission denied / no radio); drives
@@ -232,6 +238,8 @@ public struct AppFeature {
         /// before it was left by a previous run: ReTiCA held it in memory only, so nothing will
         /// ever settle it. Session-only.
         public var launchedAt: Date? = nil
+        /// The network the device's default route goes over, from the path monitor. Session-only.
+        public var network: NetworkType = .unknown
         /// Whether this launch's orphans were resent: done once, on the first `interfaceConnected`
         /// after `onLaunch`, or on the next one if that rebuild threw. Session-only.
         public var orphansResent = false
@@ -905,6 +913,8 @@ public struct AppFeature {
         /// `reannounceInterval` has passed since launch or the last tick: announce again, so a
         /// hub that lost an earlier announce gets another without a relaunch.
         case reannounceDue
+        /// The path monitor reported this network.
+        case networkChanged(NetworkType)
         /// `propagationSyncInterval` has passed on the periodic sync timer of `generation`: sync
         /// from the propagation node unless a sync is already under way. Internal.
         case periodicSyncDue(generation: Int)
@@ -1235,6 +1245,8 @@ public struct AppFeature {
         case backgroundDeadline
         /// The periodic re-announce ticker, armed at launch for the life of the store.
         case reannounce
+        /// The subscription to the path monitor's reports, armed at launch for the life of the store.
+        case networkUpdates
         /// The periodic sync timer of one generation (`periodicSyncEffect`). Per generation, so a
         /// stale timer can be cancelled by its own tick even if a stop raced its start.
         case periodicSync(Int)
@@ -1404,6 +1416,7 @@ public struct AppFeature {
         // reached a slot (its status is already the new one) to their outcomes.
         Reduce { state, action in
             reduceDialHistory(&state, action)
+            reduceHubAttempts(&state, action)
             return .none
         }
         // A verified message writes its sender's rows now, alongside the message's own write, so a
@@ -1498,6 +1511,12 @@ public struct AppFeature {
                     }
                 }
                 .cancellable(id: CancelID.reannounce, cancelInFlight: true)
+                let networkUpdates: Effect<Action> = .run { [networkPath] send in
+                    for await type in networkPath.updates() {
+                        await send(.networkChanged(type))
+                    }
+                }
+                .cancellable(id: CancelID.networkUpdates, cancelInFlight: true)
                 // Stored destination rows past their cut-offs are deleted at launch (before the
                 // working set's load below) and then every `destinationExpiryInterval` while the app runs.
                 let destinationExpiry: Effect<Action> = .run { [clock, date, destinationStore] _ in
@@ -1510,7 +1529,7 @@ public struct AppFeature {
                 // working set's rows are in state by then), and the modes wait for them.
                 let fullTables: Effect<Action> = state.awaitingFullTables
                     ? .send(.node(.client(.endpoint(.transport(.setTableMode(.full)))))) : .none
-                return .merge(reannounce, destinationExpiry, .concatenate(
+                return .merge(reannounce, networkUpdates, destinationExpiry, .concatenate(
                     // Normal mode first (stage 3): state holds the working set's rows only, and an
                     // announce for anyone else goes to the store.
                     .send(.node(.client(.endpoint(.transport(.setTableMode(.workingSet)))))),
@@ -1974,6 +1993,7 @@ public struct AppFeature {
                 // Per-interface tracking (A4): record WHICH interface came up. TCP client, each
                 // accepted server connection, and each BLE peer all surface here with a distinct
                 // InterfaceID. The app is `.connected` while any interface is up.
+                if state.connectedInterfaces.isEmpty { state.connectedSince = date.now }
                 state.connectedInterfaces.insert(interfaceID)
                 state.connection = .connected
                 // Admit to the Send gate (`reachablePeers`) every peer of interest whose persisted path
@@ -2086,6 +2106,7 @@ public struct AppFeature {
                 // (the last interface departed) does the app become `.disconnected`.
                 let departed = state.connectedInterfaces.remove(interfaceID) != nil
                 state.connection = state.connectedInterfaces.isEmpty ? .disconnected : .connected
+                if state.connectedInterfaces.isEmpty { state.connectedSince = nil }
                 // The last interface of any kind gone: hold outbound until one connects, in the
                 // foreground too. Nothing can carry an attempt now, and spending them would end a
                 // message "stored" or "failed" during an outage the redial is about to end. The
@@ -3642,6 +3663,10 @@ public struct AppFeature {
                         ?? "\nSTORED ROWS\n  (the database could not be read)\n"
                     reply.deliver(head + stored)
                 }
+
+            case let .networkChanged(type):
+                state.network = type
+                return .none
 
             case .reannounceDue:
                 return .send(.node(.client(.announceDelivery)))

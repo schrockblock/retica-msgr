@@ -100,6 +100,10 @@ struct ConversationListView: View {
             }
             // A larger message on its way in, from anyone (the sender isn't known yet).
             .incomingDownloadBanner(store.incomingDownloadFraction)
+            // Under the navigation bar, above the list: the hub's connection status.
+            .safeAreaInset(edge: .top, spacing: 0) {
+                ConnectionBannerHost { now in store.state.hubBanner(now: now) }
+            }
             // Floats over the list, which scrolls beneath it and comes to rest above it.
             .safeAreaInset(edge: .bottom, spacing: 0) { newChatButton }
             .navigationTitle("Chats")

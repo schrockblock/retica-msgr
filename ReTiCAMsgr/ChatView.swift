@@ -69,6 +69,9 @@ struct ChatView: View {
     @State private var nearBottom = true
     /// Messages that arrived below the reader while they were scrolled up; drives the jump button.
     @State private var unseenCount = 0
+    /// When this conversation appeared on screen; the route banner waits from here.
+    @State private var conversationOpenedAt = Date()
+    @Environment(\.scenePhase) private var scenePhase
 
     private var isGroup: Bool { store.openConversationKind == .group }
 
@@ -96,6 +99,9 @@ struct ChatView: View {
             ? Set(thread.indices.filter { thread.showsSenderAvatar(at: $0) }.map { thread[$0].id })
             : []
         VStack(spacing: 0) {
+            ConnectionBannerHost { now in
+                store.state.conversationBanner(now: now, conversationOpenedAt: conversationOpenedAt)
+            }
             ScrollViewReader { proxy in
                 List {
                     // One section per day: a plain List pins each section's header, so the day of the
@@ -315,7 +321,16 @@ struct ChatView: View {
             }
         }
         // Amendment A11: a message is "viewed" only while this screen is actually showing.
-        .onAppear { store.send(.chatAppeared) }
+        .onAppear {
+            conversationOpenedAt = Date()
+            store.send(.chatAppeared)
+        }
+        // Another conversation opened without a new appearance (`startConversation`, a link).
+        .onChange(of: store.openPeerHex) { conversationOpenedAt = Date() }
+        // A chat left open across a long background starts the route wait again.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { conversationOpenedAt = Date() }
+        }
         .onDisappear { store.send(.chatDisappeared) }
         .incomingDownloadBanner(store.incomingDownloadFraction)
         .toolbar {
