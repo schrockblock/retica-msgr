@@ -49,7 +49,8 @@ private func bannerStore(networkPath: NetworkPathClient) -> TestStoreOf<AppFeatu
         #expect(store.state.network == .wifi)
     }
 
-    @Test func launchFollowsTheNetwork() async {
+    @Test(.timeLimit(.minutes(1)))
+    func launchFollowsTheNetwork() async {
         let store = bannerStore(networkPath: NetworkPathClient(
             current: { .wifi },
             updates: { AsyncStream { c in c.yield(.wifi); c.yield(.noNetwork); c.finish() } }))
@@ -60,14 +61,57 @@ private func bannerStore(networkPath: NetworkPathClient) -> TestStoreOf<AppFeatu
         await store.finish()
     }
 
-    @Test func theTrackerYieldsEveryReportAfterTheCurrentOne() async {
+    @Test(.timeLimit(.minutes(1)))
+    func theTrackerYieldsEveryReportAfterTheCurrentOne() async {
         let tracker = NetworkPathTracker()
         tracker.update(.cellular)
-        var stream = tracker.updates().makeAsyncIterator()
-        #expect(await stream.next() == .cellular)
+        let stream = tracker.updates()
         tracker.update(.wifi)
         tracker.update(.noNetwork)
-        #expect(await stream.next() == .wifi)
-        #expect(await stream.next() == .noNetwork)
+        // Whatever arrives within the wait: a missing report fails the test instead of hanging it.
+        let got = await firstElements(of: stream, count: 3)
+        #expect(got == [.cellular, .wifi, .noNetwork])
     }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aCancelledStreamIsRemovedFromTheTracker() async {
+        let tracker = NetworkPathTracker()
+        let reader = Task { for await _ in tracker.updates() {} }
+        #expect(await eventually { tracker.subscriberCount == 1 })
+        reader.cancel()
+        #expect(await eventually { tracker.subscriberCount == 0 })
+    }
+}
+
+/// The first `count` elements of `stream`, or fewer if they do not arrive within `seconds`.
+private func firstElements(of stream: AsyncStream<NetworkType>, count: Int,
+                           seconds: Int = 2) async -> [NetworkType] {
+    await withTaskGroup(of: [NetworkType]?.self) { group in
+        group.addTask {
+            var out: [NetworkType] = []
+            for await element in stream {
+                out.append(element)
+                if out.count == count { break }
+            }
+            return out
+        }
+        group.addTask {
+            try? await Task.sleep(for: .seconds(seconds))
+            return nil
+        }
+        var result: [NetworkType] = []
+        // The first task to finish decides: the reader's list, or nil on the timeout.
+        if let first = await group.next() { result = first ?? [] }
+        group.cancelAll()
+        return result
+    }
+}
+
+/// Polls `condition` for up to `seconds`; true as soon as it holds.
+private func eventually(seconds: Int = 2, _ condition: @Sendable () -> Bool) async -> Bool {
+    for _ in 0..<(seconds * 100) {
+        if condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return condition()
 }

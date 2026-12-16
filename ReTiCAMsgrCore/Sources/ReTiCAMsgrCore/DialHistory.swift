@@ -110,6 +110,9 @@ public final class NetworkPathTracker: Sendable {
     }
 
     public var current: NetworkType { guarded.value.latest ?? .unknown }
+
+    /// How many `updates()` streams are open. For tests.
+    var subscriberCount: Int { guarded.value.continuations.count }
 }
 
 /// One `NWPathMonitor`, started on first use (`NetworkPathClient.startLiveMonitor`), feeding a
