@@ -59,9 +59,9 @@ private func chat(connectedAt: TimeInterval? = 0) -> AppFeature.State {
     @Test func copyIsPinnedVerbatim() {
         let rows: [(ConnectionBanner, String, String?, Bool)] = [
             (.connecting, "Connecting to the hub…", nil, true),
-            (.switchingToCellular, "This Wi-Fi is blocking the hub. Switching to cellular…", nil, true),
+            (.switchingToCellular, "Can't reach the hub over this Wi-Fi. Trying cellular…", nil, true),
             (.connectedOverCellular, "Connected over cellular",
-             "This Wi-Fi blocks Reticulum, so messages use cellular data.", false),
+             "The hub isn't reachable over this Wi-Fi, so messages use cellular data.", false),
             (.cantReachHub, "Can't reach the hub. Retrying…",
              "Check that Wi-Fi or cellular data is on for ReTiCAMsgr.", true),
             (.noNetwork, "No network", "Messages will send when you're back online.", false),

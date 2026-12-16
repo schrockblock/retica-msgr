@@ -26,8 +26,8 @@ is online, except state 3.
 | # | Colour | Title | Second line | Shows when |
 |---|---|---|---|---|
 | 1 | amber, spinner | Connecting to the hub… | — | a dial has been under way 2 s or more, nothing has failed yet, and it is not off Wi-Fi |
-| 2 | blue, spinner | This Wi-Fi is blocking the hub. Switching to cellular… | — | the current dial is trying a connection kept off Wi-Fi (the race started its off-Wi-Fi leg, or the dial began off Wi-Fi after a Wi-Fi dial failed), and fewer than 2 dials have failed since the hub was last online |
-| 3 | green, checkmark | Connected over cellular | This Wi-Fi blocks Reticulum, so messages use cellular data. | for 5 s after a hub came online over a dial that had gone off Wi-Fi |
+| 2 | blue, spinner | Can't reach the hub over this Wi-Fi. Trying cellular… | — | the current dial is trying a connection kept off Wi-Fi (the race started its off-Wi-Fi leg, or the dial began off Wi-Fi after a Wi-Fi dial failed), and fewer than 2 dials have failed since the hub was last online |
+| 3 | green, checkmark | Connected over cellular | The hub isn't reachable over this Wi-Fi, so messages use cellular data. | for 5 s after a hub came online over a dial that had gone off Wi-Fi |
 | 4 | red, spinner | Can't reach the hub. Retrying… | Check that Wi-Fi or cellular data is on for ReTiCAMsgr. | 2 or more dials failed since the hub was last online, or 1 failed and the current dial is not off Wi-Fi |
 | 5 | grey, wifi.slash | No network | Messages will send when you're back online. | the device has no network at all (path monitor unsatisfied) |
 

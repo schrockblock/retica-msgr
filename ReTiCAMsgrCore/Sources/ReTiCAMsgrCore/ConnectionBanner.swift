@@ -18,7 +18,7 @@ public enum ConnectionBanner: Equatable, Sendable {
     public var title: String {
         switch self {
         case .connecting: "Connecting to the hub…"
-        case .switchingToCellular: "This Wi-Fi is blocking the hub. Switching to cellular…"
+        case .switchingToCellular: "Can't reach the hub over this Wi-Fi. Trying cellular…"
         case .connectedOverCellular: "Connected over cellular"
         case .cantReachHub: "Can't reach the hub. Retrying…"
         case .noNetwork: "No network"
@@ -41,7 +41,7 @@ public enum ConnectionBanner: Equatable, Sendable {
     public func detail(onMac: Bool) -> String? {
         switch self {
         case .connecting, .switchingToCellular: nil
-        case .connectedOverCellular: "This Wi-Fi blocks Reticulum, so messages use cellular data."
+        case .connectedOverCellular: "The hub isn't reachable over this Wi-Fi, so messages use cellular data."
         case .cantReachHub:
             onMac ? "Check that this Mac is connected to the internet."
                 : "Check that Wi-Fi or cellular data is on for ReTiCAMsgr."
