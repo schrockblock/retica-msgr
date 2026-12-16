@@ -27,11 +27,24 @@ public enum ConnectionBanner: Equatable, Sendable {
         }
     }
 
-    public var detail: String? {
+    /// A Mac has no cellular connection to fall back to.
+    public static var offWiFiFallbackPossible: Bool {
+        #if os(macOS)
+        false
+        #else
+        true
+        #endif
+    }
+
+    public var detail: String? { detail(onMac: !Self.offWiFiFallbackPossible) }
+
+    public func detail(onMac: Bool) -> String? {
         switch self {
         case .connecting, .switchingToCellular: nil
         case .connectedOverCellular: "This Wi-Fi blocks Reticulum, so messages use cellular data."
-        case .cantReachHub: "Check that Wi-Fi or cellular data is on for ReTiCAMsgr."
+        case .cantReachHub:
+            onMac ? "Check that this Mac is connected to the internet."
+                : "Check that Wi-Fi or cellular data is on for ReTiCAMsgr."
         case .noNetwork: "Messages will send when you're back online."
         case .findingRoute: "Send turns on once one is found."
         case .stillLooking: "Their phone may be off or out of signal."
@@ -49,7 +62,10 @@ public enum ConnectionBanner: Equatable, Sendable {
 
 extension AppFeature.State {
     /// The hub banner (states 1-5), nil when none shows.
-    public func hubBanner(now: Date) -> ConnectionBanner? {
+    public func hubBanner(
+        now: Date,
+        offWiFiFallbackPossible: Bool = ConnectionBanner.offWiFiFallbackPossible
+    ) -> ConnectionBanner? {
         if disconnectedByUser { return nil }
         if network == .noNetwork { return .noNetwork }
         let slots = node.client.endpoint.tcpClients
@@ -64,7 +80,7 @@ extension AppFeature.State {
         let attempts = hubAttempts.filter { slots[id: $0.key] != nil }.map(\.value)
         guard let since = attempts.map(\.since).min() else { return nil }
         let failures = attempts.map(\.failures).max() ?? 0
-        let offWiFi = attempts.contains { $0.offWiFiAt != nil }
+        let offWiFi = offWiFiFallbackPossible && attempts.contains { $0.offWiFiAt != nil }
         if failures >= 2 || (failures >= 1 && !offWiFi) { return .cantReachHub }
         if offWiFi { return .switchingToCellular }
         if now.timeIntervalSince(since) >= ConnectionBanner.slowAfter { return .connecting }

@@ -70,9 +70,15 @@ private func chat(connectedAt: TimeInterval? = 0) -> AppFeature.State {
         ]
         for (banner, title, detail, spinner) in rows {
             #expect(banner.title == title)
-            #expect(banner.detail == detail)
+            #expect(banner.detail(onMac: false) == detail)
             #expect(banner.isInProgress == spinner)
         }
+        // The Mac has no cellular: only the red banner's detail differs.
+        #expect(ConnectionBanner.cantReachHub.detail(onMac: true)
+                == "Check that this Mac is connected to the internet.")
+        #expect(ConnectionBanner.noNetwork.detail(onMac: true) == ConnectionBanner.noNetwork.detail(onMac: false))
+        #expect(ConnectionBanner.cantReachHub.detail == ConnectionBanner.cantReachHub.detail(
+            onMac: !ConnectionBanner.offWiFiFallbackPossible))
         #expect(ConnectionBanner.slowAfter == 2)
         #expect(ConnectionBanner.cellularNoticeFor == 5)
         #expect(ConnectionBanner.stillLookingAfter == 20)
@@ -90,18 +96,35 @@ private func chat(connectedAt: TimeInterval? = 0) -> AppFeature.State {
 
     @Test func switchingToCellularShowsAtOnceWhenOffWiFi() {
         let s = dialing(offWiFiAt: 2)
-        #expect(s.hubBanner(now: at(2)) == .switchingToCellular)
+        #expect(s.hubBanner(now: at(2), offWiFiFallbackPossible: true) == .switchingToCellular)
         // Before the 2 s mark the dial could not be off Wi-Fi yet, but the fact alone decides.
-        #expect(dialing(since: 0, offWiFiAt: 0).hubBanner(now: at(0.5)) == .switchingToCellular)
+        #expect(dialing(since: 0, offWiFiAt: 0).hubBanner(now: at(0.5), offWiFiFallbackPossible: true)
+                == .switchingToCellular)
+    }
+
+    @Test func aMacNeverSaysSwitchingToCellular() {
+        // No cellular to switch to: an off-Wi-Fi mark is ignored, so it is amber, then red.
+        #expect(dialing(since: 0, offWiFiAt: 0).hubBanner(now: at(0.5), offWiFiFallbackPossible: false) == nil)
+        #expect(dialing(since: 0, offWiFiAt: 0).hubBanner(now: at(2), offWiFiFallbackPossible: false) == .connecting)
+        #expect(dialing(offWiFiAt: 3, failures: 1).hubBanner(now: at(3), offWiFiFallbackPossible: false)
+                == .cantReachHub)
+        #expect(dialing(offWiFiAt: 3, failures: 1).hubBanner(now: at(3), offWiFiFallbackPossible: true)
+                == .switchingToCellular)
+        // The default follows the platform.
+        let s = dialing(offWiFiAt: 0)
+        #expect(s.hubBanner(now: at(0.5)) == s.hubBanner(
+            now: at(0.5), offWiFiFallbackPossible: ConnectionBanner.offWiFiFallbackPossible))
     }
 
     @Test func cantReachHubPrecedence() {
         // 1 failure, not off Wi-Fi: red, at once.
         #expect(dialing(failures: 1).hubBanner(now: at(0)) == .cantReachHub)
         // 1 failure, current dial off Wi-Fi: blue.
-        #expect(dialing(offWiFiAt: 3, failures: 1).hubBanner(now: at(3)) == .switchingToCellular)
+        #expect(dialing(offWiFiAt: 3, failures: 1).hubBanner(now: at(3), offWiFiFallbackPossible: true)
+                == .switchingToCellular)
         // 2 failures, off Wi-Fi: red wins.
-        #expect(dialing(offWiFiAt: 3, failures: 2).hubBanner(now: at(3)) == .cantReachHub)
+        #expect(dialing(offWiFiAt: 3, failures: 2).hubBanner(now: at(3), offWiFiFallbackPossible: true)
+                == .cantReachHub)
         #expect(dialing(failures: 2).hubBanner(now: at(0)) == .cantReachHub)
         #expect(dialing(failures: 0).hubBanner(now: at(1)) == nil)
     }
@@ -167,7 +190,7 @@ private func chat(connectedAt: TimeInterval? = 0) -> AppFeature.State {
         #expect(s.hubBanner(now: at(3)) == .connecting)
         // Any off Wi-Fi.
         s.hubAttempts[hubA]?.offWiFiAt = at(5)
-        #expect(s.hubBanner(now: at(5)) == .switchingToCellular)
+        #expect(s.hubBanner(now: at(5), offWiFiFallbackPossible: true) == .switchingToCellular)
         // The max failure count: one node with 2 failures turns it red though the other is off Wi-Fi.
         s.hubAttempts[hubB]?.failures = 2
         #expect(s.hubBanner(now: at(5)) == .cantReachHub)

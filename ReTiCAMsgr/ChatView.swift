@@ -71,6 +71,7 @@ struct ChatView: View {
     @State private var unseenCount = 0
     /// When this conversation appeared on screen; the route banner waits from here.
     @State private var conversationOpenedAt = Date()
+    @Environment(\.scenePhase) private var scenePhase
 
     private var isGroup: Bool { store.openConversationKind == .group }
 
@@ -326,6 +327,10 @@ struct ChatView: View {
         }
         // Another conversation opened without a new appearance (`startConversation`, a link).
         .onChange(of: store.openPeerHex) { conversationOpenedAt = Date() }
+        // A chat left open across a long background starts the route wait again.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { conversationOpenedAt = Date() }
+        }
         .onDisappear { store.send(.chatDisappeared) }
         .incomingDownloadBanner(store.incomingDownloadFraction)
         .toolbar {

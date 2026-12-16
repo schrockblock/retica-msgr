@@ -61,7 +61,9 @@ extension AppFeature {
             case .connectionEvent(.dialingOffWiFi):
                 state.hubAttempts[id]?.offWiFiAt = date.now
             case .connectionEvent(.connected):
-                state.hubOnline[id] = HubOnline(at: date.now, offWiFi: state.hubAttempts[id]?.offWiFiAt != nil)
+                // Not yet known to be off Wi-Fi: `.path` decides. Seeding from `offWiFiAt` flashed
+                // green for one render when slow Wi-Fi won after the notice.
+                state.hubOnline[id] = HubOnline(at: date.now, offWiFi: false)
                 state.hubAttempts[id] = nil
             case let .connectionEvent(.path(path)):
                 // The path is the authority: `.dialingOffWiFi` can be dropped (separate Tasks) or

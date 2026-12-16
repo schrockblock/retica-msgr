@@ -66,7 +66,8 @@ private func bannerStore(networkPath: NetworkPathClient,
         await store.receive(.networkChanged(.wifi))
         await store.receive(.networkChanged(.noNetwork))
         #expect(store.state.network == .noNetwork)
-        await store.finish()
+        // `finish()` would wait on the never-ending reannounce and expiry timers.
+        await store.skipInFlightEffects()
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -76,8 +77,13 @@ private func bannerStore(networkPath: NetworkPathClient,
         let stream = tracker.updates()
         tracker.update(.wifi)
         tracker.update(.noNetwork)
-        // Whatever arrives within the wait: a missing report fails the test instead of hanging it.
-        let got = await firstElements(of: stream, count: 3)
+        // The stream buffers, so the reports are already there: read them directly. A missing one
+        // hangs, and the time limit turns that into a failure.
+        var iterator = stream.makeAsyncIterator()
+        var got: [NetworkType] = []
+        for _ in 0..<3 {
+            if let element = await iterator.next() { got.append(element) }
+        }
         #expect(got == [.cellular, .wifi, .noNetwork])
     }
 
@@ -151,6 +157,9 @@ private func hubEvent(_ event: TCPEvent) -> TCPClientInterface.Action { .connect
         hubSend(.connect, to: &state)
         hubSend(hubEvent(.dialingOffWiFi), to: &state, at: t0.addingTimeInterval(2))
         hubSend(hubEvent(.connected), to: &state, at: t0.addingTimeInterval(3))
+        // `.path` decides; until it arrives the hub is not yet known to be off Wi-Fi (no green flash).
+        #expect(state.hubOnline[hub]?.offWiFi == false)
+        hubSend(hubEvent(.path(TCPPath(interface: "cellular", viaFallback: true))), to: &state)
         #expect(state.hubOnline[hub]?.offWiFi == true)
         #expect(state.hubAttempts[hub] == nil)
     }
@@ -207,7 +216,7 @@ private func hubEvent(_ event: TCPEvent) -> TCPClientInterface.Action { .connect
         hubSend(.connect, to: &state)
         hubSend(hubEvent(.dialingOffWiFi), to: &state)
         hubSend(hubEvent(.connected), to: &state)
-        #expect(state.hubOnline[hub]?.offWiFi == true)
+        #expect(state.hubOnline[hub]?.offWiFi == false)
         hubSend(hubEvent(.path(TCPPath(interface: "wifi", viaFallback: false))), to: &state)
         #expect(state.hubOnline[hub]?.offWiFi == false)
     }
@@ -269,30 +278,7 @@ private func hubEvent(_ event: TCPEvent) -> TCPClientInterface.Action { .connect
         clock.setValue(t0.addingTimeInterval(20))
         await store.send(.node(.client(.endpoint(.transport(.interfaceConnected(a, .tcp))))))
         #expect(store.state.connectedSince == t0.addingTimeInterval(20))
-    }
-}
-
-/// The first `count` elements of `stream`, or fewer if they do not arrive within `seconds`.
-private func firstElements(of stream: AsyncStream<NetworkType>, count: Int,
-                           seconds: Int = 2) async -> [NetworkType] {
-    await withTaskGroup(of: [NetworkType]?.self) { group in
-        group.addTask {
-            var out: [NetworkType] = []
-            for await element in stream {
-                out.append(element)
-                if out.count == count { break }
-            }
-            return out
-        }
-        group.addTask {
-            try? await Task.sleep(for: .seconds(seconds))
-            return nil
-        }
-        var result: [NetworkType] = []
-        // The first task to finish decides: the reader's list, or nil on the timeout.
-        if let first = await group.next() { result = first ?? [] }
-        group.cancelAll()
-        return result
+        await store.skipInFlightEffects()
     }
 }
 
