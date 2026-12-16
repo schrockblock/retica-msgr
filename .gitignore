@@ -1,3 +1,9 @@
 # Agent tooling working directory (Qwen's settings.json). Same class of artifact as
 # .superpowers/ in the ReTiCA repo, which self-ignores via a nested .gitignore.
 .qwen/
+
+# Personal workspaces that build against local checkouts of the sibling packages (a local package
+# folder in a workspace replaces the GitHub package of the same identity). Never shared: the
+# committed project and Package.resolved always build from the GitHub URLs. See the README's
+# "Dependencies".
+*-Local.xcworkspace/

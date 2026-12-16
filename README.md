@@ -237,15 +237,31 @@ ReTiCA uses (see the comment in `Package.swift`). Point-Free's
 [sqlite-data](https://github.com/pointfreeco/sqlite-data) and what the packages above pull in
 (swift-protobuf, IOS-CoreBluetooth-Mock, SwiftEdDSA) are fetched by version.
 
-To build against a local checkout of one of these, such as an unlanded ReTiCA branch, swap its
-line in `ReTiCAMsgrCore/Package.swift` for a path dependency
-(`.package(path: "../../../pods/ReTiCA")`). A path dependency in the root package takes the place
-of every URL dependency with the same identity in the graph. Don't commit the swap.
+To build against local checkouts, such as an unlanded ReTiCA branch, use a personal workspace that
+git ignores (`*-Local.xcworkspace/`). A local package folder in a workspace takes the place of the
+GitHub package with the same identity everywhere in the graph, so `Package.swift` and the committed
+`Package.resolved` files never change. `ReTiCAMsgr-Local.xcworkspace/contents.xcworkspacedata`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<Workspace version = "1.0">
+   <FileRef location = "group:ReTiCAMsgr.xcodeproj"></FileRef>
+   <FileRef location = "group:../../pods/ReTiCA"></FileRef>
+</Workspace>
+```
+
+Add a `FileRef` per package you want local. Open the workspace (or pass
+`xcodebuild -workspace ReTiCAMsgr-Local.xcworkspace`) to build from the local folders; the build log's
+"Resolved source packages" lists each one as a path. Open `ReTiCAMsgr.xcodeproj` to build from
+GitHub. The workspace keeps its own `Package.resolved` inside its folder.
 
 The identity is the last component of the path or URL, ignoring case. ReTiCAPush's repository is
 `retica-push`, so a local checkout only replaces it from a directory of that name (a symlink
 `pods/retica-push` pointing at `pods/ReTiCAPush` works). From a directory named `ReTiCAPush`
 it would be a second, separate package.
+
+`swift build` and `swift test` in `ReTiCAMsgrCore` don't read the workspace; they always build from
+the URLs in `Package.swift`.
 
 ### Running
 
