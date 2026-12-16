@@ -12,7 +12,9 @@ import ReTiCAPush
 // The connection status banner (shared by tasks 2-4). Task 2: the device's network is in state.
 
 @MainActor
-private func bannerStore(networkPath: NetworkPathClient) -> TestStoreOf<AppFeature> {
+private func bannerStore(networkPath: NetworkPathClient,
+                         date: DateGenerator = .constant(Date(timeIntervalSince1970: 1_700_000_000)))
+    -> TestStoreOf<AppFeature> {
     var initial = AppFeature.State(identity: Identity())
     initial.autoInterfaceAvailable = false
     let db = try! AppDatabase.makeInMemory()
@@ -21,7 +23,7 @@ private func bannerStore(networkPath: NetworkPathClient) -> TestStoreOf<AppFeatu
     } withDependencies: {
         $0.badge = .ignored
         $0.defaultDatabase = db
-        $0.date = .constant(Date(timeIntervalSince1970: 1_700_000_000))
+        $0.date = date
         $0.transportDate = .constant(Date(timeIntervalSince1970: 1_700_000_000))
         $0.uuid = .incrementing
         $0.continuousClock = TestClock()
@@ -80,6 +82,155 @@ private func bannerStore(networkPath: NetworkPathClient) -> TestStoreOf<AppFeatu
         #expect(await eventually { tracker.subscriberCount == 1 })
         reader.cancel()
         #expect(await eventually { tracker.subscriberCount == 0 })
+    }
+}
+
+// MARK: - Task 3: per-node attempt facts
+
+private let hub = DefaultNode.entry.interfaceID
+private let otherHub = InterfaceID("banner-other-hub")
+private let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+@MainActor
+private func hubState() -> AppFeature.State {
+    AppFeature.State(identity: Identity())
+}
+
+@MainActor
+private func hubSend(_ action: TCPClientInterface.Action, to state: inout AppFeature.State,
+                     id: InterfaceID = hub, at now: Date = t0) {
+    withDependencies { $0.date = .constant(now) } operation: {
+        AppFeature().reduceHubAttempts(
+            &state, .node(.client(.endpoint(.tcpClients(.element(id: id, action: .interface(action)))))))
+    }
+}
+
+private func hubEvent(_ event: TCPEvent) -> TCPClientInterface.Action { .connectionEvent(event) }
+
+@MainActor
+@Suite struct HubAttemptTests {
+    @Test func connectStartsAnAttemptAndClearsOnlineButKeepsAnOlderAttempt() {
+        var state = hubState()
+        state.hubOnline[hub] = HubOnline(at: t0, offWiFi: false)
+        hubSend(.connect, to: &state)
+        #expect(state.hubOnline[hub] == nil)
+        #expect(state.hubAttempts[hub] == HubAttempt(since: t0, offWiFiAt: nil, failures: 0))
+
+        // A second dial keeps `since` and the failures, and forgets the off-Wi-Fi mark.
+        state.hubAttempts[hub] = HubAttempt(since: t0, offWiFiAt: t0, failures: 2)
+        hubSend(.connect, to: &state, at: t0.addingTimeInterval(30))
+        #expect(state.hubAttempts[hub] == HubAttempt(since: t0, offWiFiAt: nil, failures: 2))
+    }
+
+    @Test func dialingOffWiFiMarksTheCurrentDial() {
+        var state = hubState()
+        hubSend(.connect, to: &state)
+        hubSend(hubEvent(.dialingOffWiFi), to: &state, at: t0.addingTimeInterval(2))
+        #expect(state.hubAttempts[hub]?.offWiFiAt == t0.addingTimeInterval(2))
+        // No attempt, nothing to mark.
+        hubSend(hubEvent(.dialingOffWiFi), to: &state, id: otherHub)
+        #expect(state.hubAttempts[otherHub] == nil)
+    }
+
+    @Test func connectedMovesTheAttemptToOnline() {
+        var state = hubState()
+        hubSend(.connect, to: &state)
+        hubSend(hubEvent(.connected), to: &state, at: t0.addingTimeInterval(1))
+        #expect(state.hubAttempts[hub] == nil)
+        #expect(state.hubOnline[hub] == HubOnline(at: t0.addingTimeInterval(1), offWiFi: false))
+    }
+
+    @Test func aBlockedWiFiDialThatFallsBackGoesOnlineOffWiFi() {
+        var state = hubState()
+        hubSend(.connect, to: &state)
+        hubSend(hubEvent(.dialingOffWiFi), to: &state, at: t0.addingTimeInterval(2))
+        hubSend(hubEvent(.connected), to: &state, at: t0.addingTimeInterval(3))
+        #expect(state.hubOnline[hub]?.offWiFi == true)
+        #expect(state.hubAttempts[hub] == nil)
+    }
+
+    @Test func aFallbackPathMarksAnOnlineHubOffWiFiEvenWithoutTheNotice() {
+        var state = hubState()
+        hubSend(.connect, to: &state)
+        hubSend(hubEvent(.connected), to: &state)
+        #expect(state.hubOnline[hub]?.offWiFi == false)
+        hubSend(hubEvent(.path(TCPPath(interface: "wifi", viaFallback: false))), to: &state)
+        #expect(state.hubOnline[hub]?.offWiFi == false)
+        hubSend(hubEvent(.path(TCPPath(interface: "cellular", viaFallback: true))), to: &state)
+        #expect(state.hubOnline[hub]?.offWiFi == true)
+    }
+
+    @Test func aFailedDialCountsAndForgetsTheOffWiFiMark() {
+        var state = hubState()
+        hubSend(.connect, to: &state)
+        hubSend(hubEvent(.dialingOffWiFi), to: &state)
+        hubSend(hubEvent(.disconnected(reason: "timed out")), to: &state)
+        #expect(state.hubAttempts[hub] == HubAttempt(since: t0, offWiFiAt: nil, failures: 1))
+        hubSend(.connect, to: &state)
+        hubSend(hubEvent(.disconnected(reason: nil)), to: &state)
+        #expect(state.hubAttempts[hub]?.failures == 2)
+        #expect(state.hubOnline[hub] == nil)
+    }
+
+    @Test func aDropWhileOnlineStartsAFreshAttempt() {
+        var state = hubState()
+        hubSend(.connect, to: &state)
+        hubSend(hubEvent(.connected), to: &state)
+        hubSend(hubEvent(.disconnected(reason: nil)), to: &state, at: t0.addingTimeInterval(60))
+        #expect(state.hubOnline[hub] == nil)
+        #expect(state.hubAttempts[hub] == HubAttempt(since: t0.addingTimeInterval(60), offWiFiAt: nil, failures: 0))
+    }
+
+    @Test func disconnectAndRemovalForgetTheNode() {
+        var state = hubState()
+        for id in [hub, otherHub] {
+            state.hubAttempts[id] = HubAttempt(since: t0)
+            state.hubOnline[id] = HubOnline(at: t0, offWiFi: false)
+        }
+        hubSend(.disconnect, to: &state)
+        #expect(state.hubAttempts[hub] == nil)
+        #expect(state.hubOnline[hub] == nil)
+        #expect(state.hubAttempts[otherHub] != nil)
+        withDependencies { $0.date = .constant(t0) } operation: {
+            AppFeature().reduceHubAttempts(&state, .node(.client(.endpoint(.removeTCPClient(otherHub)))))
+        }
+        #expect(state.hubAttempts[otherHub] == nil)
+        #expect(state.hubOnline[otherHub] == nil)
+    }
+
+    @Test func disconnectTappedClearsEveryNode() {
+        var state = hubState()
+        for id in [hub, otherHub] {
+            state.hubAttempts[id] = HubAttempt(since: t0)
+            state.hubOnline[id] = HubOnline(at: t0, offWiFi: true)
+        }
+        withDependencies { $0.date = .constant(t0) } operation: {
+            AppFeature().reduceHubAttempts(&state, .disconnectTapped)
+        }
+        #expect(state.hubAttempts.isEmpty)
+        #expect(state.hubOnline.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func connectedSinceFollowsTheFirstAndLastInterface() async {
+        let clock = LockIsolated(t0)
+        let store = bannerStore(networkPath: NetworkPathClient(current: { .other }),
+                                date: DateGenerator { clock.value })
+        let a = hub
+        let b = InterfaceID("banner-ble-peer")
+        #expect(store.state.connectedSince == nil)
+        await store.send(.node(.client(.endpoint(.transport(.interfaceConnected(a, .tcp))))))
+        #expect(store.state.connectedSince == t0)
+        clock.setValue(t0.addingTimeInterval(10))
+        await store.send(.node(.client(.endpoint(.transport(.interfaceConnected(b, .ble))))))
+        #expect(store.state.connectedSince == t0)
+        await store.send(.node(.client(.endpoint(.transport(.interfaceDisconnected(a))))))
+        #expect(store.state.connectedSince == t0)
+        await store.send(.node(.client(.endpoint(.transport(.interfaceDisconnected(b))))))
+        #expect(store.state.connectedSince == nil)
+        clock.setValue(t0.addingTimeInterval(20))
+        await store.send(.node(.client(.endpoint(.transport(.interfaceConnected(a, .tcp))))))
+        #expect(store.state.connectedSince == t0.addingTimeInterval(20))
     }
 }
 
