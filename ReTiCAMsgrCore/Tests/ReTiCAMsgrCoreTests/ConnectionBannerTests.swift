@@ -13,9 +13,15 @@ import ReTiCAPush
 
 @MainActor
 private func bannerStore(networkPath: NetworkPathClient,
-                         date: DateGenerator = .constant(Date(timeIntervalSince1970: 1_700_000_000)))
+                         date: DateGenerator = .constant(Date(timeIntervalSince1970: 1_700_000_000)),
+                         withSlot: Bool = false)
     -> TestStoreOf<AppFeature> {
     var initial = AppFeature.State(identity: Identity())
+    if withSlot {
+        initial.node.client.endpoint.tcpClients.append(
+            TCPEndpoint.State(host: DefaultNode.host, port: UInt16(DefaultNode.port), reconnectOnDrop: true,
+                              interfaceID: DefaultNode.entry.interfaceID))
+    }
     initial.autoInterfaceAvailable = false
     let db = try! AppDatabase.makeInMemory()
     let store = TestStore(initialState: initial) {
@@ -114,12 +120,12 @@ private func hubEvent(_ event: TCPEvent) -> TCPClientInterface.Action { .connect
         state.hubOnline[hub] = HubOnline(at: t0, offWiFi: false)
         hubSend(.connect, to: &state)
         #expect(state.hubOnline[hub] == nil)
-        #expect(state.hubAttempts[hub] == HubAttempt(since: t0, offWiFiAt: nil, failures: 0))
+        #expect(state.hubAttempts[hub] == HubAttempt(since: t0, offWiFiAt: nil, failures: 0, dialing: true))
 
         // A second dial keeps `since` and the failures, and forgets the off-Wi-Fi mark.
-        state.hubAttempts[hub] = HubAttempt(since: t0, offWiFiAt: t0, failures: 2)
+        state.hubAttempts[hub] = HubAttempt(since: t0, offWiFiAt: t0, failures: 2, dialing: false)
         hubSend(.connect, to: &state, at: t0.addingTimeInterval(30))
-        #expect(state.hubAttempts[hub] == HubAttempt(since: t0, offWiFiAt: nil, failures: 2))
+        #expect(state.hubAttempts[hub] == HubAttempt(since: t0, offWiFiAt: nil, failures: 2, dialing: true))
     }
 
     @Test func dialingOffWiFiMarksTheCurrentDial() {
@@ -160,25 +166,57 @@ private func hubEvent(_ event: TCPEvent) -> TCPClientInterface.Action { .connect
         #expect(state.hubOnline[hub]?.offWiFi == true)
     }
 
-    @Test func aFailedDialCountsAndForgetsTheOffWiFiMark() {
+    /// What the live library sends for every drop: the reason, then the stream's end.
+    private func dropPair(_ state: inout AppFeature.State, at now: Date = t0) {
+        hubSend(hubEvent(.disconnected(reason: "x")), to: &state, at: now)
+        hubSend(hubEvent(.disconnected(reason: "connection stream ended")), to: &state, at: now)
+    }
+
+    @Test func aFailedDialCountsOnceAndForgetsTheOffWiFiMark() {
         var state = hubState()
         hubSend(.connect, to: &state)
         hubSend(hubEvent(.dialingOffWiFi), to: &state)
-        hubSend(hubEvent(.disconnected(reason: "timed out")), to: &state)
-        #expect(state.hubAttempts[hub] == HubAttempt(since: t0, offWiFiAt: nil, failures: 1))
-        hubSend(.connect, to: &state)
-        hubSend(hubEvent(.disconnected(reason: nil)), to: &state)
-        #expect(state.hubAttempts[hub]?.failures == 2)
+        dropPair(&state)
+        #expect(state.hubAttempts[hub] == HubAttempt(since: t0, offWiFiAt: nil, failures: 1, dialing: false))
         #expect(state.hubOnline[hub] == nil)
     }
 
-    @Test func aDropWhileOnlineStartsAFreshAttempt() {
+    @Test func twoFailedDialsCountTwo() {
+        var state = hubState()
+        hubSend(.connect, to: &state)
+        dropPair(&state)
+        hubSend(.connect, to: &state)
+        dropPair(&state)
+        #expect(state.hubAttempts[hub]?.failures == 2)
+    }
+
+    @Test func aDropWhileOnlineStartsAFreshAttemptAndTheSecondEventAddsNothing() {
         var state = hubState()
         hubSend(.connect, to: &state)
         hubSend(hubEvent(.connected), to: &state)
-        hubSend(hubEvent(.disconnected(reason: nil)), to: &state, at: t0.addingTimeInterval(60))
+        let later = t0.addingTimeInterval(60)
+        hubSend(hubEvent(.disconnected(reason: "x")), to: &state, at: later)
         #expect(state.hubOnline[hub] == nil)
-        #expect(state.hubAttempts[hub] == HubAttempt(since: t0.addingTimeInterval(60), offWiFiAt: nil, failures: 0))
+        #expect(state.hubAttempts[hub] == HubAttempt(since: later, offWiFiAt: nil, failures: 0, dialing: false))
+        hubSend(hubEvent(.disconnected(reason: "connection stream ended")), to: &state, at: later)
+        #expect(state.hubAttempts[hub] == HubAttempt(since: later, offWiFiAt: nil, failures: 0, dialing: false))
+    }
+
+    @Test func theWiFiLegWinningAfterTheNoticeIsNotOffWiFi() {
+        var state = hubState()
+        hubSend(.connect, to: &state)
+        hubSend(hubEvent(.dialingOffWiFi), to: &state)
+        hubSend(hubEvent(.connected), to: &state)
+        #expect(state.hubOnline[hub]?.offWiFi == true)
+        hubSend(hubEvent(.path(TCPPath(interface: "wifi", viaFallback: false))), to: &state)
+        #expect(state.hubOnline[hub]?.offWiFi == false)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func theReducerIsWiredIntoTheStore() async {
+        let store = bannerStore(networkPath: NetworkPathClient(current: { .other }), withSlot: true)
+        await store.send(.node(.client(.endpoint(.tcpClients(.element(id: hub, action: .interface(.connect)))))))
+        #expect(store.state.hubAttempts[hub] != nil)
     }
 
     @Test func disconnectAndRemovalForgetTheNode() {

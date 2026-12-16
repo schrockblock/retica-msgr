@@ -13,11 +13,15 @@ public struct HubAttempt: Equatable, Sendable {
     public var offWiFiAt: Date?
     /// Dials that failed since `since`.
     public var failures: Int
+    /// A dial is in flight. The library reports every drop twice (`.disconnected`, then
+    /// `.disconnected("connection stream ended")`), so only the first one after a `.connect` counts.
+    public var dialing: Bool
 
-    public init(since: Date, offWiFiAt: Date? = nil, failures: Int = 0) {
+    public init(since: Date, offWiFiAt: Date? = nil, failures: Int = 0, dialing: Bool = false) {
         self.since = since
         self.offWiFiAt = offWiFiAt
         self.failures = failures
+        self.dialing = dialing
     }
 }
 
@@ -49,9 +53,10 @@ extension AppFeature {
             case .connect:
                 state.hubOnline[id] = nil
                 if state.hubAttempts[id] == nil {
-                    state.hubAttempts[id] = HubAttempt(since: date.now, offWiFiAt: nil, failures: 0)
+                    state.hubAttempts[id] = HubAttempt(since: date.now, offWiFiAt: nil, failures: 0, dialing: true)
                 } else {
                     state.hubAttempts[id]?.offWiFiAt = nil
+                    state.hubAttempts[id]?.dialing = true
                 }
             case .connectionEvent(.dialingOffWiFi):
                 state.hubAttempts[id]?.offWiFiAt = date.now
@@ -59,13 +64,14 @@ extension AppFeature {
                 state.hubOnline[id] = HubOnline(at: date.now, offWiFi: state.hubAttempts[id]?.offWiFiAt != nil)
                 state.hubAttempts[id] = nil
             case let .connectionEvent(.path(path)):
-                // `.dialingOffWiFi` and the win hop onto the actor in separate Tasks, so a fast
-                // off-Wi-Fi win can drop the notice; the path still says it.
-                if path.viaFallback { state.hubOnline[id]?.offWiFi = true }
+                // The path is the authority: `.dialingOffWiFi` can be dropped (separate Tasks) or
+                // reported while the Wi-Fi leg still wins.
+                state.hubOnline[id]?.offWiFi = path.viaFallback
             case .connectionEvent(.disconnected):
-                if state.hubAttempts[id] != nil {
+                if state.hubAttempts[id]?.dialing == true {
                     state.hubAttempts[id]?.failures += 1
                     state.hubAttempts[id]?.offWiFiAt = nil
+                    state.hubAttempts[id]?.dialing = false
                 }
                 if state.hubOnline[id] != nil {
                     state.hubOnline[id] = nil
