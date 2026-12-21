@@ -70,7 +70,9 @@ public enum SendStage: Equatable, Sendable {
         default: break
         }
         if let delivery, delivery.phase == .retrying, delivery.attempts >= 2 {
-            return .tryingAgain(attempt: delivery.attempts, of: LXMFDelivery.maxAttempts)
+            // The copy's own limit: an opportunistic copy makes six, so "of 5" read "6 of 5"
+            // (field report 2026-12-19).
+            return .tryingAgain(attempt: delivery.attempts, of: delivery.attemptLimit)
         }
         if connection != .connected { return .waitingForConnection }
         // `reportedPreparing`: the node said this send is waiting for the peer's stamp cost or

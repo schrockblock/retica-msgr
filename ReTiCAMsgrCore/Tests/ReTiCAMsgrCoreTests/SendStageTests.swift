@@ -91,6 +91,21 @@ private func row(peerHex: String = destHexUpper, isOutgoing: Bool = true, status
     #expect(stage(c).label == "Trying again (2 of 5)")
 }
 
+/// Field report 2026-12-19: "Trying again (6 of 5)". An opportunistic copy makes six attempts, so
+/// its count runs to 6 of 6; a link copy's stays out of 5.
+@Test func anOpportunisticCopyCountsOutOfItsOwnSixAttempts() {
+    var c = freshClient()
+    var copy = LXMFRouter.PendingDelivery(resend: .opportunistic(destinationHash: dest, payload: Data()),
+                                          attempts: 6, phase: .retrying)
+    c.router.pendingDeliveries[.delivery(h)] = copy
+    #expect(stage(c) == .tryingAgain(attempt: 6, of: 6))
+    #expect(stage(c).label == "Trying again (6 of 6)")
+    copy.resend = .direct(destinationHash: dest, data: Data(), asResource: false)
+    copy.attempts = 5
+    c.router.pendingDeliveries[.delivery(h)] = copy
+    #expect(stage(c) == .tryingAgain(attempt: 5, of: 5))
+}
+
 /// Mutation: count a retry from the first attempt (`attempts >= 1`).
 @Test func firstAttemptIsNotARetry() {
     var c = freshClient()

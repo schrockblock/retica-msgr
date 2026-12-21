@@ -113,6 +113,13 @@ import ReTiCAPushCore
              "auto.peerAdded addr=fe80::1 nic=en0"),
             (.endpoint(.auto(.interface(.delegate(.peersRemoved(addrs: ["fe80::1", "fe80::2"]))))),
              "auto.peersRemoved addrs=fe80::1,fe80::2"),
+            (.endpoint(.auto(.interface(.delegate(.carrierLost(nic: "en0"))))), "auto.carrierLost nic=en0"),
+            (.endpoint(.auto(.interface(.delegate(.carrierRecovered(nic: "en0"))))), "auto.carrierRecovered nic=en0"),
+            (.endpoint(.auto(.interface(.delegate(.multicastUnavailable(nic: "en0"))))),
+             "auto.multicastUnavailable nic=en0"),
+            (.endpoint(.auto(.interface(.delegate(.dataPortInUse(nic: "en0"))))), "auto.dataPortInUse nic=en0"),
+            (.endpoint(.auto(.interface(.delegate(.noUsableInterfaces)))), "auto.noUsableInterfaces"),
+            (.endpoint(.auto(.interface(.delegate(.localNetworkDenied)))), "auto.localNetworkDenied"),
         ]
         for (action, expected) in cases {
             #expect(SendTrace.line(for: action, node()) == expected, "\(action)")

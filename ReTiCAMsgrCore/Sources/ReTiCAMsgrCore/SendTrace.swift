@@ -255,6 +255,18 @@ public struct SendTrace: Reducer {
             return "auto.peerAdded addr=\(addr) nic=\(nic)"
         case let .endpoint(.auto(.interface(.delegate(.peersRemoved(addrs))))):
             return "auto.peersRemoved addrs=\(addrs.joined(separator: ","))"
+        case let .endpoint(.auto(.interface(.delegate(.carrierLost(nic))))):
+            return "auto.carrierLost nic=\(nic)"
+        case let .endpoint(.auto(.interface(.delegate(.carrierRecovered(nic))))):
+            return "auto.carrierRecovered nic=\(nic)"
+        case let .endpoint(.auto(.interface(.delegate(.multicastUnavailable(nic))))):
+            return "auto.multicastUnavailable nic=\(nic)"
+        case let .endpoint(.auto(.interface(.delegate(.dataPortInUse(nic))))):
+            return "auto.dataPortInUse nic=\(nic)"
+        case .endpoint(.auto(.interface(.delegate(.noUsableInterfaces)))):
+            return "auto.noUsableInterfaces"
+        case .endpoint(.auto(.interface(.delegate(.localNetworkDenied)))):
+            return "auto.localNetworkDenied"
 
         case let .endpoint(.delegate(delegate)):
             switch delegate {
