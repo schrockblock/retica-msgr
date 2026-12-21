@@ -1,7 +1,9 @@
 import Foundation
 import ComposableArchitecture
 import ReTiCA
+import ReTiCAInterfaces
 import ReTiCANode
+import ReTiCATransport
 
 /// Appends one line per outbound-send event to a file, so a send that failed (or never fell back to
 /// the propagation node) can be explained after the fact: copy the file off the device with
@@ -16,12 +18,16 @@ public struct SendTrace: Reducer {
     public typealias Action = AppFeature.Action
 
     private let write: (@Sendable (String) -> Void)?
+    private let tally: WireTally?
 
+    /// Also installs the library's `WireDiagnostics` sink, so each hub socket's `tcp.*` lines land
+    /// in the same file (prefixed `wire `), in order with the rest.
     public init(fileURL: URL?) {
         var write: (@Sendable (String) -> Void)?
         if let fileURL {
             let sink = SendTraceSink(url: fileURL)
             write = { sink.write($0) }
+            WireDiagnostics.setSink { sink.write("wire \($0)") }
         }
         self.init(write: write)
     }
@@ -29,18 +35,23 @@ public struct SendTrace: Reducer {
     /// The lines go to `write` instead of a file (a test reads them there); nil makes it inert.
     init(write: (@Sendable (String) -> Void)?) {
         self.write = write
+        tally = write == nil ? nil : WireTally()
     }
 
     public var body: some ReducerOf<Self> {
         Reduce { state, action in
-            guard let write else { return .none }
+            guard let write, let tally else { return .none }
             let line: String?
             if case let .node(.client(nodeAction)) = action {
+                tally.count(nodeAction)
                 line = Self.line(for: nodeAction, state.node.client)
             } else {
                 line = Self.appLine(for: action, state)
             }
             if let line { write(line) }
+            if let flushReason = WireTally.flushReason(action), let summary = tally.flush(flushReason) {
+                write(summary)
+            }
             return .none
         }
     }
@@ -109,8 +120,10 @@ public struct SendTrace: Reducer {
             }
         }
         func route(_ dest: Data) -> String {
+            // `via`: the interface the route goes out on. Over home Wi-Fi a hub can be reached both
+            // by TCP and by an AutoInterface peer (field failure 2026-12-19).
             let learned = transport.learned[dest].map {
-                "learned=true hops=\($0.hops) nextHop=\($0.nextHop.map(h) ?? "none")"
+                "learned=true hops=\($0.hops) nextHop=\($0.nextHop.map(h) ?? "none") via=\($0.interfaceID.rawValue)"
             } ?? "learned=false"
             return "knownPath=\(router.knownPaths.contains(dest)) \(learned) "
                 + "link=\(link(dest)) establishAttempts=\(router.establishAttempts[dest] ?? 0)"
@@ -215,6 +228,34 @@ public struct SendTrace: Reducer {
         case let .endpoint(.transport(.delegate(.ownAnnounceEchoed(dest, interfaceID)))):
             return "ownAnnounceEchoed dest=\(h(dest)) if=\(interfaceID.rawValue)"
 
+        // Which interfaces Transport can send on, as they come and go, and what each hub socket and
+        // AutoInterface peer reported: with the `wire tcp.*` lines these say which path a silent
+        // session's packets took (field failure 2026-12-19).
+        case let .endpoint(.transport(.interfaceConnected(interfaceID, _))):
+            return "transport.up if=\(interfaceID.rawValue)"
+        case let .endpoint(.transport(.interfaceDisconnected(interfaceID))):
+            return "transport.down if=\(interfaceID.rawValue)"
+        case let .endpoint(.tcpClients(.element(interfaceID, .interface(.connectionEvent(event))))):
+            switch event {
+            case .data: return nil
+            case .connected: return "tcp.connected if=\(interfaceID.rawValue)"
+            case let .path(path):
+                return "tcp.path if=\(interfaceID.rawValue) via=\(path.interface) fallback=\(path.viaFallback)"
+            case let .disconnected(reason):
+                return "tcp.disconnected if=\(interfaceID.rawValue) reason=\(reason ?? "none")"
+            case .dialingOffWiFi: return "tcp.dialingOffWiFi if=\(interfaceID.rawValue)"
+            }
+        case let .endpoint(.tcpClients(.element(interfaceID, .disconnect))):
+            return "tcp.disconnect if=\(interfaceID.rawValue)"
+        case .endpoint(.auto(.interface(.start))):
+            return "auto.start"
+        case .endpoint(.auto(.interface(.stop))):
+            return "auto.stop"
+        case let .endpoint(.auto(.interface(.delegate(.peerAdded(addr, nic))))):
+            return "auto.peerAdded addr=\(addr) nic=\(nic)"
+        case let .endpoint(.auto(.interface(.delegate(.peersRemoved(addrs))))):
+            return "auto.peersRemoved addrs=\(addrs.joined(separator: ","))"
+
         case let .endpoint(.delegate(delegate)):
             switch delegate {
             case let .linkFailed(dest, reason):
@@ -237,6 +278,64 @@ public struct SendTrace: Reducer {
         default:
             return nil
         }
+    }
+}
+
+/// Packets and bytes Transport and the link plane sent on, and Transport received from, each
+/// interface since the last flush. Written out as one `wire.tally` line at every foreground and
+/// background, and when a link fails or a delivery fails, so a silent session shows which interface
+/// carried its packets and whether anything came back on it (field failure 2026-12-19). A line per
+/// packet would flood the file: the hub relays every announce on the network.
+final class WireTally: @unchecked Sendable {
+    struct Counts: Equatable {
+        var txPackets = 0, txBytes = 0, rxPackets = 0, rxBytes = 0
+    }
+
+    private let counts = LockIsolated<[String: Counts]>([:])
+
+    func count(_ action: LXMFNode.Action) {
+        switch action {
+        case let .endpoint(.transport(.delegate(.transmit(interfaceID, raw)))),
+             let .endpoint(.linkPlane(.delegate(.transmit(interfaceID, raw)))):
+            counts.withValue {
+                $0[interfaceID.rawValue, default: Counts()].txPackets += 1
+                $0[interfaceID.rawValue, default: Counts()].txBytes += raw.count
+            }
+        case let .endpoint(.transport(.received(interfaceID, raw))):
+            counts.withValue {
+                $0[interfaceID.rawValue, default: Counts()].rxPackets += 1
+                $0[interfaceID.rawValue, default: Counts()].rxBytes += raw.count
+            }
+        default:
+            break
+        }
+    }
+
+    /// Why `action` should write the tally out, or nil.
+    static func flushReason(_ action: AppFeature.Action) -> String? {
+        switch action {
+        case .foregrounded: return "foregrounded"
+        case .backgrounded: return "backgrounded"
+        case .node(.client(.endpoint(.delegate(.linkFailed)))): return "linkFailed"
+        case .node(.client(.router(.delegate(.deliveryFailed)))): return "deliveryFailed"
+        default: return nil
+        }
+    }
+
+    /// The `wire.tally` line for everything counted since the last flush, which it clears; nil when
+    /// nothing was counted. Interfaces sorted, each `if=<id> tx=<packets>/<bytes> rx=<packets>/<bytes>`.
+    func flush(_ reason: String) -> String? {
+        let taken = counts.withValue { current -> [String: Counts] in
+            let taken = current
+            current = [:]
+            return taken
+        }
+        guard !taken.isEmpty else { return nil }
+        let parts = taken.keys.sorted().map { id -> String in
+            let c = taken[id]!
+            return "if=\(id) tx=\(c.txPackets)/\(c.txBytes) rx=\(c.rxPackets)/\(c.rxBytes)"
+        }
+        return "wire.tally reason=\(reason) " + parts.joined(separator: " ")
     }
 }
 

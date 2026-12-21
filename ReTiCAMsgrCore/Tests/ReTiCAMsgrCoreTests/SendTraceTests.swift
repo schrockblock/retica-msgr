@@ -2,6 +2,7 @@ import Testing
 import Foundation
 @testable import ReTiCAMsgrCore
 import ReTiCA
+import ReTiCAInterfaces
 import ReTiCANode
 import ReTiCATransport
 import ReTiCAPush
@@ -75,7 +76,74 @@ import ReTiCAPushCore
         let line = SendTrace.line(for: action, nodeWithReceipt(), now: now)
         #expect(line == "sendOpportunistic msg=010101010101 to=abababababab bytes=40 attempts=- "
                 + "receipt=020202020202 expiresIn=12 knownPath=false learned=true hops=1 nextHop=cdcdcdcdcdcd "
-                + "link=none establishAttempts=0")
+                + "via=tcp:hub link=none establishAttempts=0")
+    }
+
+    // MARK: - Wire diagnostics (field failure 2026-12-19)
+
+    /// A route names the interface it goes out on: over home Wi-Fi the hub is reachable by TCP and
+    /// by an AutoInterface peer, and the trace must say which one a send used.
+    @Test func aRouteThroughAnAutoInterfacePeerSaysSo() {
+        var node = node(linkTo: peer)
+        node.endpoint.transport.learned[peer] = LearnedDestination(
+            identity: Identity(), appData: nil, interfaceID: InterfaceID("auto:en0/fe80::1"),
+            hops: 0, nextHop: hub, announceEmitted: 0)
+        let line = SendTrace.line(for: .router(.delegate(.requestLink(destinationHash: peer))), node)
+        #expect(line == "requestLink to=abababababab knownPath=false learned=true hops=0 "
+                + "nextHop=cdcdcdcdcdcd via=auto:en0/fe80::1 link=establishing establishAttempts=0")
+    }
+
+    /// Interfaces joining and leaving Transport, hub socket events and AutoInterface peers each
+    /// leave a line; a socket's data does not.
+    @Test func interfaceAndPeerChangesAreRecorded() {
+        let tcp = InterfaceID("tcp:hub:4242")
+        let cases: [(LXMFNode.Action, String?)] = [
+            (.endpoint(.transport(.interfaceConnected(tcp, InterfaceProfile(name: "tcp", bitrate: 10_000_000)))),
+             "transport.up if=tcp:hub:4242"),
+            (.endpoint(.transport(.interfaceDisconnected(tcp))), "transport.down if=tcp:hub:4242"),
+            (.endpoint(.tcpClients(.element(id: tcp, action: .interface(.connectionEvent(.connected))))),
+             "tcp.connected if=tcp:hub:4242"),
+            (.endpoint(.tcpClients(.element(id: tcp, action: .interface(.connectionEvent(
+                .path(TCPPath(interface: "wifi", viaFallback: false))))))),
+             "tcp.path if=tcp:hub:4242 via=wifi fallback=false"),
+            (.endpoint(.tcpClients(.element(id: tcp, action: .interface(.connectionEvent(
+                .disconnected(reason: "reset")))))), "tcp.disconnected if=tcp:hub:4242 reason=reset"),
+            (.endpoint(.tcpClients(.element(id: tcp, action: .interface(.connectionEvent(.data(Data([1]))))))), nil),
+            (.endpoint(.auto(.interface(.delegate(.peerAdded(addr: "fe80::1", nic: "en0"))))),
+             "auto.peerAdded addr=fe80::1 nic=en0"),
+            (.endpoint(.auto(.interface(.delegate(.peersRemoved(addrs: ["fe80::1", "fe80::2"]))))),
+             "auto.peersRemoved addrs=fe80::1,fe80::2"),
+        ]
+        for (action, expected) in cases {
+            #expect(SendTrace.line(for: action, node()) == expected, "\(action)")
+        }
+    }
+
+    /// The tally counts packets and bytes per interface, both ways, and a flush writes them out in
+    /// interface order and starts again from nothing.
+    @Test func theWireTallyCountsEachInterfaceAndFlushesOnce() {
+        let tally = WireTally()
+        let tcp = InterfaceID("tcp:hub:4242"), auto = InterfaceID("auto:en0/fe80::1")
+        tally.count(.endpoint(.transport(.delegate(.transmit(tcp, Data(count: 10))))))
+        tally.count(.endpoint(.linkPlane(.delegate(.transmit(auto, Data(count: 7))))))
+        tally.count(.endpoint(.linkPlane(.delegate(.transmit(auto, Data(count: 3))))))
+        tally.count(.endpoint(.transport(.received(tcp, Data(count: 50)))))
+        #expect(tally.flush("backgrounded") == "wire.tally reason=backgrounded "
+                + "if=auto:en0/fe80::1 tx=2/10 rx=0/0 if=tcp:hub:4242 tx=1/10 rx=1/50")
+        #expect(tally.flush("foregrounded") == nil)
+    }
+
+    /// The tally is written out at a foreground, a background, a failed link and a failed
+    /// delivery, and not on other actions.
+    @Test func theWireTallyFlushesAtSessionEdgesAndFailures() {
+        #expect(WireTally.flushReason(.foregrounded) == "foregrounded")
+        #expect(WireTally.flushReason(.backgrounded) == "backgrounded")
+        #expect(WireTally.flushReason(.node(.client(.endpoint(.delegate(.linkFailed(
+            destinationHash: peer, reason: .establishmentTimedOut)))))) == "linkFailed")
+        #expect(WireTally.flushReason(.node(.client(.router(.delegate(.deliveryFailed(
+            messageHash: messageHash)))))) == "deliveryFailed")
+        #expect(WireTally.flushReason(.node(.client(.endpoint(.delegate(.pathLearned(
+            destinationHash: peer, hops: 1)))))) == nil)
     }
 
     /// Every inbound PROOF is recorded against the receipts still outstanding after Transport
