@@ -44,6 +44,33 @@ private func links(_ body: String) -> [(String, String)] {
     #expect(MessageLinks.conversationTarget(for: url, ownAddress: "ffffffffffffffffffffffffffffffff") == carolAddress)
 }
 
+// MARK: - Links opened from other apps (the declared lxmf and lxma schemes)
+
+private let someoneElse = "ffffffffffffffffffffffffffffffff"
+
+@Test func openedLxmaLinkCarriesItsKey() throws {
+    let contact = MessageLinks.openedContact(try #require(URL(string: carolLink)), ownAddress: someoneElse)
+    #expect(contact == ScannedContact(addressHex: carolAddress, publicKey: carol.publicKey))
+}
+
+@Test func openedAddressOnlyLinksNameTheAddress() throws {
+    for link in ["lxmf://\(carolAddress)", "LXMF://\(carolAddress.uppercased())",
+                 "lxma://\(carolAddress)", "lxmf://\(carolAddress)/"] {
+        let contact = MessageLinks.openedContact(try #require(URL(string: link)), ownAddress: someoneElse)
+        #expect(contact == ScannedContact(addressHex: carolAddress, publicKey: nil), "\(link)")
+    }
+}
+
+@Test func openedLinkRejectsOtherSchemesOwnAddressAndBadKeys() throws {
+    let wrongKey = Identity().publicKey.hexString
+    for link in ["https://\(carolAddress).example", "lxm://\(carolAddress)", "lxmf://\(carolAddress).\(carolKey)",
+                 "lxma://\(carolAddress).\(wrongKey)", "lxmf://abc"] {
+        #expect(MessageLinks.openedContact(try #require(URL(string: link)), ownAddress: someoneElse) == nil, "\(link)")
+    }
+    let own = try #require(URL(string: "lxmf://\(carolAddress)"))
+    #expect(MessageLinks.openedContact(own, ownAddress: carolAddress.uppercased()) == nil)
+}
+
 @Test func isLxmfAcceptsLxma() throws {
     #expect(MessageLinks.isLxmf(try #require(URL(string: "lxma://\(carolAddress)"))))
 }

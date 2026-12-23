@@ -2,6 +2,20 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>co.lithobyte.ReTiCaMsgr.lxmf</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>lxmf</string>
+				<string>lxma</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>ReticaMsgr uses the camera to scan QR codes and to take your profile photo.</string>
 	<key>NSContactsUsageDescription</key>

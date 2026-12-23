@@ -545,6 +545,32 @@ private func isRemove(_ id: InterfaceID, _ action: AppFeature.Action) -> Bool {
     await store.finish()
 }
 
+/// An `lxma://` link opened from another app saves the key it carries, as a QR scan does, and
+/// then opens that chat.
+@MainActor @Test func linkOpenedWithKeySavesTheKeyThenOpensTheChat() async throws {
+    let carol = Identity()
+    let address = lxmfAddressHex(carol)
+    let url = try #require(URL(string: "lxma://\(address).\(carol.publicKey.hexString)"))
+    let store = makeStore(try AppDatabase.makeInMemory(), identity: Identity())
+    await store.send(.linkOpened(url))
+    await store.receive(.scannedContactKey(ScannedContact(addressHex: address, publicKey: carol.publicKey)))
+    await store.receive(.startConversation(address))
+    #expect(store.state.openPeerHex == address)
+    #expect(store.state.chatVisible)
+    await store.finish()
+    await store.skipReceivedActions(strict: false)
+}
+
+/// A link that names no one else (another scheme, our own address) changes nothing.
+@MainActor @Test func linkOpenedForAnotherSchemeOrOurOwnAddressDoesNothing() async throws {
+    let me = Identity()
+    let store = makeStore(try AppDatabase.makeInMemory(), identity: me)
+    store.exhaustivity = .on
+    await store.send(.linkOpened(try #require(URL(string: "https://example.com/\(peerA)"))))
+    await store.send(.linkOpened(try #require(URL(string: "lxmf://\(lxmfAddressHex(me))"))))
+    #expect(store.state.openPeerHex == nil)
+}
+
 private let pnHex = String(repeating: "c", count: 32)   // valid 16-byte hex
 
 @MainActor @Test func sendWithPropagationNodeUsesSendMessageBoth() async {

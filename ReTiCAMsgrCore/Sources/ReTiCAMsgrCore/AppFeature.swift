@@ -1012,6 +1012,9 @@ public struct AppFeature {
         /// peer's address or a group id, the list row's key, and `isGroup` says which.
         case deleteConversation(key: String, isGroup: Bool)
         case startConversation(String)
+        /// An `lxmf://` or `lxma://` link opened from another app (`MessageLinks.openedContact`):
+        /// opens that chat, saving the link's key first as a scan would.
+        case linkOpened(URL)
         /// A QR scan or link carried the peer's public key (`ContactURI.parse` already proved it
         /// belongs to the address). Remembered as a known destination, so a propagated send can
         /// reach the peer before it announces. Never replaces a key we already know.
@@ -2488,6 +2491,12 @@ public struct AppFeature {
                     return watch
                 }
                 return .merge(watch, saveScannedKey(state, contact))
+
+            case let .linkOpened(url):
+                guard let contact = MessageLinks.openedContact(url, ownAddress: state.myAddressHex) else { return .none }
+                let open: Effect<Action> = .send(.startConversation(contact.addressHex))
+                guard contact.publicKey != nil else { return open }
+                return .concatenate(.send(.scannedContactKey(contact)), open)
 
             case let .startConversation(hex):
                 guard let data = Data(hexString: hex), data.count == 16 else { return .none }

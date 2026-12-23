@@ -64,6 +64,19 @@ public enum MessageLinks {
         ["lxmf", "lxma"].contains(url.scheme?.lowercased())
     }
 
+    /// The contact an `lxmf://` or `lxma://` link opened from outside the app names (the app
+    /// declares both schemes), with its key when an `lxma://` link carries one; nil for any other
+    /// scheme, a malformed link, and our own address. One trailing `/`, which a browser may add, is
+    /// ignored.
+    public static func openedContact(_ url: URL, ownAddress: String) -> ScannedContact? {
+        // `ContactURI.parse` takes only the lxmf and lxma forms, so other schemes fall out there.
+        var text = url.absoluteString
+        if text.hasSuffix("/") { text.removeLast() }
+        guard let contact = ContactURI.parse(text),
+              contact.addressHex != ownAddress.lowercased() else { return nil }
+        return contact
+    }
+
     /// The address a tapped LXMF link should open a chat with; nil for other links and for our own.
     public static func conversationTarget(for url: URL, ownAddress: String) -> String? {
         // Only an lxmf URL's absolute string parses: any other scheme leaves its prefix behind.
