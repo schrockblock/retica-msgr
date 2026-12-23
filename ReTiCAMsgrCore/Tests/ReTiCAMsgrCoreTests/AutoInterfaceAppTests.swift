@@ -127,9 +127,17 @@ private func autoDelegate(_ delegate: AutoInterface.Action.Delegate) -> AppFeatu
 }
 
 /// A discovery datagram from `source` carrying its valid token, as a peer's multicast announce.
-private func discovery(from source: String) -> AutoSocketEvent {
-    .datagram(nic: autoNIC, plane: .multicastDiscovery, source: source, sourceScope: autoNICIndex,
+private func discovery(from source: String, plane: AutoPlane = .multicastDiscovery) -> AutoSocketEvent {
+    .datagram(nic: autoNIC, plane: plane, source: source, sourceScope: autoNICIndex,
               payload: AutoInterfaceWire.discoveryToken(groupID: AutoInterfaceWire.defaultGroupID, linkLocal: source))
+}
+
+/// A peer comes up as a reference peer does: it announces on multicast, and, holding us, sends us
+/// a reverse announce. The interface offers a peer only after the reverse announce (fix 2,
+/// `AutoInterface.Peer.confirmed`): the multicast alone shows we hear it, not that it hears us.
+private func peerComesOnline(_ auto: AutoDriverHarness, _ source: String) {
+    auto.yield(discovery(from: source))
+    auto.yield(discovery(from: source, plane: .unicastDiscovery))
 }
 
 /// Connect, wait out the 1.92 s initial peering wait, then a peer announces and registers.
@@ -140,7 +148,7 @@ private func autoBringPeerOnline(_ store: TestStoreOf<AppFeature>, _ auto: AutoD
     await auto.waitForRuns(1)
     await clock.advance(by: .seconds(2))
     await store.receive(isPeeringWaitElapsed, timeout: .seconds(2))
-    auto.yield(discovery(from: autoPeerLL))
+    peerComesOnline(auto, autoPeerLL)
     await store.receive({ isInterfaceConnected($0, autoPeerID) }, timeout: .seconds(2))
 }
 
@@ -525,7 +533,7 @@ func autoLocalNetworkDeniedAlertsOnlyWhereThereIsALAN(network: NetworkType, aler
     #expect(!store.state.autoInterfaceNoPeersHint(at: autoNow.addingTimeInterval(29)))
     #expect(store.state.autoInterfaceNoPeersHint(at: autoNow.addingTimeInterval(31)))
     #expect(DiagnosticsSnapshot.autoInterfaceLayer(store.state, at: autoNow.addingTimeInterval(31)).health == .warn)
-    auto.yield(discovery(from: autoPeerLL))
+    peerComesOnline(auto, autoPeerLL)
     await store.receive({ isInterfaceConnected($0, autoPeerID) }, timeout: .seconds(2))
     #expect(!store.state.autoInterfaceNoPeersHint(at: autoNow.addingTimeInterval(31)), "hint with a peer up")
 }

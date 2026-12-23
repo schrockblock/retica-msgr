@@ -111,6 +111,8 @@ import ReTiCAPushCore
             (.endpoint(.tcpClients(.element(id: tcp, action: .interface(.connectionEvent(.data(Data([1]))))))), nil),
             (.endpoint(.auto(.interface(.delegate(.peerAdded(addr: "fe80::1", nic: "en0"))))),
              "auto.peerAdded addr=fe80::1 nic=en0"),
+            (.endpoint(.auto(.interface(.delegate(.peerHeard(addr: "fe80::2", nic: "en0"))))),
+             "auto.peerHeard addr=fe80::2 nic=en0"),
             (.endpoint(.auto(.interface(.delegate(.peersRemoved(addrs: ["fe80::1", "fe80::2"]))))),
              "auto.peersRemoved addrs=fe80::1,fe80::2"),
             (.endpoint(.auto(.interface(.delegate(.carrierLost(nic: "en0"))))), "auto.carrierLost nic=en0"),

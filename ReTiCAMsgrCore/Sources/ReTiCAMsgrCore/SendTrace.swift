@@ -253,6 +253,9 @@ public struct SendTrace: Reducer {
             return "auto.stop"
         case let .endpoint(.auto(.interface(.delegate(.peerAdded(addr, nic))))):
             return "auto.peerAdded addr=\(addr) nic=\(nic)"
+        case let .endpoint(.auto(.interface(.delegate(.peerHeard(addr, nic))))):
+            // Heard on multicast, not yet holding us: one that never reaches peerAdded can't hear us.
+            return "auto.peerHeard addr=\(addr) nic=\(nic)"
         case let .endpoint(.auto(.interface(.delegate(.peersRemoved(addrs))))):
             return "auto.peersRemoved addrs=\(addrs.joined(separator: ","))"
         case let .endpoint(.auto(.interface(.delegate(.carrierLost(nic))))):

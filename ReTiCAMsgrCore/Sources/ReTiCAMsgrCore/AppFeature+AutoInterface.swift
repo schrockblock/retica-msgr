@@ -191,7 +191,7 @@ func reduceAutoInterfaceDelegate(_ delegate: AutoInterface.Action.Delegate,
         if state.connection == .connecting, state.connectedInterfaces.isEmpty, !state.somethingWillDial {
             state.connection = .disconnected
         }
-    case .peersRemoved, .packetReceived, .noUsableInterfaces:
+    case .peerHeard, .peersRemoved, .packetReceived, .noUsableInterfaces:
         // Peer departures are the endpoint's (`interfaceDisconnected`); no usable NIC is read from
         // the interface's live status (`autoInterfaceNoUsableInterfaces`).
         break
