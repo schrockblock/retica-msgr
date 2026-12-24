@@ -1277,6 +1277,8 @@ public struct AppFeature {
     @Dependency(\.meshCoreKeyStore) var meshCoreKeyStore
     @Dependency(\.ownRatchetStore) var ownRatchetStore
     @Dependency(\.tunnelIdentityStore) var tunnelIdentityStore
+    @Dependency(\.destinationStampStore) var destinationStampStore
+    @Dependency(\.networkStampPolicy) var networkStampPolicy
     /// The network the device is on, for the dial history.
     @Dependency(\.networkPath) var networkPath
     /// Where the destination rows Transport and LXMFNode change are saved (stage 2 of human-scale
@@ -1464,6 +1466,12 @@ public struct AppFeature {
                 }
 
             case .onLaunch:
+                // Stamp what we send (`NetworkStampPolicy`), set before the endpoint starts below.
+                if networkStampPolicy.stampsWhatWeSend {
+                    state.node.client.endpoint.transport.stampDestinations = true
+                    state.node.client.endpoint.transport.stampPathRequests = true
+                    state.node.client.endpoint.linkPlane.alwaysStampLinkRequests = true
+                }
                 // The service node's peering config comes from the stored settings before anything
                 // can reach it, so an announce never meets a default the user turned off. The
                 // propagation store is read only for node mode, after the full tables have loaded;
@@ -1498,6 +1506,7 @@ public struct AppFeature {
                 recordDials(Self.startDialIDs(state), .launch, &state)
                 let enableRatchets = enableOwnRatchetsEffect(&state)
                 let tunnelIdentity = setTunnelIdentityEffect(state)
+                let destinationStamps = rehydrateDestinationStampsEffect(state)
                 // Nothing is connected yet, and a send can already be made: a reaction, a timer
                 // change or a retry tap is not behind the Send gate. Held from the start, on the same
                 // rule as a later outage, until the first `interfaceConnected`; the hold goes first,
@@ -1545,6 +1554,9 @@ public struct AppFeature {
                     // reaches Transport before `.endpoint(.start)` below, so before any interface can
                     // come up and `registerDelivery` (at `interfaceConnected`) announce.
                     enableRatchets,
+                    // Our announces' stamps, likewise: an announce made before its stamp is back
+                    // would start a search for one we already have.
+                    destinationStamps,
                     // The announce governor's memory, likewise before any interface is up: a
                     // relaunch inside `LXMFNode.fullAnnounceMinInterval` of the last flood then
                     // registers with a quiet announce where ruling R9 allows one (the consent is
@@ -4027,6 +4039,14 @@ public struct AppFeature {
                 }
                 return .none
 
+            case let .node(.client(.endpoint(.delegate(.destinationStampGenerated(destinationHash, stamp, value))))):
+                // Mined once per destination (an identity's first launch, or after a stamp stopped
+                // fitting). The time it took is the gap between this line and the `announce held`
+                // line before it in the device log.
+                destinationStampStore.save(destinationHash, stamp)
+                AppFeature.inbound.notice("destination stamp mined for \(destinationHash.prefix(4).map { String(format: "%02x", $0) }.joined(), privacy: .public): value \(value, privacy: .public), saved")
+                return .none
+
             case .node, .binding, .pushRegistrationTimedOut, .unregisterFromHub:
                 return .none
 
@@ -6051,6 +6071,26 @@ extension AppFeature {
             return .none
         }
         return .send(.node(.client(.endpoint(.setTunnelIdentity(identity)))))
+    }
+
+    /// `.rehydrateDestinationStamp` for each of our destinations with a saved stamp: the delivery
+    /// destination and the propagation one (node mode). Read synchronously at launch. One without
+    /// a saved stamp is mined at its first announce, and that announce waits for it, which the log
+    /// line here dates.
+    func rehydrateDestinationStampsEffect(_ state: State) -> Effect<Action> {
+        let identity = state.identity
+        let hashes = [LXMessage.deliveryHash(identityHash: identity.hash),
+                      Destination(kind: .single, direction: .in, appName: LXMessage.appName,
+                                  aspects: ["propagation"], identity: identity)?.hash].compactMap { $0 }
+        var effects: [Effect<Action>] = []
+        for hash in hashes {
+            if let stamp = destinationStampStore.load(hash) {
+                effects.append(.send(.node(.client(.endpoint(.rehydrateDestinationStamp(destinationHash: hash, stamp: stamp))))))
+            } else if hash == hashes.first {
+                AppFeature.inbound.notice("announce held: no saved destination stamp, mining one at the first announce")
+            }
+        }
+        return .concatenate(effects)
     }
 
     /// Tells ReTiCA to hold or release outbound when what the reasons want (`heldForBackground`,

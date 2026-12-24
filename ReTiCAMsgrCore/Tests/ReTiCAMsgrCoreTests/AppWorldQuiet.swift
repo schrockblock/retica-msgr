@@ -294,6 +294,12 @@ final class WorldActivity: Sendable {
     static func counting(_ generator: DestinationStampGenerator, _ activity: WorldActivity) -> DestinationStampGenerator {
         DestinationStampGenerator { material, cost in await activity.searching { await generator.generate(material, cost) } }
     }
+
+    /// The link-request key search: unwrapped, a quiet cut it short and the link timed out on the
+    /// world clock instead (the app stamps every link request, `NetworkStampPolicy`).
+    static func counting(_ generator: LinkKeyStampGenerator, _ activity: WorldActivity) -> LinkKeyStampGenerator {
+        LinkKeyStampGenerator { material, cost in await activity.searching { await generator.generate(material, cost) } }
+    }
 }
 
 /// The real-time watchdog of a phone's synchronous database barrier (`Phone.waitForDatabase`). The

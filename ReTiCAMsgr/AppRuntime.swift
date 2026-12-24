@@ -40,6 +40,12 @@ final class AppRuntime {
         /// The identity that signs tunnel-synthesis packets on each TCP connect. Inert by default for
         /// the same reason as `meshCoreKeyStore`; inert means no tunnel is synthesized.
         var tunnelIdentityStore: TunnelIdentityStore = .inert
+        /// The network stamps on our own announces. Inert by default for the same reason as
+        /// `meshCoreKeyStore`; inert means each launch mines them again.
+        var destinationStampStore: DestinationStampStore = .inert
+        /// The value our announce stamps must reach; nil keeps the app's (25). A test host starts
+        /// with empty defaults every run, so at 25 each run would wait about 47 s (debug) to announce.
+        var destinationStampValue: Double?
         /// Where `SendTrace` appends its send-path log. Nil (no trace) by default, so test hosts and
         /// the runtime tests write nothing; `live()` puts it next to the database.
         var sendTraceURL: URL?
@@ -64,6 +70,7 @@ final class AppRuntime {
                 meshCoreKeyStore: .live(ops: .live),
                 ownRatchetStore: .live(ops: .live),
                 tunnelIdentityStore: .live(ops: .live),
+                destinationStampStore: .live(.standard),
                 sendTraceURL: URL.documentsDirectory.appending(path: "send-trace.log"))
         }
 
@@ -84,7 +91,9 @@ final class AppRuntime {
                 wakeHold: .zero,
                 meshCoreKeyStore: .live(ops: keychain.ops),
                 ownRatchetStore: .live(ops: keychain.ops),
-                tunnelIdentityStore: .live(ops: keychain.ops))
+                tunnelIdentityStore: .live(ops: keychain.ops),
+                destinationStampStore: .live(defaults),
+                destinationStampValue: 8)
         }
 
         static var isTestHost: Bool {
@@ -135,8 +144,12 @@ final class AppRuntime {
         let meshCoreKeyStore = environment.meshCoreKeyStore
         let ownRatchetStore = environment.ownRatchetStore
         let tunnelIdentityStore = environment.tunnelIdentityStore
+        let destinationStampStore = environment.destinationStampStore
         let sendTraceURL = environment.sendTraceURL
         var initialState = AppFeature.State(identity: identity, pushStorage: pushStorage)
+        if let value = environment.destinationStampValue {
+            initialState.node.client.endpoint.transport.destinationValue = value
+        }
         #if os(iOS)
         // A background launch (a push, a Bluetooth restore) starts with nobody looking, so the app
         // starts as backgrounded: AutoInterface waits for `.foregrounded` (spec 2026-11-10 §8.5), and
@@ -221,6 +234,14 @@ final class AppRuntime {
             $0.ownRatchetStore = ownRatchetStore
             // Likewise for the tunnel identity, read at `.onLaunch`.
             $0.tunnelIdentityStore = tunnelIdentityStore
+            // Likewise for our announces' network stamps, read at `.onLaunch`, written when mined.
+            $0.destinationStampStore = destinationStampStore
+            // The stamp searches themselves: their test values only report an issue, and a hosted
+            // run would otherwise announce nothing (announces wait for the stamp).
+            $0.destinationStampGenerator = .liveValue
+            $0.pathRequestStampGenerator = .liveValue
+            // And the policy that turns stamping on, whose test value (off) a hosted run would get.
+            $0.networkStampPolicy = .on
             // Settings' Copy button. Local-only with an expiry on iOS (ruling R8); revealed only here.
             // The copy effect runs off the main actor; the pasteboard is used from the main actor.
             $0.meshCoreKeyPasteboard = MeshCoreKeyPasteboard { text in

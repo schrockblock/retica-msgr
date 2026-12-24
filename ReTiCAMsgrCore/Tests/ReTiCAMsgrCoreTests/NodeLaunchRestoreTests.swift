@@ -71,8 +71,15 @@ private func core(_ label: String, for dest: Data) -> Data {
 private func stamped(_ label: String, for dest: Data = recipient) async -> Fixture {
     let core = core(label, for: dest)
     let tid = LXMFPropagation.transientId(lxmfData: core)
-    let stamp = await LXStamper.generatePnStamp(transientId: tid, targetCost: cost)!
-    return Fixture(bytes: core + stamp, tid: tid, dest: dest)
+    // A legacy stamp, valid through its workblock only. LXMF 1.3.2's order checks the new format
+    // first, which takes no workblock, and at cost 4 about one legacy stamp in 16 passes that too: the
+    // tests here count workblocks, so such a stamp is mined again.
+    while true {
+        let stamp = await LXStamper.generatePnStamp(transientId: tid, targetCost: cost)!
+        if NetworkStamp.value(stamp: stamp, material: tid) < cost {
+            return Fixture(bytes: core + stamp, tid: tid, dest: dest)
+        }
+    }
 }
 
 /// The same shape with a stamp that is not worth `cost` (15 candidates in 16 are not).

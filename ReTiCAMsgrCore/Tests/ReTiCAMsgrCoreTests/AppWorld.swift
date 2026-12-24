@@ -930,6 +930,9 @@ private struct Wiring: Sendable {
         values.lxmfStampGenerator = WorldActivity.counting(LXMFStampGenerator.liveValue, activity)
         values.pathRequestStampGenerator = WorldActivity.counting(PathRequestStampGenerator.liveValue, activity)
         values.destinationStampGenerator = WorldActivity.counting(DestinationStampGenerator.liveValue, activity)
+        values.linkKeyStampGenerator = WorldActivity.counting(LinkKeyStampGenerator.liveValue, activity)
+        // The app stamps what it sends, as in production (`NetworkStampPolicy`).
+        values.networkStampPolicy = .on
         values.withRandomNumberGenerator = WithRandomNumberGenerator(SystemRandomNumberGenerator())
         // The test default is a fixed ramp, which gives every path request the same tag, and a hub
         // drops a request whose (destination, tag) it has already seen: a second request for a
@@ -3582,6 +3585,10 @@ final class Phone {
         state.autoInterfaceAvailable = onLAN
         if onLAN { state.autoInterfaceStopsInBackground = platform == .iOS }
         state.periodicSyncEnabled = periodicSync
+        // The app stamps its announces at value 25, about 47 s of real CPU in a debug build, and an
+        // announce waits for it. The world's nodes do not enforce stamps, so the value changes only
+        // how long the search takes: 8 keeps it to milliseconds.
+        state.node.client.endpoint.transport.destinationValue = 8
         // Only a cell's own override: otherwise the limit is the production init's.
         if let deliveryLimitKB { state.node.client.deliveryTransferLimitKB = deliveryLimitKB }
         if state.nodes.isEmpty {
